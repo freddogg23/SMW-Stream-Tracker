@@ -10,7 +10,7 @@
   "chromaprint_track_count": 12741,
   "chromaprint_token_count": 4214995,
   "size_bytes": 202338304,
-  "sha256": "68aa54a897d36f023b50192ecb911376a12e438f8714fa23c6a2d0f5772e77c8",
+  "sha256": "11637cd735c57fc3a52bf1d2727f91dbecda37f7f78c2a75ba4eca102dcd5dd6",
   "download_url": "https://github.com/freddogg23/SMW-Stream-Tracker/releases/download/music-index-latest/SMWCentralMusicIndex.sqlite3",
   "incremental_update": {
     "base_index_version": "20260828070238",
