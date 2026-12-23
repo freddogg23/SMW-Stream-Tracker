@@ -1,3 +1,5 @@
+import { refreshStatus, requestRefresh, updateRefresh } from "./music-refresh.js";
+
 const API_SCHEMA_VERSION = 1;
 const MINIMUM_INDEPENDENT_CONFIRMERS = 3;
 const MINIMUM_LOCAL_CONFIDENCE = 78;
@@ -980,6 +982,33 @@ async function handleCatalogUpdate(request, env) {
   }
 }
 
+async function handleRefreshRequest(request, env, admin) {
+  if (admin) {
+    const provided = text(request.headers.get("authorization")).replace(/^Bearer\s+/i, "");
+    if (!await secureTokenEqual(text(env.MUSIC_CATALOG_UPDATE_TOKEN), provided)) {
+      return jsonResponse({ ok: false, error: "Unauthorized." }, 401);
+    }
+  } else if (env.LEARNING_RATE_LIMITER) {
+    const key = request.headers.get("cf-connecting-ip") || "unknown";
+    const allowance = await env.LEARNING_RATE_LIMITER.limit({ key: "refresh:" + key });
+    if (!allowance.success) {
+      return jsonResponse({ ok: false, error: "Too many requests. Try again shortly." }, 429);
+    }
+  }
+  let body;
+  try {
+    body = await readBoundedJson(request, 512, "The refresh request");
+  } catch (error) {
+    return jsonResponse({ ok: false, error: error.message }, error instanceof RangeError ? 413 : 400);
+  }
+  if (admin) return updateRefresh(env.DB, body, jsonResponse);
+  if (!body || typeof body !== "object" || Array.isArray(body) || Object.keys(body).length) {
+    return jsonResponse({ ok: false, error: "Only an empty request object is accepted." }, 400);
+  }
+  await requestRefresh(env.DB);
+  return handleCatalogStatus(env);
+}
+
 async function handleCatalogStatus(env) {
   const result = await env.DB.prepare(
     "SELECT key, value FROM music_catalog_metadata",
@@ -990,6 +1019,7 @@ async function handleCatalogStatus(env) {
   return jsonResponse({
     ok: true,
     ...catalog,
+    ...await refreshStatus(env.DB),
     cloud_updated_at: cloudCatalogUpdatedAt(catalog),
     fingerprints_only: true,
     raw_audio_collected: false,
@@ -1047,6 +1077,12 @@ export default {
       }
       if (request.method === "GET" && url.pathname === "/v1/music/catalog") {
         return await handleCatalogStatus(env);
+      }
+      if (request.method === "POST" && url.pathname === "/v1/music/catalog/refresh") {
+        return await handleRefreshRequest(request, env, false);
+      }
+      if (request.method === "POST" && url.pathname === "/v1/admin/music/refresh") {
+        return await handleRefreshRequest(request, env, true);
       }
       if (request.method === "POST" && url.pathname === "/v1/admin/music/catalog") {
         return await handleCatalogUpdate(request, env);

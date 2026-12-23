@@ -8,20 +8,44 @@ on:
         type: boolean
         default: false
   schedule:
-    # Check SMW Central at the top of every hour. The incremental builder
-    # exits without touching the cloud catalog when no submissions changed.
-    - cron: "0 * * * *"
+    # Poll our own service only. It combines requests and decides when the
+    # daily or viewer-requested SMW Central check is due.
+    - cron: "7,22,37,52 * * * *"
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: smwc-music-index
   cancel-in-progress: false
 
 jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    outputs:
+      claimed: ${{ steps.claim.outputs.claimed }}
+      attempt: ${{ steps.claim.outputs.attempt }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: /release_tools/music_refresh_gate.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Check for one shared music refresh
+        id: claim
+        env:
+          MUSIC_CATALOG_UPDATE_TOKEN: ${{ secrets.MUSIC_CATALOG_UPDATE_TOKEN }}
+        run: python3 release_tools/music_refresh_gate.py claim >> "$GITHUB_OUTPUT"
+
   update-index:
+    needs: gate
+    # Re-running only a failed job must not reuse a previous attempt's claim.
+    if: ${{ needs.gate.outputs.claimed == 'true' && needs.gate.outputs.attempt == github.run_attempt }}
     runs-on: windows-latest
+    timeout-minutes: 80
+    permissions:
+      contents: write
     env:
       MUSIC_CATALOG_UPDATE_TOKEN: ${{ secrets.MUSIC_CATALOG_UPDATE_TOKEN }}
     steps:
@@ -178,8 +202,7 @@ jobs:
             throw "Could not publish the incremental shared recognition catalog."
           }
 
-      # Independent from the audio index version and cloud checkpoint. Even an
-      # unchanged hour can finish a cold-cache refill or retry a failed upload.
+      # A check without new music may still finish a cold-cache refill.
       - name: Refresh the compact AddmusicK sequence index
         continue-on-error: true
         timeout-minutes: 18
@@ -211,7 +234,7 @@ jobs:
               if (Test-Path -LiteralPath "$work/previous/$name") {
                 gh release upload music-index-latest "$work/previous/$name" --repo $repo
               }
-              throw "Sequence upload failed. The next hourly run will recheck the asset."
+              throw "Sequence upload failed. The next refresh will recheck the asset."
             }
           }
 
@@ -222,3 +245,20 @@ jobs:
         with:
           path: .music-index-cache
           key: smwc-music-Windows-${{ github.run_id }}-${{ github.run_attempt }}
+
+  finish:
+    needs: [gate, update-index]
+    if: ${{ always() && needs.gate.outputs.claimed == 'true' && needs.gate.outputs.attempt == github.run_attempt }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: /release_tools/music_refresh_gate.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Report the shared refresh outcome
+        env:
+          MUSIC_CATALOG_UPDATE_TOKEN: ${{ secrets.MUSIC_CATALOG_UPDATE_TOKEN }}
+          REFRESH_SUCCEEDED: ${{ needs.update-index.result == 'success' }}
+        run: python3 release_tools/music_refresh_gate.py finish "$REFRESH_SUCCEEDED"

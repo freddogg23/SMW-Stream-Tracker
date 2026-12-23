@@ -48,10 +48,22 @@ cloud refreshes do not rebuild or re-upload the complete catalog.
 6. Deploy the Worker and copy its HTTPS URL into the Windows app's recognition
    endpoint constant.
 
-Set the same `MUSIC_CATALOG_UPDATE_TOKEN` as a GitHub Actions secret. The daily
-music-index workflow will then call `release_tools/push_cloud_music_update.py`
-for only the cumulative incremental update. The GitHub repository never needs
-a general Cloudflare deployment credential.
+Use the same `MUSIC_CATALOG_UPDATE_TOKEN` in GitHub Actions. Existing databases
+only need the additive `schema-music-refresh.sql` migration before deploying the
+updated Worker. The desktop app does not need any administrative credentials.
 
-The production deployment is intentionally separate from application builds;
-an app must never ship with an administrative credential.
+## Shared music checks
+
+The app reads `GET /v1/music/catalog` at startup and during identification.
+Only **Check Cloud Catalog** sends `POST /v1/music/catalog/refresh` with an
+empty JSON object. D1 combines requests into one queue entry and ignores clicks
+during a scan or within six hours of its completion.
+
+GitHub Actions checks the queue on a 15-minute schedule. A delayed runner can
+start later. Only a successful claim via `POST /v1/admin/music/refresh` starts
+the SMW Central job, either for a queued request or 24 hours after the previous
+start. Both triggers share one lock. Run the whole workflow when retrying.
+The runner reports success even when the scan finds no changes. The service
+tracks the last successful check separately from the last catalog change.
+If the runner disappears, its lease expires after two hours. The six-hour
+cooldown still applies.
