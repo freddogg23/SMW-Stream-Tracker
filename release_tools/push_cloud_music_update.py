@@ -38,6 +38,118 @@ DEFAULT_ENDPOINT = (
 USER_AGENT = "SMW-Stream-Tracker-Catalog-Publisher/1.0"
 
 
+def _catalog_revision(index_path: Path) -> dict[str, Any]:
+    details = music_index.validate_music_index(
+        index_path, require_tracks=True, require_complete=True,
+    )
+    return {
+        "version": details["index_version"],
+        "submissions": music_index.indexed_submission_versions(index_path),
+    }
+
+
+def _cloud_revision(endpoint: str) -> str:
+    service, separator, _route = endpoint.rstrip("/").rpartition(
+        "/v1/admin/music/catalog"
+    )
+    if not service or not separator or _route or not service.startswith("https://"):
+        raise RuntimeError("The cloud publisher requires an HTTPS catalog endpoint.")
+    version = music_index.fetch_cloud_music_catalog_status(service)["index_version"]
+    if not version:
+        raise RuntimeError("The cloud catalog has no published revision.")
+    return version
+
+
+def prepare_cloud_publication(
+    checkpoint_path: Path,
+    index_path: Path,
+    cloud_version: str,
+    baseline_paths: list[Path],
+) -> bool:
+    """Save the publication plan before making any cloud writes.
+
+    An interrupted upload leaves the cloud on its old revision. Remember every
+    touched submission until the cloud acknowledges the pending revision so a
+    retry can also repair partial writes from earlier attempts.
+    """
+    current = _catalog_revision(index_path)
+    checkpoint = (
+        json.loads(checkpoint_path.read_text(encoding="utf-8"))
+        if checkpoint_path.is_file() else {}
+    )
+    published = checkpoint.get("published")
+    pending = checkpoint.get("pending")
+    if pending and pending["version"] == cloud_version:
+        published = pending
+        touched: set[str] = set()
+    elif published and published["version"] == cloud_version:
+        touched = set(checkpoint.get("touched", []))
+    else:
+        published = None
+        touched = set()
+        if current["version"] == cloud_version:
+            return False
+        for candidate_path in baseline_paths:
+            if not candidate_path.is_file():
+                continue
+            if music_index.music_index_metadata(candidate_path).get("index_version") == cloud_version:
+                published = _catalog_revision(candidate_path)
+                break
+        if published is None:
+            raise RuntimeError(
+                f"No verified baseline for cloud revision {cloud_version}. "
+                "Supply the complete index that was used to publish that revision."
+            )
+    previous_submissions = published["submissions"]
+    current_submissions = current["submissions"]
+    touched.update(
+        submission_id
+        for submission_id in previous_submissions.keys() | current_submissions.keys()
+        if previous_submissions.get(submission_id) != current_submissions.get(submission_id)
+    )
+    if not touched and current["version"] == cloud_version:
+        return False
+    next_checkpoint = {
+        "published": published,
+        "pending": current,
+        "touched": sorted(touched),
+    }
+    if next_checkpoint != checkpoint:
+        temporary = checkpoint_path.with_suffix(".tmp")
+        temporary.write_text(
+            json.dumps(next_checkpoint, sort_keys=True, separators=(",", ":")) + "\n",
+            encoding="utf-8",
+        )
+        temporary.replace(checkpoint_path)
+    return True
+
+
+def publish_prepared_catalog(
+    checkpoint_path: Path,
+    index_path: Path,
+    *,
+    endpoint: str,
+    token: str,
+    dry_run: bool,
+) -> dict[str, Any]:
+    checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+    current = _catalog_revision(index_path)
+    if current != checkpoint["pending"]:
+        raise RuntimeError("The built index no longer matches its publication plan.")
+    if not dry_run and _cloud_revision(endpoint) != checkpoint["published"]["version"]:
+        raise RuntimeError("The cloud revision changed. Prepare a new publication plan.")
+    touched = set(checkpoint["touched"])
+    available = current["submissions"].keys()
+    return publish(
+        index_path,
+        endpoint=endpoint,
+        token=token,
+        submission_ids=sorted(touched & available),
+        deleted_submission_ids=sorted(touched - available),
+        dry_run=dry_run,
+    )
+
+
 def _metadata(connection: sqlite3.Connection) -> dict[str, str]:
     return {
         str(row[0]): str(row[1])
@@ -208,11 +320,40 @@ def main() -> int:
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--update", type=Path)
     source.add_argument("--index", type=Path)
+    source.add_argument("--prepare-cloud", type=Path, metavar="INDEX")
+    source.add_argument("--publish-cloud", type=Path, metavar="INDEX")
+    parser.add_argument("--checkpoint", type=Path)
+    parser.add_argument("--baseline", type=Path, action="append", default=[])
     parser.add_argument("--submission-id", action="append", default=[])
     parser.add_argument("--endpoint", default=DEFAULT_ENDPOINT)
     parser.add_argument("--token-env", default="MUSIC_CATALOG_UPDATE_TOKEN")
     parser.add_argument("--dry-run", action="store_true")
     arguments = parser.parse_args()
+
+    if arguments.prepare_cloud or arguments.publish_cloud:
+        if not arguments.checkpoint:
+            parser.error("Cloud publication requires --checkpoint.")
+        if arguments.prepare_cloud:
+            needs_publish = prepare_cloud_publication(
+                arguments.checkpoint,
+                arguments.prepare_cloud,
+                _cloud_revision(arguments.endpoint),
+                arguments.baseline,
+            )
+            print("publish" if needs_publish else "unchanged")
+        else:
+            token = str(os.environ.get(arguments.token_env, "")).strip()
+            if not token and not arguments.dry_run:
+                parser.error(f"The {arguments.token_env} secret is not available.")
+            result = publish_prepared_catalog(
+                arguments.checkpoint,
+                arguments.publish_cloud,
+                endpoint=arguments.endpoint,
+                token=token,
+                dry_run=arguments.dry_run,
+            )
+            print(json.dumps(result, indent=2, sort_keys=True))
+        return 0
 
     deleted_submission_ids: list[str] = []
     if arguments.update:

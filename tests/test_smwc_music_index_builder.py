@@ -3,6 +3,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest import mock
+from urllib.error import HTTPError
 import zipfile
 
 from release_tools import build_smwc_music_index as builder
@@ -22,6 +23,14 @@ def _page(page, last_page):
 
 
 class SmwcMusicIndexBuilderTests(unittest.TestCase):
+    def test_retry_after_http_date_and_fallback(self):
+        error = HTTPError("https://example.invalid", 429, "Busy",
+                          {"Retry-After": "Thu, 01 Jan 1970 01:00:00 GMT"}, None)
+        with mock.patch.object(builder.time, "time", return_value=120):
+            self.assertEqual(builder._retry_delay(error, 30), 3480)
+        error.headers["Retry-After"] = "invalid"
+        self.assertEqual(builder._retry_delay(error, 30), 30)
+
     def test_amk_previews_supersede_legacy_copies_but_keep_variants(self):
         with tempfile.TemporaryDirectory() as temp_folder:
             archive_path = Path(temp_folder) / "music.zip"

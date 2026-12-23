@@ -11,7 +11,9 @@ import argparse
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import closing
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -20,6 +22,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any, Iterable
 from urllib.error import HTTPError, URLError
@@ -39,7 +42,8 @@ SMWC_API_URL = "https://www.smwcentral.net/ajax.php"
 SMWC_DETAILS_URL = "https://www.smwcentral.net/?p=section&a=details&id={}"
 USER_AGENT = "SMW-Stream-Tracker-Music-Index/1.0"
 PAGE_DELAY_SECONDS = 1.25
-DOWNLOAD_DELAY_SECONDS = 0.35
+DOWNLOAD_DELAY_SECONDS = 1.25
+_archive_lock = threading.Lock()
 MAX_DOWNLOAD_BYTES = 32 * 1024 * 1024
 MAX_SPC_BYTES = 2 * 1024 * 1024
 DEFAULT_RENDER_SECONDS = 120
@@ -63,11 +67,28 @@ def _utc_version() -> str:
     return datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
 
 
+def _retry_delay(error: HTTPError, default: float) -> float:
+    value = error.headers.get("Retry-After") if error.headers else None
+    if value:
+        try:
+            if value.isdecimal():
+                seconds = float(value)
+            else:
+                seconds = parsedate_to_datetime(value).timestamp() - time.time()
+            return max(2.0, seconds)
+        except (TypeError, ValueError, OverflowError):
+            pass
+    return default
+
+
 def _request_bytes(url: str, *, attempts: int = 6) -> bytes:
     last_error: Exception | None = None
     for attempt in range(attempts):
         try:
             request = Request(url, headers={"User-Agent": USER_AGENT})
+            host = request.host.lower().split(":")[0]
+            if host == "smwcentral.net" or host.endswith(".smwcentral.net"):
+                print(f"SMW Central request: {host} (attempt {attempt + 1})")
             with urlopen(request, timeout=60) as response:
                 expected = int(response.headers.get("Content-Length", "0") or 0)
                 if expected > MAX_DOWNLOAD_BYTES:
@@ -85,13 +106,11 @@ def _request_bytes(url: str, *, attempts: int = 6) -> bytes:
                 return b"".join(chunks)
         except HTTPError as error:
             last_error = error
-            retry_after = error.headers.get("Retry-After") if error.headers else None
             if error.code not in (429, 500, 502, 503, 504):
                 raise
-            try:
-                delay = max(2.0, float(retry_after))
-            except (TypeError, ValueError):
-                delay = min(90.0, 3.0 * (2**attempt))
+            if attempt + 1 == attempts:
+                raise
+            delay = _retry_delay(error, min(90.0, 3.0 * (2**attempt)))
         except (URLError, TimeoutError, OSError) as error:
             last_error = error
             delay = min(90.0, 3.0 * (2**attempt))
@@ -296,22 +315,70 @@ def _chromaprint_executable(cache_dir: Path, supplied: Path | None) -> Path:
 
 
 def _archive_path(cache_dir: Path, submission: dict[str, Any]) -> Path:
-    submission_id = str(submission.get("id", "")).strip()
-    updated_at = str(submission.get("time", "0") or "0")
+    submission_id = int(submission["id"])
+    updated_at = int(submission.get("time") or 0)
     return cache_dir / "archives" / f"{submission_id}-{updated_at}.zip"
+
+
+def _archive_deferred(cache_dir: Path, submission: dict[str, Any]) -> bool:
+    """Only a confirmed 404/410 for this exact ID, revision and URL can defer a ZIP."""
+    path = _archive_path(cache_dir, submission)
+    marker = path.with_suffix(".missing.json")
+    if not marker.is_file() or (path.is_file() and zipfile.is_zipfile(path)):
+        return False
+    try:
+        info = json.loads(marker.read_text(encoding="utf-8"))
+        return (isinstance(info, dict) and info.get("status") in (404, 410)
+                and info.get("url") == str(submission.get("download_url", "")).strip()
+                and type(info.get("retry_at")) in (int, float)
+                and time.time() < info["retry_at"])
+    except (OSError, ValueError):
+        return False
 
 
 def _download_archive(cache_dir: Path, submission: dict[str, Any]) -> Path:
     destination = _archive_path(cache_dir, submission)
-    if destination.is_file() and destination.stat().st_size > 0:
+    if destination.is_file() and zipfile.is_zipfile(destination):
         return destination
     url = str(submission.get("download_url", "")).strip()
     if not url.startswith("https://"):
         raise RuntimeError("Submission has no safe download URL.")
-    payload = _request_bytes(url)
-    _atomic_bytes(destination, payload)
-    time.sleep(DOWNLOAD_DELAY_SECONDS)
+    # Keep rendering parallel while pacing downloads across all workers.
+    # Both hourly build stages honor the same cached cooldown.
+    pause = cache_dir / "archive-retry-at.txt"
+    with _archive_lock:
+        if destination.is_file() and zipfile.is_zipfile(destination):
+            return destination
+        if _archive_deferred(cache_dir, submission):
+            raise RuntimeError("Previously unavailable ZIP. Retry deferred.")
+        if pause.is_file() and float(pause.read_text(encoding="ascii")) > time.time():
+            raise ArchivePaused("SMW Central archive downloads are paused.")
+        try:
+            payload = _request_bytes(url, attempts=1)
+            if not zipfile.is_zipfile(io.BytesIO(payload)):
+                if payload.lstrip().startswith(b"<"):
+                    _atomic_bytes(pause, str(time.time() + 1800).encode())
+                    raise ArchivePaused("SMW Central returned a web page instead of an archive.")
+                raise RuntimeError("Invalid song archive.")
+            _atomic_bytes(destination, payload)
+            destination.with_suffix(".missing.json").unlink(missing_ok=True)
+        except HTTPError as error:
+            if error.code in (404, 410):
+                record = {"url": url, "status": error.code, "retry_at": time.time() + 24 * 3600}
+                _atomic_bytes(destination.with_suffix(".missing.json"), json.dumps(record).encode())
+                raise
+            if error.code in (403, 429, 500, 502, 503, 504):
+                delay = max(1800, _retry_delay(error, 1800))
+                _atomic_bytes(pause, str(time.time() + delay).encode())
+                raise ArchivePaused("SMW Central archive downloads are paused.") from error
+            raise
+        finally:
+            time.sleep(DOWNLOAD_DELAY_SECONDS)
     return destination
+
+
+class ArchivePaused(RuntimeError):
+    """Defer archive requests until a future hourly run."""
 
 
 def _spc_members(archive_path: Path) -> list[zipfile.ZipInfo]:
@@ -542,6 +609,13 @@ def build_index(arguments: argparse.Namespace) -> dict[str, Any]:
         if str(submission.get("time", ""))
         != indexed_versions.get(str(submission.get("id", "")), "")
     ]
+    candidates = len(changed)
+    changed = [row for row in changed if not _archive_deferred(cache_dir, row)]
+    deferred = candidates - len(changed)
+    if deferred:
+        print(f"Deferring {deferred:,} previously unavailable ZIP(s) without a download.")
+        if arguments.strict:
+            raise RuntimeError("Some missing archives are awaiting their daily retry.")
     changed.sort(key=lambda item: int(item.get("time", 0) or 0))
     failures: list[dict[str, str]] = []
     successful_changes = 0

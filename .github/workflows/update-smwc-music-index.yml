@@ -2,6 +2,11 @@ name: Update SMW Central music index
 
 on:
   workflow_dispatch:
+    inputs:
+      cache_only:
+        description: "Use only cached archives for historical sequence data during this run"
+        type: boolean
+        default: false
   schedule:
     # Check SMW Central at the top of every hour. The incremental builder
     # exits without touching the cloud catalog when no submissions changed.
@@ -35,10 +40,10 @@ jobs:
         run: python -m pip install "numpy==2.5.2"
 
       - name: Restore the resumable SMW Central cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: .music-index-cache
-          key: smwc-music-Windows-${{ github.run_id }}
+          key: smwc-music-Windows-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             smwc-music-Windows-
 
@@ -53,28 +58,22 @@ jobs:
             --pattern "SMWCentralMusicIndex.sqlite3" `
             --dir .music-index-work `
             --clobber
-          if ($LASTEXITCODE -ne 0) {
-            if (Test-Path -LiteralPath ".\music_index\bundled\SMWCentralMusicIndex.sqlite3") {
-              Copy-Item -LiteralPath `
-                ".\music_index\bundled\SMWCentralMusicIndex.sqlite3" `
-                -Destination ".music-index-work\SMWCentralMusicIndex.sqlite3" `
-                -Force
-            }
-          }
+          if ($LASTEXITCODE -ne 0) { throw "Current index unavailable. Refusing a full rebuild." }
           gh release download music-index-latest `
             --repo "${{ github.repository }}" `
             --pattern "SMWCentralMusicBase.sqlite3" `
             --dir .music-index-work `
             --clobber
-          if ($LASTEXITCODE -ne 0 -and (Test-Path -LiteralPath ".\music_index\bundled\SMWCentralMusicIndex.sqlite3")) {
-            Copy-Item -LiteralPath `
-              ".\music_index\bundled\SMWCentralMusicIndex.sqlite3" `
-              -Destination ".music-index-work\SMWCentralMusicBase.sqlite3" `
-              -Force
+          if ($LASTEXITCODE -ne 0) { throw "Base index unavailable. Keeping the published catalog." }
+          foreach ($file in @("SMWCentralMusicIndex.sqlite3", "SMWCentralMusicBase.sqlite3")) {
+            python -c "import sys, pathlib, smwc_music_index as m; m.validate_music_index(pathlib.Path(sys.argv[1]), require_tracks=True, require_complete=True)" ".music-index-work\$file"
+            if ($LASTEXITCODE -ne 0) { throw "Invalid $file. Refusing a full rebuild." }
           }
-          $global:LASTEXITCODE = 0
+          Copy-Item -LiteralPath ".music-index-work\SMWCentralMusicIndex.sqlite3" `
+            -Destination ".music-index-work\PreviousMusicIndex.sqlite3"
 
       - name: Add new and changed SMW Central music
+        id: build
         shell: pwsh
         run: |
           $current = ".music-index-work\SMWCentralMusicIndex.sqlite3"
@@ -87,69 +86,139 @@ jobs:
             "--cache-dir", ".music-index-cache",
             "--workers", "4",
             "--download-url",
-            "https://github.com/${{ github.repository }}/releases/download/music-index-latest/SMWCentralMusicIndex.sqlite3"
+            "https://github.com/${{ github.repository }}/releases/download/music-index-latest/SMWCentralMusicIndex.sqlite3",
+            "--base-index", $base,
+            "--incremental-output", $incremental,
+            "--incremental-download-url",
+            "https://github.com/${{ github.repository }}/releases/download/music-index-latest/SMWCentralMusicUpdate.sqlite3"
           )
-          if (Test-Path -LiteralPath $base) {
-            $builderArgs += @(
-              "--base-index", $base,
-              "--incremental-output", $incremental,
-              "--incremental-download-url",
-              "https://github.com/${{ github.repository }}/releases/download/music-index-latest/SMWCentralMusicUpdate.sqlite3"
-            )
-          }
           python @builderArgs
           if ($LASTEXITCODE -ne 0) {
             throw "The SMW Central music index builder failed."
           }
-          if (-not (Test-Path -LiteralPath $base)) {
-            Copy-Item -LiteralPath $current -Destination $base -Force
-          }
 
-      - name: Publish the verified index and manifest
+      - name: Plan changes to the shared recognition catalog
+        id: cloud
+        if: ${{ env.MUSIC_CATALOG_UPDATE_TOKEN != '' }}
+        shell: pwsh
+        run: |
+          $plan = python .\release_tools\push_cloud_music_update.py `
+            --prepare-cloud .music-index-work\SMWCentralMusicIndex.sqlite3 `
+            --checkpoint .\release\music_cloud_checkpoint.json `
+            --baseline .music-index-work\PreviousMusicIndex.sqlite3 `
+            --baseline .music-index-work\SMWCentralMusicBase.sqlite3
+          if ($LASTEXITCODE -ne 0) {
+            throw "Could not prepare the shared recognition catalog update."
+          }
+          "publish=$($plan.Trim())" >> $env:GITHUB_OUTPUT
+
+      - name: Publish the verified index and checkpoint
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           $repo = "${{ github.repository }}"
-          gh release view music-index-latest --repo $repo *> $null
-          if ($LASTEXITCODE -ne 0) {
-            gh release create music-index-latest `
-              --repo $repo `
-              --target main `
-              --title "SMW Central Music Index" `
-              --notes "Automatically maintained local-audio fingerprint index for SMW Stream Tracker."
+          $manifestPath = ".\release\music_index_manifest.json"
+          $previous = git show HEAD:release/music_index_manifest.json | ConvertFrom-Json
+          $built = Get-Content -Raw -LiteralPath $manifestPath | ConvertFrom-Json
+          $download = ".music-index-work\PreviousMusicIndex.sqlite3"
+          $publishIndex = $built.index_version -ne $previous.index_version -or
+            -not (Test-Path -LiteralPath $download)
+          if (-not $publishIndex) {
+            $publishIndex = (Get-FileHash -LiteralPath $download -Algorithm SHA256).Hash -ne $previous.sha256
           }
-          $assets = @(
-            ".music-index-work\SMWCentralMusicIndex.sqlite3",
-            ".music-index-work\SMWCentralMusicBase.sqlite3"
-          )
-          if (Test-Path -LiteralPath ".music-index-work\SMWCentralMusicUpdate.sqlite3") {
-            $assets += ".music-index-work\SMWCentralMusicUpdate.sqlite3"
+          if (-not $publishIndex) {
+            # SQLite can change its file checksum without changing any songs.
+            git restore --worktree -- $manifestPath
+            Write-Host "The published music index is unchanged."
           }
-          foreach ($asset in $assets) {
-            gh release upload music-index-latest $asset `
-              --repo $repo `
-              --clobber
-            if ($LASTEXITCODE -ne 0) {
-              throw "Could not publish $asset"
+          else {
+            $assets = @(
+              ".music-index-work\SMWCentralMusicIndex.sqlite3"
+            )
+            if (Test-Path -LiteralPath ".music-index-work\SMWCentralMusicUpdate.sqlite3") {
+              $assets += ".music-index-work\SMWCentralMusicUpdate.sqlite3"
+            }
+            foreach ($asset in $assets) {
+              gh release upload music-index-latest $asset `
+                --repo $repo `
+                --clobber
+              if ($LASTEXITCODE -ne 0) {
+                throw "Could not publish $asset"
+              }
             }
           }
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -- ".\release\music_index_manifest.json"
-          if (-not (git diff --cached --quiet)) {
-            git commit -m "Update SMW Central music index manifest"
+          git add -- $manifestPath
+          $checkpoint = ".\release\music_cloud_checkpoint.json"
+          if (Test-Path -LiteralPath $checkpoint) {
+            git add -- $checkpoint
+          }
+          $staged = @(git diff --cached --name-only)
+          if ($LASTEXITCODE -ne 0) { throw "Could not check the staged catalog files." }
+          if ($staged.Count -gt 0) {
+            git commit -m "Record SMW Central music catalog revision"
+            if ($LASTEXITCODE -ne 0) { throw "Could not commit the catalog revision." }
             git pull --rebase origin main
+            if ($LASTEXITCODE -ne 0) { throw "Could not rebase the catalog revision." }
             git push origin HEAD:main
+            if ($LASTEXITCODE -ne 0) { throw "Could not publish the catalog revision." }
           }
 
       - name: Refresh the shared recognition catalog
-        if: ${{ env.MUSIC_CATALOG_UPDATE_TOKEN != '' && hashFiles('.music-index-work/SMWCentralMusicUpdate.sqlite3') != '' }}
+        if: ${{ steps.cloud.outputs.publish == 'publish' }}
         shell: pwsh
         run: |
           python .\release_tools\push_cloud_music_update.py `
-            --update .music-index-work\SMWCentralMusicUpdate.sqlite3
+            --publish-cloud .music-index-work\SMWCentralMusicIndex.sqlite3 `
+            --checkpoint .\release\music_cloud_checkpoint.json
           if ($LASTEXITCODE -ne 0) {
             throw "Could not publish the incremental shared recognition catalog."
           }
+
+      # Independent from the audio index version and cloud checkpoint. Even an
+      # unchanged hour can finish a cold-cache refill or retry a failed upload.
+      - name: Refresh the compact AddmusicK sequence index
+        continue-on-error: true
+        timeout-minutes: 18
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MUSIC_CATALOG_UPDATE_TOKEN: ""
+        run: |
+          $repo = "${{ github.repository }}"
+          $name = "SMWCentralSequences.json.gz"
+          $work = ".music-index-work"
+          $assets = gh release view music-index-latest --repo $repo --json assets --jq '.assets[].name'
+          if ($LASTEXITCODE -ne 0) { throw "Could not verify existing release assets." }
+          if ($assets -contains $name) {
+            gh release download music-index-latest --repo $repo --pattern $name --dir "$work/previous"
+            if ($LASTEXITCODE -ne 0) { throw "Could not verify the previous sequence catalog." }
+          }
+          # Calls release_tools/build_game_music_catalog.py only with a complete cache.
+          $options = @()
+          if ("${{ inputs.cache_only }}" -eq "true") { $options += "--no-refill" }
+          python -m release_tools.prepare_game_music_catalog `
+            --cache-dir .music-index-cache --output .music-index-work/SMWCentralSequences.json.gz @options
+          if ($LASTEXITCODE -ne 0) { throw "Sequence build failed. Keeping the existing catalog." }
+          if (Test-Path -LiteralPath "$work/sequences.ready") {
+            gh release upload music-index-latest "$work/$name" --repo $repo --clobber
+            if ($LASTEXITCODE -ne 0) {
+              # A failed clobber can remove the old asset. Never overwrite a
+              # successful upload if its acknowledgement was lost.
+              if (Test-Path -LiteralPath "$work/previous/$name") {
+                gh release upload music-index-latest "$work/previous/$name" --repo $repo
+              }
+              throw "Sequence upload failed. The next hourly run will recheck the asset."
+            }
+          }
+
+      # Keep verified downloads and retry deadlines even if publishing failed.
+      - name: Save the resumable SMW Central cache
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        uses: actions/cache/save@v4
+        with:
+          path: .music-index-cache
+          key: smwc-music-Windows-${{ github.run_id }}-${{ github.run_attempt }}
