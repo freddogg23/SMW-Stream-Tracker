@@ -213,14 +213,12 @@ class UpdaterRelaunchTests(unittest.TestCase):
             ):
                 configured = self.tracker._configure_installed_tcl_tk_runtime()
                 self.assertTrue(configured)
-                self.assertEqual(
-                    self.tracker.os.environ["TCL_LIBRARY"],
-                    str(tcl_directory),
-                )
-                self.assertEqual(
-                    self.tracker.os.environ["TK_LIBRARY"],
-                    str(tk_directory),
-                )
+                # Windows TEMP may use an 8.3 alias while the launcher
+                # resolves the executable's full path. Compare directories.
+                for key, directory in (("TCL_LIBRARY", tcl_directory), ("TK_LIBRARY", tk_directory)):
+                    with self.subTest(variable=key):
+                        actual = Path(self.tracker.os.environ[key])
+                        self.assertTrue(actual.samefile(directory), (actual, directory))
 
 
 if __name__ == "__main__":
