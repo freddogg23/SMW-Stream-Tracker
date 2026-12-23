@@ -1,6 +1,6 @@
 # SMW Stream Tracker
 
-**Version 2.3.0**
+**Version 2.4.0**
 
 SMW Stream Tracker is a Windows application for tracking Super Mario World ROM-hack progress, timers, exits, ratings, and stream text. It supports three playable platforms:
 
@@ -9,6 +9,54 @@ SMW Stream Tracker is a Windows application for tracking Super Mario World ROM-h
 - MiSTer FPGA over the local network
 
 The app does **not** include, download, or upload a commercial Super Mario World base ROM. To build playable ROMs from moderated patches, you must provide your own legally obtained clean base ROM.
+
+## What’s new in v2.4.0
+
+Customize your dashboard, switch between saved layouts and search Settings.
+See the [Windows release notes](release/DESKTOP_RELEASE_NOTES_2.4.0.md) for download options.
+
+- Open **Settings** and press **Ctrl+F** to search for a name or keyword
+  like SRAM, audio, or Twitch. Select a result or use the arrow keys and
+  Enter to jump to it. Esc clears the search.
+- Select **Customize** or hold a widget title to edit the dashboard in place.
+  You can also start from **Settings → Dashboard → Customize dashboard**.
+- Open **Layouts** to switch, copy, rename or delete a dashboard. Your existing
+  setup starts as **Default**. The tracker remembers which layout you used last.
+  In **Customize** or **Layouts**, choose **Save as…** and pick a saved
+  layout from the dropdown or type a new name. Click **Save** and confirm
+  if replacing a layout. **Done** updates the current layout. **Save as…**
+  keeps the source when saving under another name. **Rename…** removes the old name.
+  Layouts are saved on this PC.
+- Drag a widget to a space on the 12-column grid. The blue outline shows
+  where it will land. Widgets stay still until you release the mouse.
+  Matching cards can swap places. Other displaced cards move to open slots.
+  When you finish editing, the dashboard closes empty rows left by the
+  editing controls. Moving a widget down to leave an empty row saves that
+  space in the layout. Older grid layouts keep their editing positions,
+  but unmarked blank rows collapse on the dashboard.
+  Hold a widget near the top or bottom to scroll. Drag a green corner to
+  resize it or double-click the corner to restore its default size.
+  Shrink a full-width card before moving it sideways. Older free-form layouts
+  keep their original positions until you save in **Customize**. Narrow windows adjust
+  the visible positions while keeping the layout you saved.
+- Use **Split** on **Current run** to move or hide each counter, timer,
+  the progress bar and the controls separately. Click **−** to hide a widget.
+  **Add widget** restores hidden items and offers **Now playing**, game
+  stats, and shortcuts to the library, radio and music identifier. Adding a
+  separate stat moves it out of **Current run**. Adding **Current run**
+  after splitting all its parts groups them again. Hiding the MiSTer SRAM
+  widget only changes its display. Autosave continues as configured.
+- With a widget title focused, use arrow keys to move it one grid space at
+  a time, Ctrl + arrows for three spaces, Shift + arrows
+  to resize, Home to restore the default size or Delete to hide it.
+  **Reset layout** clears custom positions and brings back the original arrangement.
+  **Done** saves the layout. **Cancel** or **Esc** discards the edits.
+  These controls leave other unsaved Settings fields alone.
+- Use **Compact Mode** or **Ctrl+M** to track gameplay in a smaller window.
+  Press **Esc** or select **Full dashboard** to return. Enable **Start in
+  Compact Mode** in Dashboard settings to use it on every launch.
+- **UI scale** defaults to **Automatic**. The percentage choices adjust the
+  automatic size for your window, from 80% to 150%.
 
 ## What’s new in v2.3.0
 

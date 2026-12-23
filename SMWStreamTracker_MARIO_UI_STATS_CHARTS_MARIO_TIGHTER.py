@@ -58,6 +58,11 @@ from smw_game_music import AMK_OVERWORLD_CONTEXT, AMK_TITLE_CONTEXT
 from smw_game_audio import GameAudio, strong_match
 from smw_shared_music import SharedSongs
 from smw_music_live_ui import LiveMusicUI
+from smw_dashboard import (DashboardGrid, DashboardSettings, PANEL_TITLES, RUN_STATS, normalize_panels,
+                           panel_positions, widget_boxes)
+from smw_dashboard_editor import DashboardEditor, bind_title_hold
+import smw_dashboard_layouts as dashboard_layouts
+from smw_dashboard_widgets import build_widgets
 from smw_stock_music import is_stock_song
 
 try:
@@ -794,7 +799,16 @@ class MarioCheckbutton(tk.Checkbutton):
 
     def __init__(self, master=None, **kwargs):
         background = str(kwargs.get("bg", kwargs.get("background", "#121B24")))
-        unchecked_fill = str(kwargs.get("selectcolor", background))
+        unchecked_fill = str(kwargs.get("selectcolor") or background)
+        # The image already shows the checkmark. With indicatoron=False,
+        # Tk otherwise paints the entire selected row in SystemWindow white.
+        # An empty selectcolor follows the row background, even after a theme switch.
+        kwargs["selectcolor"] = ""
+        if "bg" in kwargs or "background" in kwargs:
+            kwargs.setdefault("activebackground", background)
+        foreground = kwargs.get("fg", kwargs.get("foreground"))
+        if foreground is not None:
+            kwargs.setdefault("activeforeground", foreground)
         try:
             tk_scale = float(master.tk.call("tk", "scaling")) if master else 1.333
         except (AttributeError, tk.TclError, TypeError, ValueError):
@@ -899,7 +913,7 @@ except ImportError:
 
 
 APP_NAME = "SMW Stream Tracker"
-APP_VERSION = "2.3.0"
+APP_VERSION = "2.4.0"
 APP_BUILD_DATE = "2026-11-16"
 
 GAME_MODE_STAGE_IMAGE_FILES = {
@@ -7549,7 +7563,10 @@ class _FormViewport(tk.Frame):
         return "break"
 
     def _focus(self, event):
-        child = event.widget
+        self.reveal(event.widget)
+
+    def reveal(self, child):
+        """Keep a child visible without having to take keyboard focus."""
         if not self._contains(child):
             return
         if self.min_width and self.horizontal.winfo_ismapped():
@@ -7569,6 +7586,195 @@ class _FormViewport(tk.Frame):
             self.canvas.yview_scroll(y - 4, "units")
         elif y + child.winfo_height() > h:
             self.canvas.yview_scroll(y + child.winfo_height() - h + 4, "units")
+
+
+def _settings_search_text(value: str) -> str:
+    text = unicodedata.normalize("NFKD", value.casefold())
+    text = "".join(ch for ch in text if not unicodedata.combining(ch))
+    return " ".join(re.findall(r"[^\W_]+", text)).replace("streamer bot", "streamerbot")
+
+
+class _SettingsSearch(tk.Frame):
+    """Search captions without constructing hidden pages or reading field values."""
+
+    def __init__(self, header, area, app, navigate):
+        super().__init__(header, bg=STREAM_DESK["window"], bd=0)
+        self.app = app
+        self.navigate = navigate
+        self.translations = UI_TRANSLATIONS.get(app._active_language_code(), {})
+        self.index = {}
+        self.matches = []
+        self.rows = []
+        self.selected = 0
+        self.query = tk.StringVar(self)
+        self.columnconfigure(0, weight=1)
+        tk.Label(
+            self, text="Search Settings", anchor="w", font=("Segoe UI", 9, "bold"),
+            bg=STREAM_DESK["window"], fg=STREAM_DESK["text_strong"],
+        ).grid(row=0, column=0, sticky="ew")
+        tk.Label(
+            self, text="Ctrl+F", font=("Segoe UI", 9),
+            bg=STREAM_DESK["window"], fg=STREAM_DESK["muted"],
+        ).grid(row=0, column=1, sticky="e")
+        self.entry = tk.Entry(
+            self, textvariable=self.query, width=28, font=("Segoe UI", 11),
+            bg=STREAM_DESK["surface_deep"], fg=STREAM_DESK["text_strong"],
+            insertbackground=STREAM_DESK["text_strong"], relief="flat", bd=0,
+            highlightthickness=1, highlightbackground=STREAM_DESK["border"],
+            highlightcolor=STREAM_DESK["green"],
+        )
+        self.entry.grid(row=1, column=0, sticky="ew", ipady=app._ui_px(4))
+        tk.Button(
+            self, text="×", command=self.clear, cursor="hand2", takefocus=False,
+            bg=STREAM_DESK["surface_alt"], fg=STREAM_DESK["text_strong"],
+            activebackground=STREAM_DESK["selected"], activeforeground=STREAM_DESK["text_strong"],
+            font=("Segoe UI", 12, "bold"), relief="flat", bd=0, padx=0, pady=0,
+        ).grid(row=1, column=1, sticky="nsew")
+        self.results = _FormViewport(area, bg=STREAM_DESK["surface"], step=app._ui_px(22))
+        self.results.attach(tk.Frame(self.results.canvas, bg=STREAM_DESK["surface"]))
+        self.query.trace_add("write", self._refresh)
+        self.entry.bind("<Down>", lambda _: self._move(1))
+        self.entry.bind("<Up>", lambda _: self._move(-1))
+        self.entry.bind("<Return>", lambda _: self._choose(self.selected))
+        self.entry.bind("<Escape>", self.clear)
+        self.entry.bind("<Tab>", self.clear)
+        top = self.winfo_toplevel()
+        shortcut = top.bind("<Control-f>", self._focus_search, add="+")
+        self.bind("<Destroy>", lambda _: top.unbind("<Control-f>", shortcut), add="+")
+
+    def add(self, section, caption, keywords=""):
+        title = self.translations.get(caption, caption)
+        group = self.translations.get(section, section)
+        display = " ".join(title.split())
+        if section != caption:
+            display += "   ·   " + group
+        labels = (_settings_search_text(caption), _settings_search_text(title))
+        terms = _settings_search_text(f"{section} {group} {keywords}") + " " + " ".join(labels)
+        self.index[section, caption] = (display, labels, terms)
+
+    def add_pages(self, pages):
+        for page in pages:
+            self.add(page, page)
+        # Keep the search index independent of lazy page builders. Do not
+        # include live values (passwords, paths, channel names or addresses).
+        for page, items in {
+            "Platform": (
+                ("Active Platform", "MiSTer IP host profile FXPAK Pro SNI QUsb2Snes RetroArch setup"),
+                ("Console Core", "SNES"), ("Preferred Service", "connection"),
+                ("SNI Application", "MiSTer RetroArch"), ("QUsb2Snes Application", "FXPAK Pro"),
+                ("RetroArch Application", "emulator"), ("RetroArch Core", "libretro"),
+                ("Setup RetroAchievements...", "achievements"),
+                ("Statistic reconciliation:", "stats"), ("Refresh every", "SMW Central hours"),
+            ),
+            "Dashboard": (
+                ("Start in Compact Mode", "launch small"),
+                ("UI scale", "zoom text size font display scaling"),
+                ("Customize dashboard", "layout cards widgets panels header banner show hide "
+                 "reset restore default move drag reorder add remove resize width " + " ".join(
+                     title + " " + self.translations.get(title, "")
+                     for title in (*PANEL_TITLES.values(), "Show dashboard banner", "Reset layout")
+                 )),
+            ),
+            "File Locations": (
+                ("Clean SMW Base ROM", "patch original"), ("ROM Game-Library Folder", "patched"),
+                ("Mounted SD Copy Folder", "FXPAK Pro"), ("FXPAK Pro USB Copy Folder", "SD card"),
+            ),
+            "Streamer.bot": (
+                ("Game Music & Twitch", "audio identifier source capture input listen automatically for "
+                 "unknown songs share new game matches share current game and music with viewers"),
+                ("Install Streamer.bot", "open"),
+                ("WebSocket Connection", "host port endpoint password"),
+                ("Enable Streamer.bot integration", "enable"),
+                ("Test & Load Actions", "connection"), ("Apply Recommended Mappings", "actions"),
+                ("Action Mappings", "events"), ("Tracker Controls", "allow control tracker"),
+                ("Song reward scene", "Twitch OBS"), ("Channel point reward name", "Twitch song"),
+                ("Reward cost (channel points)", "Twitch song"), ("Global cooldown (seconds)", "Twitch reward"),
+                ("Set Up Song Reward + Actions", "Twitch update"), ("Open Streamer.bot Reward Help", "Twitch"),
+            ),
+            "Elgato": (
+                ("Install / Update Stream Deck Plugin", "streamdeck"),
+                ("Open Stream Deck", "streamdeck"), ("Included SPC Player Controls", "radio audio music"),
+            ),
+            "Timers": (
+                ("AutoStop:", "idle seconds pause"), ("Game LiveSplit port:", "live split"),
+                ("Level LiveSplit port:", "live split"), ("LiveSplit Timers Setup...", "live split"),
+            ),
+        }.items():
+            if page in pages:
+                for caption, keywords in items:
+                    self.add(page, caption, keywords)
+
+    def _focus_search(self, _event):
+        if self.winfo_viewable():
+            self.entry.focus_set()
+            self.entry.selection_range(0, "end")
+            return "break"
+
+    def clear(self, event=None):
+        if self.query.get():
+            self.query.set("")
+        if event is not None and event.keysym == "Escape":
+            return "break"
+
+    def _refresh(self, *_):
+        words = _settings_search_text(self.query.get()).split()
+        for child in self.results.form.winfo_children():
+            child.destroy()
+        self.rows.clear()
+        self.matches.clear()
+        self.selected = 0
+        if not words:
+            self.results.place_forget()
+            return
+        for key, (_, _, terms) in self.index.items():
+            if all(word in terms for word in words):
+                self.matches.append(key)
+        # Exact matches first, then captions, then keyword-only matches.
+        def rank(key):
+            labels = self.index[key][1]
+            return (
+                " ".join(words) not in labels,
+                not all(any(word in label for label in labels) for word in words),
+                key[0] != key[1],
+            )
+
+        self.matches.sort(key=rank)
+        self.results.place(x=0, y=0, relwidth=1, relheight=1)
+        self.results.lift()
+        self.results.canvas.yview_moveto(0)
+        if not self.matches:
+            tk.Label(
+                self.results.form, text=self.app._translate_ui_text("No matching settings"),
+                font=("Segoe UI", 11), pady=self.app._ui_px(18),
+                bg=STREAM_DESK["surface"], fg=STREAM_DESK["text_strong"],
+            ).pack(fill="x")
+        for i, key in enumerate(self.matches):
+            row = tk.Label(
+                self.results.form, text=self.index[key][0], anchor="w", justify="left",
+                cursor="hand2", padx=self.app._ui_px(14), pady=self.app._ui_px(10),
+                font=("Segoe UI", 11), fg=STREAM_DESK["text_strong"],
+                bg=STREAM_DESK["surface" if i else "selected"],
+            )
+            row.pack(fill="x")
+            self.app._wrap_to_label_width(row)
+            row.bind("<Button-1>", lambda _, index=i: self._choose(index))
+            self.rows.append(row)
+
+    def _move(self, step):
+        if self.rows:
+            self.rows[self.selected].configure(bg=STREAM_DESK["surface"])
+            self.selected = (self.selected + step) % len(self.rows)
+            row = self.rows[self.selected]
+            row.configure(bg=STREAM_DESK["selected"])
+            self.results.reveal(row)
+        return "break"
+
+    def _choose(self, index):
+        if self.matches:
+            section, caption = self.matches[index]
+            self.clear()
+            self.navigate(section, caption)
+        return "break"
 
 
 class InAppPage(tk.Frame):
@@ -23599,6 +23805,15 @@ for _language_code, _translations in _TRACKER_WORKFLOW_TRANSLATIONS.items():
 
 _TRACKER_CONTROL_LOCALIZATION_ROWS = (
     # English, Australian, Spanish, French, German, Portuguese (Brazil)
+    ("Ctrl+F", "Ctrl+F", "Ctrl+F", "Ctrl+F", "Strg+F", "Ctrl+F"),
+    (
+        "Search Settings", "Search Settings", "Buscar ajustes",
+        "Rechercher un réglage", "Einstellungen durchsuchen", "Pesquisar configurações",
+    ),
+    (
+        "No matching settings", "No matching settings", "No se encontraron ajustes",
+        "Aucun réglage trouvé", "Keine passenden Einstellungen", "Nenhuma configuração encontrada",
+    ),
     (
         "SMW Central",
         "SMW Central",
@@ -27079,6 +27294,70 @@ for _language_code, _streamerbot_copy in (
     UI_TRANSLATIONS[_language_code].update(_streamerbot_copy)
 
 
+_DASHBOARD_DISPLAY_TRANSLATIONS = {
+    **dashboard_layouts.LAYOUT_TRANSLATIONS,
+    "Customize": ("Personalizar", "Personnaliser", "Anpassen", "Personalizar"),
+    "Compact Mode": ("Modo compacto", "Mode compact", "Kompaktmodus", "Modo compacto"),
+    "Full dashboard": ("Panel completo", "Vue complète", "Vollansicht", "Painel completo"),
+    "Waiting for game music": ("Esperando música del juego", "En attente de musique", "Warte auf Spielmusik", "Aguardando música do jogo"),
+    "Start in Compact Mode": ("Iniciar en modo compacto", "Démarrer en mode compact", "Im Kompaktmodus starten", "Iniciar no modo compacto"),
+    "Dashboard banner": ("Banner del panel", "Bannière", "Dashboard-Banner", "Banner do painel"),
+    "Customize dashboard": ("Personalizar panel", "Personnaliser le tableau de bord", "Dashboard anpassen", "Personalizar painel"),
+    "Move, resize, or hide widgets directly on your dashboard.": (
+        "Mueve, redimensiona u oculta los widgets en el propio panel.",
+        "Déplacez, redimensionnez ou masquez les widgets sur le tableau de bord.",
+        "Verschiebe Widgets direkt im Dashboard, passe ihre Größe an oder blende sie aus.",
+        "Mova, redimensione ou oculte os widgets diretamente no seu painel.",
+    ),
+    "UI scale": ("Escala de la interfaz", "Échelle de l’interface", "Anzeigegröße", "Escala da interface"),
+    "Percentages adjust the automatic size for your display.": (
+        "El porcentaje ajusta el tamaño automático de tu pantalla.",
+        "Le pourcentage ajuste la taille automatique de votre écran.",
+        "Der Prozentwert passt die automatische Größe für deinen Bildschirm an.",
+        "A porcentagem ajusta o tamanho automático da sua tela.",
+    ),
+    "Reset layout": ("Restablecer diseño", "Réinitialiser", "Zurücksetzen", "Restaurar layout"),
+    "Add widget": ("Añadir widget", "Ajouter un widget", "Widget hinzufügen", "Adicionar widget"),
+    "Hide widget": ("Ocultar widget", "Masquer le widget", "Widget ausblenden", "Ocultar widget"),
+    "Done": ("Listo", "Terminé", "Fertig", "Concluído"),
+    "All widgets are visible.": ("Todos los widgets están visibles.", "Tous les widgets sont visibles.", "Alle Widgets sind sichtbar.", "Todos os widgets estão visíveis."),
+    "Drag a widget to a grid space. Drag a corner to resize.": (
+        "Arrastra un widget a la cuadrícula. Arrastra una esquina para cambiar su tamaño.",
+        "Glissez un widget sur la grille. Tirez un coin pour le redimensionner.",
+        "Ziehe ein Widget auf das Raster. Ziehe an einer Ecke, um die Größe zu ändern.",
+        "Arraste o widget para a grade. Arraste um canto para redimensionar.",
+    ),
+    "Drag a corner to resize. Double-click to reset the size.": (
+        "Arrastra una esquina para cambiar el tamaño. Haz doble clic para restablecerlo.",
+        "Tirez sur un coin pour changer la taille. Double-cliquez pour rétablir la taille initiale.",
+        "Ziehe an einer Ecke, um die Größe zu ändern. Ein Doppelklick setzt die Größe zurück.",
+        "Arraste um canto para redimensionar. Clique duas vezes para restaurar o tamanho.",
+    ),
+    "Split": ("Separar", "Séparer", "Aufteilen", "Separar"),
+    "Separate stats and controls into widgets": (
+        "Separar estadísticas y controles en widgets", "Séparer les statistiques et les commandes en widgets",
+        "Statistiken und Steuerelemente in Widgets aufteilen", "Separar estatísticas e controles em widgets",
+    ),
+    "Widgets": ("Widgets", "Widgets", "Widgets", "Widgets"),
+    "Shortcuts": ("Accesos directos", "Raccourcis", "Schnellzugriffe", "Atalhos"),
+    "Now playing": ("Sonando ahora", "En cours de lecture", "Aktueller Titel", "Tocando agora"),
+    "Listen": ("Escuchar", "Écouter", "Anhören", "Ouvir"),
+    "Current game": ("Juego actual", "Jeu en cours", "Aktuelles Spiel", "Jogo atual"),
+    "MiSTer SRAM autosave": (
+        "Guardado automático de SRAM de MiSTer", "Sauvegarde automatique de la SRAM du MiSTer",
+        "Automatische SRAM-Sicherung auf MiSTer", "Salvamento automático da SRAM do MiSTer",
+    ),
+    "Run controls": ("Controles de la partida", "Commandes de la partie", "Spielsteuerung", "Controles da partida"),
+    "Current run": ("Partida actual", "Partie en cours", "Aktueller Lauf", "Partida atual"),
+    "Up next": ("A continuación", "À suivre", "Als Nächstes", "A seguir"),
+    "Recently Played": ("Jugados recientemente", "Jeux récents", "Zuletzt gespielt", "Jogados recentemente"),
+}
+for _key, _translations in _DASHBOARD_DISPLAY_TRANSLATIONS.items():
+    UI_TRANSLATIONS["au"].setdefault(_key, _key)
+    for _language_code, _translation in zip(("es", "fr", "de", "pt-BR"), _translations):
+        UI_TRANSLATIONS[_language_code].setdefault(_key, _translation)
+
+
 _STREAMERBOT_CONTROL_TRANSLATION_ROWS = (
     (
         "Connect directly to Streamer.bot, run actions from tracker events, and let approved Streamer.bot actions control the tracker.",
@@ -28840,9 +29119,25 @@ class StreamerBotControlListener:
 
 
 MISTER_DEFAULT_ROM_ROOT = "/media/fat/games/SNES/SMW Stream Tracker"
+UI_SCALE_PERCENT_OPTIONS = (80, 90, 100, 110, 125, 150)
+
+
+def normalize_ui_scale_percent(value: object) -> int:
+    """Use automatic sizing for unknown preferences or old configurations."""
+    try:
+        percent = int(str(value).strip())
+    except (TypeError, ValueError):
+        return 100
+    return percent if percent in UI_SCALE_PERCENT_OPTIONS else 100
 
 
 DEFAULT_CONFIG = {
+    "ui_scale_percent": 100,
+    "start_compact": False,
+    "dashboard_show_banner": True,
+    "dashboard_panels": normalize_panels(),
+    "dashboard_layouts": {},
+    "dashboard_active_layout": "Default",
     "app_language": "en",
     "sni_path": "",
     "qusb2snes_path": "",
@@ -30710,6 +31005,15 @@ def load_config() -> dict[str, Any]:
 
         except (OSError, json.JSONDecodeError):
             pass
+
+    config["ui_scale_percent"] = normalize_ui_scale_percent(config["ui_scale_percent"])
+    config["dashboard_panels"] = normalize_panels(
+        saved.get("dashboard_panels"), config.get("dashboard_show_banner", True)
+    )
+    config.update(dashboard_layouts.normalize_layouts(config))
+    for key in ("start_compact", "dashboard_show_banner"):
+        if not isinstance(config[key], bool):
+            config[key] = DEFAULT_CONFIG[key]
 
     # Do not surprise established users with the new welcome page after an
     # update.  A completed legacy first-run health check is treated as an
@@ -39649,7 +39953,14 @@ class TrackerApp:
     ) -> None:
         self.root = root
         self.startup_check = bool(startup_check)
-        self.main_ui_scale = 1.0
+        self.config = load_config()
+        self._compact_mode_active = False
+        self.dashboard_editor = None
+        self._compact_view = None
+        # Honor the preference from the first frame. The window's native
+        # scale is applied once Tk reports the actual viewport size.
+        self._applied_ui_scale_percent = self._ui_scale_percent()
+        self._set_main_ui_scale(self._applied_ui_scale_percent / 100)
         self.responsive_ui_after_id: str | None = None
         self.responsive_ui_rebuilding = False
         self._last_root_configure_size: tuple[int, int] | None = None
@@ -39664,12 +39975,6 @@ class TrackerApp:
         self.main_mousewheel_bind_ids: dict[str, str] = {}
         self._dialog_scale_windows: set[str] = set()
         self._dialog_scale_original: float | None = None
-        try:
-            # Begin at the compact desktop scale. The main page is rebuilt at
-            # a larger native scale when the window grows to 1440p or 4K.
-            self.root.tk.call("tk", "scaling", 4 / 3)
-        except tk.TclError:
-            pass
         self.root.title(APP_NAME)
         self.root.geometry("1180x950")
         # Leave room for Windows borders and the taskbar on compact 720p and
@@ -39679,11 +39984,15 @@ class TrackerApp:
         self._configure_antialiased_text()
         if not self.startup_check:
             try:
-                self.root.state("zoomed")
+                if self.config.get("start_compact", False):
+                    # Keep the full-size dashboard hidden until the compact
+                    # layout has its final dimensions on the first idle pass.
+                    self.root.withdraw()
+                else:
+                    self.root.state("zoomed")
             except tk.TclError:
                 pass
 
-        self.config = load_config()
         self.pending_crash_recovery = self._load_unclean_session_recovery()
         self.last_statistics_reconciliation: dict[str, Any] = {}
         self.statistics_reconciliation_count = 0
@@ -40435,6 +40744,12 @@ class TrackerApp:
         )
 
         self._build_ui()
+        self.root.bind("<Control-m>", self._toggle_compact_mode, add="+")
+        self.root.bind("<Escape>", self._exit_compact_mode, add="+")
+        self.exits_var.trace_add(
+            "write",
+            lambda *_args: self._refresh_session_timeline(),
+        )
         self.platform_var.trace_add(
             "write",
             lambda *_args: self.root.after_idle(
@@ -40544,10 +40859,41 @@ class TrackerApp:
     def _maximize_main_window(self) -> None:
         try:
             if self.root.winfo_exists():
+                if self.config.get("start_compact", False):
+                    try:
+                        if not self._compact_mode_active and not getattr(self, "active_in_app_page", None):
+                            self._toggle_compact_mode(startup=True)
+                    finally:
+                        self.root.deiconify()
+                    return
                 self.root.deiconify()
                 self.root.state("zoomed")
         except tk.TclError:
             pass
+
+    def _exit_compact_mode(self, event=None):
+        if self._compact_mode_active:
+            return self._toggle_compact_mode(event)
+
+    def _toggle_compact_mode(self, event=None, *, startup=False):
+        from smw_compact import CompactDashboard, dashboard_shortcut_allowed
+
+        if getattr(self, "dashboard_editor", None) is not None:
+            return "break"
+        if getattr(self, "active_in_app_page", None):
+            return
+        if event is not None and not dashboard_shortcut_allowed(self.root, event):
+            return
+        if self._compact_mode_active:
+            self._compact_view.restore()
+            self._compact_view = None
+            self._compact_mode_active = False
+            self._queue_responsive_ui_scale()
+        else:
+            self._compact_view = CompactDashboard(self, STREAM_DESK)
+            self._compact_mode_active = True
+            self._compact_view.show(startup=startup)
+        return "break"
 
     def _ui_px(
         self,
@@ -41136,10 +41482,10 @@ class TrackerApp:
             window_key = str(dialog)
             if window_key in self._dialog_scale_windows:
                 return
-            if not self._dialog_scale_windows and self.main_ui_scale < 1.0:
+            dialog_minimum = self._ui_scale_percent() / 100
+            if not self._dialog_scale_windows and self.main_ui_scale < dialog_minimum:
                 self._dialog_scale_original = self.main_ui_scale
-                self.main_ui_scale = 1.0
-                self.root.tk.call("tk", "scaling", 4 / 3)
+                self._set_main_ui_scale(dialog_minimum)
             self._dialog_scale_windows.add(window_key)
             dialog.bind(
                 "<Destroy>",
@@ -41164,15 +41510,7 @@ class TrackerApp:
         self._dialog_scale_original = None
         if previous_scale is None:
             return
-        self.main_ui_scale = previous_scale
-        try:
-            self.root.tk.call(
-                "tk",
-                "scaling",
-                (4 / 3) * previous_scale,
-            )
-        except tk.TclError:
-            pass
+        self._set_main_ui_scale(previous_scale)
         self.root.after(60, self._queue_responsive_ui_scale)
 
     def _fit_dialog_height_to_contents(
@@ -41310,7 +41648,7 @@ class TrackerApp:
 
     def _scroll_main_dashboard(self, event) -> str | None:
         """Scroll the restored main page without stealing page/table wheels."""
-        if getattr(self, "active_in_app_page", None) is not None:
+        if getattr(self, "active_in_app_page", None) is not None and not getattr(self, "dashboard_editor", None):
             return None
         canvas = getattr(self, "main_canvas", None)
         if canvas is None:
@@ -41338,6 +41676,19 @@ class TrackerApp:
         except (tk.TclError, TypeError, ValueError):
             return None
 
+    def _ui_scale_percent(self) -> int:
+        return normalize_ui_scale_percent(
+            getattr(self, "config", {}).get("ui_scale_percent", 100)
+        )
+
+    def _set_main_ui_scale(self, scale: float) -> None:
+        """Keep pixel measurements and Tk's point-sized text in sync."""
+        self.main_ui_scale = scale
+        try:
+            self.root.tk.call("tk", "scaling", (4 / 3) * scale)
+        except tk.TclError:
+            pass
+
     def _target_main_ui_scale(self) -> float:
         width = max(1, self.root.winfo_width())
         height = max(1, self.root.winfo_height())
@@ -41360,13 +41711,14 @@ class TrackerApp:
             1.75,
             2.0,
         )
-        return min(
+        automatic_scale = min(
             pixel_friendly_scales,
             key=lambda scale: (
                 abs(scale - raw_target),
                 scale,
             ),
         )
+        return automatic_scale * self._ui_scale_percent() / 100
 
     def _queue_responsive_ui_scale(self, event=None) -> None:
         if (
@@ -41374,7 +41726,7 @@ class TrackerApp:
             and event.widget is not self.root
         ):
             return
-        if self.responsive_ui_rebuilding:
+        if self.responsive_ui_rebuilding or getattr(self, "_compact_mode_active", False):
             return
         if event is not None:
             self._last_root_configure_at = time.monotonic()
@@ -41422,6 +41774,9 @@ class TrackerApp:
     def _apply_responsive_ui_scale_when_quiet(self) -> None:
         """Apply one resize only after native window movement has stopped."""
         self.responsive_ui_after_id = None
+        if getattr(self, "_compact_mode_active", False):
+            self.responsive_ui_waiting_for_quiet = False
+            return
         last_configure_at = self._last_root_configure_at
         quiet_seconds = (
             time.monotonic() - last_configure_at
@@ -41504,7 +41859,9 @@ class TrackerApp:
     def _apply_responsive_ui_scale(self) -> None:
         self.responsive_ui_after_id = None
         self.responsive_ui_waiting_for_quiet = False
-        if self.responsive_ui_rebuilding:
+        if getattr(self, "dashboard_editor", None) is not None:
+            return
+        if self.responsive_ui_rebuilding or getattr(self, "_compact_mode_active", False):
             return
 
         active_page = getattr(self, "active_in_app_page", None)
@@ -41515,19 +41872,20 @@ class TrackerApp:
             pass
 
         target_scale = self._target_main_ui_scale()
-        # Five- and ten-percent changes are common when Windows transfers a
-        # per-monitor-DPI-aware Tk window between displays. They are too small
-        # to justify destroying and rebuilding the dashboard. The scrolling
-        # viewport already handles the minor fit difference, so retain the
-        # current layout until the requested scale differs materially.
-        if abs(target_scale - self.main_ui_scale) < 0.11:
+        # Ignore small DPI changes while moving the window, but never ignore
+        # a deliberate change such as choosing 110% instead of Automatic.
+        percent = self._ui_scale_percent()
+        if (
+            percent == getattr(self, "_applied_ui_scale_percent", 100)
+            and abs(target_scale - self.main_ui_scale) < 0.11
+        ):
             return
 
         # Avoid invalidating images owned by an open child window. The main
         # page will rescale as soon as that dialog closes or the window moves
         # again.
-        if any(
-            isinstance(child, tk.Toplevel)
+        if getattr(self, "_dialog_scale_windows", None) or any(
+            isinstance(child, (tk.Toplevel, InAppOverlayDialog))
             and child.winfo_exists()
             for child in self.root.winfo_children()
         ):
@@ -41538,6 +41896,14 @@ class TrackerApp:
             return
 
         captured = self._capture_main_ui_state()
+        canvas = getattr(self, "main_canvas", None)
+        scroll_to = 0.0
+        if canvas is not None and self.main_scrollbar_visible:
+            try:
+                first, last = canvas.yview()
+                scroll_to = 1.0 if last >= 1 and first > 0 else first
+            except tk.TclError:
+                pass
         self.responsive_ui_rebuilding = True
         try:
             for widget_name in (
@@ -41549,22 +41915,24 @@ class TrackerApp:
                 if widget is not None and widget.winfo_exists():
                     widget.destroy()
 
-            self.main_ui_scale = target_scale
-            try:
-                self.root.tk.call(
-                    "tk",
-                    "scaling",
-                    (4 / 3) * target_scale,
-                )
-            except tk.TclError:
-                pass
-
+            self._set_main_ui_scale(target_scale)
             self.banner_render_size = None
             self._build_ui(defer_mapping=True)
             self._restore_main_ui_state(captured)
+            self._applied_ui_scale_percent = percent
             self.root.after_idle(
                 lambda: self._localize_widget_tree(self.root)
             )
+            if scroll_to:
+                # Wait for all idle geometry passes, including label wrapping.
+                # An earlier canvas size can have a very different scroll range.
+                rebuilt_canvas = self.main_canvas
+
+                def restore_scroll() -> None:
+                    if rebuilt_canvas is self.main_canvas and rebuilt_canvas.winfo_exists():
+                        rebuilt_canvas.yview_moveto(scroll_to)
+
+                self.root.after_idle(lambda: self.root.after(0, restore_scroll))
         finally:
             self.responsive_ui_rebuilding = False
 
@@ -41664,6 +42032,8 @@ class TrackerApp:
         # then apply the selected translation. Translating already-translated
         # labels in place caused mixed languages and could leave German text
         # behind when returning to English.
+        if getattr(self, "dashboard_editor", None) is not None:
+            self.dashboard_editor.cancel()
         active_page = getattr(self, "active_in_app_page", None)
         if active_page is not None:
             try:
@@ -41684,6 +42054,16 @@ class TrackerApp:
                 widget = getattr(self, widget_name, None)
                 if widget is not None and widget.winfo_exists():
                     widget.destroy()
+            # Settings can change the language and size in a single save.
+            # Apply both before the translated settings page reopens.
+            percent = self._ui_scale_percent()
+            if (
+                percent != getattr(self, "_applied_ui_scale_percent", 100)
+                and not getattr(self, "_compact_mode_active", False)
+                and not getattr(self, "_dialog_scale_windows", None)
+            ):
+                self._set_main_ui_scale(self._target_main_ui_scale())
+                self._applied_ui_scale_percent = percent
             self.banner_render_size = None
             self._build_ui(defer_mapping=True)
             self._restore_main_ui_state(captured)
@@ -43202,10 +43582,6 @@ class TrackerApp:
                 )
             )
         )
-        self.exits_var.trace_add(
-            "write",
-            lambda *_args: self._refresh_session_timeline(),
-        )
 
     def _queue_in_app_banner_resize(self, event=None) -> None:
         if event is not None:
@@ -43351,6 +43727,11 @@ class TrackerApp:
         home_text: str | None = None,
     ) -> InAppPage:
         """Replace the dashboard with one browser-style application page."""
+        if getattr(self, "dashboard_editor", None) is not None:
+            self.dashboard_editor.cancel()
+        if getattr(self, "_compact_mode_active", False):
+            self._exit_compact_mode()
+            self.root.update_idletasks()
         active_page = getattr(self, "active_in_app_page", None)
         if active_page is not None:
             try:
@@ -43690,6 +44071,8 @@ class TrackerApp:
             except tk.TclError:
                 pass
             return
+        if getattr(self, "dashboard_editor", None) is not None:
+            self.dashboard_editor.cancel()
         target = page or active_page
         return_to_settings_section = None
         if target is not None and not getattr(
@@ -43760,15 +44143,7 @@ class TrackerApp:
         original_scale = self.in_app_original_scale
         self.in_app_original_scale = None
         if original_scale is not None:
-            self.main_ui_scale = original_scale
-            try:
-                self.root.tk.call(
-                    "tk",
-                    "scaling",
-                    (4 / 3) * original_scale,
-                )
-            except tk.TclError:
-                pass
+            self._set_main_ui_scale(original_scale)
         if return_to_settings_section:
             self._open_settings_dialog(str(return_to_settings_section))
             return
@@ -43952,7 +44327,8 @@ class TrackerApp:
         if not defer_mapping:
             shell.pack(side="left", fill="both", expand=True)
 
-        shell.rowconfigure(0, weight=1)
+        # Row zero is reserved for the edit controls, outside the scrollable dashboard.
+        shell.rowconfigure(1, weight=1)
         shell.columnconfigure(0, weight=1)
         self.main_canvas_layout_after_id = None
         self.main_canvas_window_size = None
@@ -43966,7 +44342,7 @@ class TrackerApp:
             takefocus=False,
         )
         self.main_canvas.grid(
-            row=0,
+            row=1,
             column=0,
             sticky="nsew",
         )
@@ -43980,7 +44356,7 @@ class TrackerApp:
             activebackground=STREAM_DESK["green_dark"],
         )
         self.main_scrollbar.grid(
-            row=0,
+            row=1,
             column=1,
             sticky="ns",
         )
@@ -44013,6 +44389,8 @@ class TrackerApp:
         # Full-width responsive cast banner. Its title is anchored to the
         # true horizontal center while the scenery fills ultrawide displays.
         self.background_label = None
+        self._dashboard_body = tk.Frame(self.content_frame, bg=STREAM_DESK["window"], bd=0)
+        self.banner_frame = None
 
         if self.banner_source_image is not None:
             screen_height = max(
@@ -44037,16 +44415,12 @@ class TrackerApp:
                 banner_height_limit,
             )
             self.banner_frame = tk.Frame(
-                self.content_frame,
+                self._dashboard_body,
                 bg=STREAM_DESK["surface_deep"],
                 height=self.banner_height,
                 bd=0,
-                highlightthickness=0,
-            )
-            self.banner_frame.pack(
-                fill="x",
-                padx=0,
-                pady=(0, 6),
+                highlightthickness=1,
+                highlightbackground=STREAM_DESK["border"],
             )
             self.banner_frame.pack_propagate(False)
 
@@ -45829,6 +46203,40 @@ class TrackerApp:
         elif choice == "details":
             self._open_game_library_for_game(resolved)
 
+    def _edit_dashboard(self) -> None:
+        if self.dashboard_editor is not None or self._compact_mode_active:
+            return
+        page = getattr(self, "active_in_app_page", None)
+        if page is not None and page.page_key != "settings":
+            return
+        self.dashboard_editor = DashboardEditor(self, STREAM_DESK, self._save_dashboard_layout)
+        self.dashboard_editor.open()
+
+    def _save_dashboard_layout(self, values: dict) -> bool:
+        # Only the layout belongs to this action. In particular, don't commit
+        # unrelated draft fields from a Settings page opened behind the editor.
+        if "dashboard_layouts" not in values:
+            values = dashboard_layouts.save_layout(self.config, values)
+        changed = values["dashboard_panels"] != self.config.get("dashboard_panels")
+        try:
+            save_config({**self.config, **values})
+        except OSError as error:
+            messagebox.showerror(APP_NAME, f"Could not save the dashboard layout.\n{error}", parent=self.root)
+            return False
+        self.config.update(values)
+        if getattr(self, "_dashboard_layout_name", None) is not None:
+            self._fit_dashboard_layout_name()
+            if changed and self.dashboard_editor is None:
+                self.stream_dashboard_resize_callback()
+                self.main_canvas.yview_moveto(0)
+                self._queue_main_canvas_layout()
+        return True
+
+    def _fit_dashboard_layout_name(self, _event=None) -> None:
+        label = self._dashboard_layout_name
+        name = self.config.get("dashboard_active_layout", "Default")
+        label.configure(text=dashboard_layouts.fit_name(label, name, label.winfo_width() - self._ui_px(6)))
+
     def _build_stream_desk_dashboard(self, parent: tk.Widget) -> None:
         # Preserve the original dashboard proportions while trimming only its
         # vertical rhythm enough to keep the complete page on one screen.
@@ -45841,18 +46249,29 @@ class TrackerApp:
         def dashboard_y_px(value: float) -> int:
             return max(1, int(self._ui_px(value) * dashboard_vertical_density))
 
+        body = self._dashboard_body
+        body.configure(padx=dashboard_px(22), pady=dashboard_y_px(12))
+        body.pack(fill="x", expand=False)
+        # One shared column with pixel insets keeps proportional widths exact
+        # even when one card requests more space than its neighbors.
+        body.columnconfigure(0, weight=1)
+        # Keep the grid managing its own requested height even with no cards.
+        # Removing the last child otherwise leaves stale sizes in the canvas
+        # and can repeatedly toggle the scrollbar while repopulating the grid.
+        tk.Frame(body, width=1, height=1, bd=0, bg=STREAM_DESK["window"]).grid(row=0, column=0, sticky="nw")
+
+        game_card = tk.Frame(body, bg=STREAM_DESK["window"], bd=0,
+                             highlightbackground=STREAM_DESK["border"], highlightthickness=1)
         header = tk.Frame(
-            parent,
+            game_card,
             bg=STREAM_DESK["window"],
             padx=dashboard_px(22),
             pady=dashboard_y_px(16),
             bd=0,
-            highlightbackground=STREAM_DESK["border"],
-            highlightthickness=1,
         )
-        header.pack(fill="x")
+        header.pack(fill="both", expand=True)
         header.columnconfigure(0, weight=1)
-        header.columnconfigure(1, weight=0)
+        header.rowconfigure(0, weight=1)
 
         copy = tk.Frame(header, bg=STREAM_DESK["window"], bd=0)
         copy.grid(row=0, column=0, sticky="ew")
@@ -45907,7 +46326,9 @@ class TrackerApp:
             anchor="w",
             cursor="hand2",
         )
-        current_game_label.pack(anchor="w", pady=(self._ui_px(3), 0))
+        current_game_label.configure(justify="left")
+        current_game_label.pack(anchor="w", fill="x", pady=(self._ui_px(3), 0))
+        self._wrap_to_label_width(current_game_label)
         current_game_label.bind(
             "<Button-1>",
             self._open_current_game_in_library,
@@ -45976,14 +46397,42 @@ class TrackerApp:
             dashboard_metadata_separator_two,
         )
 
+        # The editing entry point must survive even an entirely empty dashboard.
+        tools = tk.Frame(self.main_shell, bg=STREAM_DESK["window"],
+                         padx=dashboard_px(22), pady=dashboard_y_px(6))
+        self._dashboard_tools = tools
+        tools.grid(row=0, column=0, columnspan=2, sticky="ew")
+        tools.columnconfigure(1, weight=1)
         live_pill = tk.Frame(
-            header,
+            tools,
             bg="#172A20",
             padx=self._ui_px(10),
             pady=self._ui_px(6),
             bd=0,
         )
-        live_pill.grid(row=0, column=1, sticky="e")
+        live_pill.grid(row=0, column=0, sticky="w")
+        self._dashboard_layout_name = tk.Label(
+            tools, text=self.config.get("dashboard_active_layout", "Default"),
+            bg=STREAM_DESK["window"], fg=STREAM_DESK["muted"], anchor="e", width=1,
+            font=("Segoe UI", 10, "bold"),
+        )
+        self._dashboard_layout_name.grid(row=0, column=1, sticky="ew", padx=dashboard_px(10))
+        self._dashboard_layout_name.bind("<Configure>", self._fit_dashboard_layout_name)
+        for index, (caption, action) in enumerate((
+            ("Layouts", lambda: dashboard_layouts.show_layout_menu(self, self._dashboard_layout_button, STREAM_DESK)),
+            ("Customize", self._edit_dashboard),
+            ("Compact Mode", self._toggle_compact_mode),
+        )):
+            tool_button = self._make_action_button(
+                tools, text=caption, command=action,
+                bg=STREAM_DESK["surface_alt"], active_bg=STREAM_DESK["selected"],
+                width=0, font_size=9, pad_y=4,
+            )
+            tool_button.grid(row=0, column=index + 2, padx=(dashboard_px(6) if index else 0, 0))
+            if caption == "Layouts":
+                self._dashboard_layout_button = tool_button
+            if caption == "Compact Mode":
+                self._bind_pointer_tooltip(tool_button, "Compact Mode (Ctrl+M)")
         tk.Label(
             live_pill,
             text="●",
@@ -45995,52 +46444,58 @@ class TrackerApp:
             live_pill,
             text="Tracking live",
             font=("Segoe UI", 9, "bold"),
-            fg="#9EE7B7",
+            fg=STREAM_DESK["text_strong"],
             bg="#172A20",
         ).pack(side="left")
 
         self.stream_dashboard_header = header
+        bind_title_hold(mode_row.winfo_children()[0], self._edit_dashboard)
+        sram_card = tk.Frame(body, bg="#15271F", bd=0,
+                             highlightbackground=STREAM_DESK["border"], highlightthickness=1)
         self.mister_sram_dashboard_prompt = tk.Frame(
-            parent,
+            sram_card,
             bg="#15271F",
             padx=dashboard_px(20),
             pady=dashboard_y_px(9),
             bd=0,
-            highlightbackground="#28533C",
-            highlightthickness=1,
         )
-        tk.Label(
+        self.mister_sram_dashboard_prompt.pack(fill="both", expand=True)
+        sram_title = tk.Label(
             self.mister_sram_dashboard_prompt,
             text="●  MiSTer SRAM autosave",
             font=("Segoe UI", 9, "bold"),
             fg=STREAM_DESK["green"],
             bg="#15271F",
-        ).pack(side="left")
-        tk.Label(
+        )
+        sram_title.pack(anchor="w")
+        bind_title_hold(sram_title, self._edit_dashboard)
+        sram_status = tk.Label(
             self.mister_sram_dashboard_prompt,
             textvariable=self.mister_sram_dashboard_status_var,
+            justify="left", anchor="w",
             font=("Segoe UI", 9),
             fg=STREAM_DESK["text_strong"],
             bg="#15271F",
-        ).pack(
-            side="left",
-            fill="x",
-            expand=True,
-            padx=(dashboard_px(14), dashboard_px(12)),
         )
-        tk.Label(
+        sram_status.pack(fill="x")
+        self._wrap_to_label_width(sram_status)
+        sram_schedule = tk.Label(
             self.mister_sram_dashboard_prompt,
             text=(
                 "Every 5 min  ·  level clear  ·  checkpoint  ·  overworld"
             ),
+            justify="left", anchor="w",
             font=("Segoe UI", 8),
             fg=STREAM_DESK["muted"],
             bg="#15271F",
-        ).pack(side="right")
+        )
+        sram_schedule.pack(fill="x")
+        self._wrap_to_label_width(sram_schedule)
+        self.stream_dashboard_resize_callback = None
         self._refresh_mister_sram_dashboard_prompt()
 
         timeline = tk.Frame(
-            parent,
+            body,
             bg=STREAM_DESK["surface_deep"],
             padx=dashboard_px(20),
             pady=dashboard_y_px(17),
@@ -46048,26 +46503,27 @@ class TrackerApp:
             highlightbackground=STREAM_DESK["border"],
             highlightthickness=1,
         )
-        timeline.pack(fill="x")
         timeline_head = tk.Frame(
             timeline,
             bg=STREAM_DESK["surface_deep"],
             bd=0,
         )
         timeline_head.pack(fill="x")
-        tk.Label(
+        timeline_head.columnconfigure(1, weight=1)
+        timeline_title = tk.Label(
             timeline_head,
             text="Session timeline",
             font=("Segoe UI", 12, "bold"),
             fg=STREAM_DESK["text_strong"],
             bg=STREAM_DESK["surface_deep"],
-        ).pack(side="left")
+        )
+        timeline_title.grid(row=0, column=0, sticky="w")
         timeline_metrics = tk.Frame(
             timeline_head,
             bg=STREAM_DESK["surface_deep"],
             bd=0,
         )
-        timeline_metrics.pack(side="right")
+        timeline_metrics.grid(row=0, column=2, sticky="e")
         self.stream_dashboard_timeline_exits_label = tk.Label(
             timeline_metrics,
             textvariable=self.exits_var,
@@ -46097,7 +46553,8 @@ class TrackerApp:
             bg=STREAM_DESK["surface_deep"], fg=STREAM_DESK["green"],
             font=("Segoe UI", 10, "bold"), cursor="hand2", anchor="w",
         )
-        live_song.pack(side="left", fill="x", expand=True, padx=dashboard_px(16))
+        live_song.configure(justify="left")
+        self._wrap_to_label_width(live_song)
         live_song.bind("<Button-1>", lambda event: self.live_music.open(MarioCheckbutton))
         self.stream_dashboard_timeline_canvas = tk.Canvas(
             timeline,
@@ -46106,42 +46563,17 @@ class TrackerApp:
             bd=0,
             highlightthickness=0,
         )
-        self.stream_dashboard_timeline_canvas.pack(fill="x")
+        self.stream_dashboard_timeline_canvas.pack(fill="x", expand=True)
         self.stream_dashboard_timeline_canvas.bind(
             "<Configure>",
             lambda _event: self._refresh_session_timeline(),
             add="+",
         )
 
-        body = tk.Frame(
-            parent,
-            bg=STREAM_DESK["window"],
-            padx=dashboard_px(22),
-            pady=dashboard_y_px(18),
-            bd=0,
-        )
-        # These cards should be as tall as their content.  Expanding this
-        # host made both panels consume every spare pixel on tall displays,
-        # leaving a large empty box below the useful controls.
-        body.pack(fill="x", expand=False)
-        body.columnconfigure(0, weight=1, uniform="dashboard_lists")
-        body.columnconfigure(1, weight=1, uniform="dashboard_lists")
-        body.rowconfigure(0, weight=0, minsize=0)
-        body.rowconfigure(1, weight=0, minsize=0)
-        body.rowconfigure(2, weight=0, minsize=0)
-
         run_body = self._stream_desk_card(
             body,
             "Current run",
             trailing_variable=self.game_timer_var,
-        )
-        run_body.stream_card.grid(
-            row=0,
-            column=0,
-            columnspan=2,
-            sticky="ew",
-            padx=0,
-            pady=(0, dashboard_y_px(8)),
         )
         stats = tk.Frame(run_body, bg=STREAM_DESK["surface"], bd=0)
         stats.pack(fill="x")
@@ -46181,14 +46613,14 @@ class TrackerApp:
             self._stream_desk_stat(
                 stats,
                 3,
-                "Game time",
+                "Game Time",
                 self.game_timer_var,
                 anchor="center",
             ),
             self._stream_desk_stat(
                 stats,
                 4,
-                "Level time",
+                "Level Time",
                 self.level_timer_var,
                 anchor="center",
             ),
@@ -46242,8 +46674,10 @@ class TrackerApp:
             bg=STREAM_DESK["surface"],
         ).pack(side="right")
 
-        actions = tk.Frame(run_body, bg=STREAM_DESK["surface"], bd=0)
-        actions.pack(fill="x", pady=(self._ui_px(3), 0))
+        # One set of controls can live in Current run or in its own widget.
+        controls_body = self._stream_desk_card(body, "Run controls")
+        actions = tk.Frame(body, bg=STREAM_DESK["surface"], bd=0)
+        actions.pack(in_=run_body, fill="x", pady=(self._ui_px(3), 0))
         self.stream_dashboard_actions_host = actions
         for action_column in range(3):
             actions.columnconfigure(
@@ -46333,14 +46767,6 @@ class TrackerApp:
             "Up next",
             trailing_text="Queue",
         )
-        queue_body.stream_card.grid(
-            row=1,
-            column=0,
-            columnspan=1,
-            sticky="nsew",
-            padx=(0, dashboard_px(6)),
-            pady=(dashboard_y_px(8), 0),
-        )
         queue_games = self._dashboard_up_next_games(3)
         while len(queue_games) < 3:
             queue_games.append({})
@@ -46394,7 +46820,8 @@ class TrackerApp:
                     pady=dashboard_y_px(16),
                     bd=0,
                 )
-                row.pack(fill="x")
+                row.pack(fill="x", expand=True)
+                card_body.game_rows.append(row)
                 if index > 1:
                     tk.Frame(
                         card_body,
@@ -46451,6 +46878,7 @@ class TrackerApp:
                     index - 1,
                 )
 
+        queue_body.game_rows = []
         add_dashboard_game_rows(
             queue_body,
             queue_games,
@@ -46465,14 +46893,35 @@ class TrackerApp:
             "Recently Played",
             trailing_text="History",
         )
-        recent_body.stream_card.grid(
-            row=1,
-            column=1,
-            columnspan=1,
-            sticky="nsew",
-            padx=(dashboard_px(6), 0),
-            pady=(dashboard_y_px(8), 0),
-        )
+        panel_cards = {
+            "game": game_card,
+            "sram": sram_card,
+            "timeline": timeline,
+            "run": run_body.stream_card,
+            "controls": controls_body.stream_card,
+            "queue": queue_body.stream_card,
+            "recent": recent_body.stream_card,
+        }
+        if self.banner_frame is not None:
+            panel_cards["banner"] = self.banner_frame
+            bind_title_hold(self.banner_label, self._edit_dashboard)
+        self._dashboard_cards = panel_cards
+        self._dashboard_heads = {
+            "timeline": timeline_head,
+            "run": run_body.stream_header,
+            "controls": controls_body.stream_header,
+            "queue": queue_body.stream_header,
+            "recent": recent_body.stream_header,
+        }
+        for key, (card, head) in build_widgets(
+            self, body, STREAM_DESK, self._edit_dashboard, MarioCheckbutton
+        ).items():
+            panel_cards[key] = card
+            self._dashboard_heads[key] = head
+        for title in (timeline_title, run_body.stream_title_label,
+                      queue_body.stream_title_label, recent_body.stream_title_label,
+                      controls_body.stream_title_label):
+            bind_title_hold(title, self._edit_dashboard)
         recent_games = self._dashboard_recently_played_games(3)
         while len(recent_games) < 3:
             recent_games.append({})
@@ -46480,6 +46929,7 @@ class TrackerApp:
         recent_title_labels: list[tk.Label] = []
         self.stream_dashboard_recent_title_vars = []
         self.stream_dashboard_recent_difficulty_vars = []
+        recent_body.game_rows = []
         add_dashboard_game_rows(
             recent_body,
             recent_games,
@@ -46549,9 +46999,25 @@ class TrackerApp:
         recent_library_button.pack(fill="x")
 
         dashboard_layout_signature: tuple | None = None
+        dashboard_geometry: tuple | None = None
+        layout_sources = {body, self.root, self.main_canvas, *panel_cards.values()}
+        # A short requested height first consumes decorative padding. Tk keeps
+        # the remaining content at its natural height, even with long labels.
+        padding_groups = {
+            "game": (160, [header]), "sram": (130, [self.mister_sram_dashboard_prompt]),
+            "timeline": (196, [timeline]), "run": (295, [run_body, *run_stat_cards]),
+            "queue": (325, [queue_body, *queue_body.game_rows]),
+            "recent": (325, [recent_body, *recent_body.game_rows]),
+            "controls": (145, [controls_body]),
+        }
+        base_padding = {frame: int(frame.cget("pady"))
+                        for _, frames in padding_groups.values() for frame in frames}
+        compact_cards = set()
 
         def resize_dashboard_panels(event=None) -> None:
-            nonlocal dashboard_layout_signature
+            nonlocal dashboard_layout_signature, dashboard_geometry
+            if event is not None and event.widget not in layout_sources:
+                return
             try:
                 body_width = max(1, int(body.winfo_width()))
                 dashboard_viewport = getattr(self, "main_canvas", None)
@@ -46567,16 +47033,79 @@ class TrackerApp:
                 # reliably switch to the stacked layout.
                 visible_body_width = max(
                     1,
-                    min(viewport_width, root_width) - self._ui_px(44),
+                    min(viewport_width, root_width) - 2 * dashboard_px(22),
                 )
-                available_width = min(body_width, visible_body_width)
-                split_game_lists = available_width >= self._ui_px(900)
-                list_gap = self._ui_px(12)
-                run_width = available_width
-                queue_width = (
-                    max(1, (available_width - list_gap) // 2)
-                    if split_game_lists
-                    else available_width
+                available_width = max(1, min(body_width - 2 * dashboard_px(22), visible_body_width))
+                editor = self.dashboard_editor
+                panels = editor.panels if editor else self.config["dashboard_panels"]
+                unavailable = set(PANEL_TITLES) - panel_cards.keys()
+                if not self._dashboard_mister_active:
+                    unavailable.add("sram")
+                use_grid = editor is not None or any("cell" in p for p in panels)
+                positions = panel_positions(panels, available_width, self._ui_px, unavailable, grid=use_grid)
+                heights = {item["id"]: item["height"] for item in panels}
+                if editor:
+                    editor.layout_width = available_width
+                    editor.unavailable = unavailable
+                    editor.positions = positions
+
+                # Keep the whole board in one expanding grid cell. Independent
+                # insets let real cards sit at any X/Y while Tk still measures
+                # their live content and grows the scrollable area.
+                gap = dashboard_px(9)
+                natural = {key: editor.content_height(key) if editor else panel_cards[key].winfo_reqheight()
+                           for key in positions}
+                sizes = {key: max(natural[key], self._ui_px(heights[key])) for key in positions}
+                if "banner" in positions:
+                    target = self._ui_px(heights["banner"])
+                    sizes["banner"] = min(target, self._ui_px(420)) if target else self.banner_height
+                geometry = (
+                    available_width, tuple(positions.items()), tuple(sizes.items()), tuple(natural.items()),
+                    tuple((p["id"], p.get("x"), p.get("y"), p.get("cell")) for p in panels),
+                    tuple(heights.items()), self.main_ui_scale, gap, editor is not None,
+                )
+                if geometry != dashboard_geometry:
+                    dashboard_geometry = geometry
+                    if use_grid:
+                        grid = DashboardGrid(available_width, gap, self.main_ui_scale)
+                        slots = grid.arrange(panels, positions, natural, self.banner_height,
+                                             editing=editor is not None)
+                        boxes = {key: grid.box(cell) for key, cell in slots.items()}
+                    else:
+                        # Show pre-grid layouts unchanged until they are edited.
+                        boxes = widget_boxes(panels, positions, available_width, sizes, gap,
+                                             self.main_ui_scale)
+                    # Set both insets so odd pixel heights can align exactly.
+                    board_height = max((y + h for _, y, _, h in boxes.values()), default=1)
+                    if editor:
+                        board_height = editor.set_board(grid, slots, boxes, board_height)
+                    body.rowconfigure(0, minsize=board_height)
+                    for key, card in panel_cards.items():
+                        if key not in boxes:
+                            card.grid_remove()
+                            continue
+                        left, top, width, height = boxes[key]
+                        if key == "banner":
+                            card.configure(height=height)
+                        card.grid_configure(
+                            row=0, column=0, sticky="nsew",
+                            padx=(left, max(0, available_width - left - width)),
+                            pady=(top, board_height - top - height),
+                        )
+                    # An expanded grid can outgrow its current canvas window
+                    # without a Configure event. Recheck after Tk measures it.
+                    body.after(25, self._queue_main_canvas_layout)
+
+                def panel_width(key):
+                    span = positions[key][2] if key in positions else 100
+                    return round((available_width + gap) * span / 100) - gap
+
+                run_width = panel_width("run")
+                queue_width = panel_width("queue")
+                controls_width = panel_width("controls") if "controls" in positions else run_width
+                stack_song = editor is not None or panel_width("timeline") < self._ui_px(760)
+                recent_wraplength = max(
+                    self._ui_px(105), panel_width("recent") - self._ui_px(190)
                 )
                 if run_width < self._ui_px(520):
                     stat_columns = 2
@@ -46586,9 +47115,9 @@ class TrackerApp:
                     stat_columns = 5
                 run_action_columns = (
                     1
-                    if run_width < self._ui_px(500)
+                    if controls_width < self._ui_px(500)
                     else 2
-                    if run_width < self._ui_px(760)
+                    if controls_width < self._ui_px(760)
                     else 3
                 )
                 queue_action_columns = (
@@ -46602,8 +47131,12 @@ class TrackerApp:
                     self._ui_px(105),
                     queue_width - self._ui_px(190),
                 )
-                visible_stat_cards = list(run_stat_cards)
+                # Pull a metric out of the group while its standalone card is on
+                # the dashboard. Hiding the standalone card puts the metric back.
+                visible_stat_cards = [card for card, key in zip(run_stat_cards, RUN_STATS)
+                                      if key not in positions]
                 stat_columns = min(stat_columns, len(visible_stat_cards))
+                show_progress = "progress" not in positions and not self.non_smw_mode_active
                 visible_run_action_buttons = (
                     self.stream_dashboard_generic_action_buttons
                     if self.non_smw_mode_active
@@ -46611,7 +47144,12 @@ class TrackerApp:
                 )
                 signature = (
                     self.non_smw_mode_active,
-                    split_game_lists,
+                    available_width,
+                    tuple(positions.items()),
+                    editor is not None,
+                    tuple(heights.items()),
+                    stack_song,
+                    recent_wraplength // max(1, self._ui_px(20)),
                     stat_columns,
                     run_action_columns,
                     queue_action_columns,
@@ -46620,43 +47158,50 @@ class TrackerApp:
                 if signature == dashboard_layout_signature:
                     return
                 dashboard_layout_signature = signature
-                body.columnconfigure(
-                    0,
-                    weight=1,
-                    uniform="dashboard_lists" if split_game_lists else "",
-                )
-                body.columnconfigure(
-                    1,
-                    weight=1 if split_game_lists else 0,
-                    uniform="dashboard_lists" if split_game_lists else "",
-                )
-                body.rowconfigure(0, weight=0, minsize=0)
-                body.rowconfigure(1, weight=0, minsize=0)
-                body.rowconfigure(2, weight=0, minsize=0)
-                run_body.stream_card.grid_configure(
-                    row=0,
-                    column=0,
-                    columnspan=2,
-                    padx=0,
-                    pady=(0, dashboard_y_px(8)),
-                    sticky="ew",
-                )
-                queue_body.stream_card.grid_configure(
-                    row=1,
-                    column=0,
-                    columnspan=1 if split_game_lists else 2,
-                    padx=(0, dashboard_px(6)) if split_game_lists else 0,
-                    pady=(dashboard_y_px(8), 0),
-                    sticky="nsew" if split_game_lists else "ew",
-                )
-                recent_body.stream_card.grid_configure(
-                    row=1 if split_game_lists else 2,
-                    column=1 if split_game_lists else 0,
-                    columnspan=1 if split_game_lists else 2,
-                    padx=(dashboard_px(6), 0) if split_game_lists else 0,
-                    pady=(dashboard_y_px(8), 0),
-                    sticky="nsew" if split_game_lists else "ew",
-                )
+                if editor:
+                    editor._paint_sizes()
+                for key, (limit, frames) in padding_groups.items():
+                    short = 0 < heights[key] < limit
+                    if short == (key in compact_cards):
+                        continue
+                    if short:
+                        compact_cards.add(key)
+                    else:
+                        compact_cards.discard(key)
+                    for frame in frames:
+                        frame.configure(pady=self._ui_px(5) if short else base_padding[frame])
+                if "song" in positions:
+                    live_song.grid_remove()
+                else:
+                    live_song.grid(
+                        row=1 if stack_song else 0, column=0 if stack_song else 1,
+                        columnspan=3 if stack_song else 1, sticky="ew",
+                        padx=0 if stack_song else dashboard_px(16),
+                        pady=(dashboard_y_px(4) if stack_song else 0, 0),
+                    )
+                if visible_stat_cards:
+                    stats.pack(fill="x")
+                else:
+                    stats.pack_forget()
+                if show_progress:
+                    progress_host.pack(fill="x", pady=(self._ui_px(14), 0))
+                    progress_row.pack(fill="x")
+                else:
+                    progress_host.pack_forget()
+                    progress_row.pack_forget()
+                # Pack in the same order after a hidden metric is restored.
+                ordered = [stats] if visible_stat_cards else []
+                if show_progress:
+                    ordered.extend([progress_host, progress_row])
+                actions_target = controls_body if "controls" in positions else run_body
+                if actions.pack_info().get("in") != actions_target:
+                    actions.pack_forget()
+                    actions.pack(in_=actions_target, fill="x", pady=(self._ui_px(3), 0))
+                if actions_target is run_body:
+                    ordered.append(actions)
+                for previous, following in zip(ordered, ordered[1:]):
+                    following.pack_configure(after=previous)
+                actions.lift()
 
                 for column in range(5):
                     stats.columnconfigure(
@@ -46741,13 +47286,20 @@ class TrackerApp:
                         ),
                         sticky="ew",
                     )
-                for title_label in (*queue_title_labels, *recent_title_labels):
+                for title_label in queue_title_labels:
                     title_label.configure(wraplength=title_wraplength)
+                for title_label in recent_title_labels:
+                    title_label.configure(wraplength=recent_wraplength)
             except tk.TclError:
                 return
 
         self.stream_dashboard_resize_callback = resize_dashboard_panels
         body.bind("<Configure>", resize_dashboard_panels, add="+")
+        body.bind("<Configure>", self._queue_main_canvas_layout, add="+")
+        header.bind("<Configure>", self._queue_main_canvas_layout, add="+")
+        self.mister_sram_dashboard_prompt.bind(
+            "<Configure>", self._queue_main_canvas_layout, add="+"
+        )
         dashboard_viewport = getattr(self, "main_canvas", None)
         if dashboard_viewport is not None:
             dashboard_viewport.bind(
@@ -46858,65 +47410,8 @@ class TrackerApp:
             if timer_label is not None:
                 timer_label.pack(side="left")
 
-            progress_host = getattr(
-                self,
-                "stream_dashboard_progress_host",
-                None,
-            )
-            progress_row = getattr(
-                self,
-                "stream_dashboard_progress_row",
-                None,
-            )
-            if progress_host is not None and progress_row is not None:
-                if self.non_smw_mode_active:
-                    progress_host.pack_forget()
-                    progress_row.pack_forget()
-                else:
-                    actions_host = getattr(
-                        self,
-                        "stream_dashboard_actions_host",
-                        None,
-                    )
-                    progress_host.pack(
-                        fill="x",
-                        pady=(self._ui_px(14), 0),
-                        before=actions_host,
-                    )
-                    progress_row.pack(fill="x", before=actions_host)
-
-            stats_frame = getattr(
-                self,
-                "stream_dashboard_stats_frame",
-                None,
-            )
-            stat_cards = list(
-                getattr(self, "stream_dashboard_run_stat_cards", ())
-            )
-            if stats_frame is not None and len(stat_cards) >= 5:
-                for stat_card in stat_cards:
-                    stat_card.grid_forget()
-                for column in range(5):
-                    stats_frame.columnconfigure(column, weight=0)
-                visible_indices = (0, 1, 2, 3, 4)
-                for display_column, card_index in enumerate(visible_indices):
-                    stats_frame.columnconfigure(
-                        display_column,
-                        weight=1,
-                        uniform="run_stats",
-                    )
-                    stat_cards[card_index].grid(
-                        row=0,
-                        column=display_column,
-                        sticky="nsew",
-                        padx=(
-                            0
-                            if display_column == 0
-                            else self._ui_px(5),
-                            0,
-                        ),
-                    )
-
+            # The dashboard resize callback owns the stat grid, progress
+            # display and controls, including individually detached widgets.
             mode_controls = getattr(
                 self,
                 "stream_dashboard_mode_controls_host",
@@ -48950,17 +49445,12 @@ class TrackerApp:
             if platform_variable is not None
             else self.config.get("selected_platform", "")
         )
-        try:
-            if platform_name == "MiSTer":
-                if not prompt.winfo_manager():
-                    prompt.pack(
-                        fill="x",
-                        after=self.stream_dashboard_header,
-                    )
-            elif prompt.winfo_manager():
-                prompt.pack_forget()
-        except tk.TclError:
-            pass
+        active = platform_name == "MiSTer"
+        if getattr(self, "_dashboard_mister_active", None) != active:
+            self._dashboard_mister_active = active
+            resize = getattr(self, "stream_dashboard_resize_callback", None)
+            if callable(resize):
+                resize()
 
     def _record_mister_sram_save_success(
         self,
@@ -52335,7 +52825,9 @@ class TrackerApp:
                 getattr(self, "active_settings_section_name", "Platform")
             ),
         }.get(active_page_key)
-        if page_refresh is not None:
+        if getattr(self, "dashboard_editor", None) is not None:
+            self.dashboard_editor.refresh_theme()
+        elif page_refresh is not None:
             self.root.after_idle(page_refresh)
 
         feedback_process = getattr(
@@ -52823,6 +53315,16 @@ class TrackerApp:
             if dark
             else light_foregrounds
         )
+
+        if isinstance(widget, MarioCheckbutton):
+            # Tk keeps hover colors separate from the normal label colors.
+            for option, palette in (
+                ("activebackground", background_map),
+                ("activeforeground", foreground_map),
+            ):
+                replacement = palette.get(str(widget.cget(option)).casefold())
+                if replacement:
+                    widget.configure(**{option: replacement})
 
         for option in (
             "background",
@@ -53718,8 +54220,9 @@ class TrackerApp:
         *,
         initialvalue: str = "",
         parent: tk.Widget | None = None,
+        choices: tuple[str, ...] = (),
     ) -> str | None:
-        """Use Stream Desk chrome for the app's editable text prompt."""
+        """Prompt for text, optionally offering saved values in an editable dropdown."""
         owner = parent or self.root
         value = {"result": None}
         variable = tk.StringVar(value=str(initialvalue))
@@ -53775,21 +54278,36 @@ class TrackerApp:
             anchor="w",
             justify="left",
         ).pack(fill="x", pady=(0, self._ui_px(9)))
-        entry = tk.Entry(
-            card,
-            textvariable=variable,
-            font=("Segoe UI", 11),
-            fg=STREAM_DESK["text_strong"],
-            bg=STREAM_DESK["surface_deep"],
-            insertbackground=STREAM_DESK["text_strong"],
-            selectbackground=STREAM_DESK["selected"],
-            selectforeground=STREAM_DESK["text_strong"],
-            relief="flat",
-            highlightbackground=STREAM_DESK["border_strong"],
-            highlightcolor=STREAM_DESK["green"],
-            highlightthickness=1,
-            justify="left",
-        )
+        if choices:
+            # Clam otherwise paints the arrow button nearly white on hover in dark mode.
+            picker_style = "Prompt.TCombobox"
+            ttk.Style(card).map(
+                picker_style,
+                background=[("pressed", STREAM_DESK["border_strong"]),
+                            ("active", STREAM_DESK["border"]),
+                            ("!disabled", STREAM_DESK["selected"])],
+                arrowcolor=[("!disabled", STREAM_DESK["text_strong"])],
+            )
+            entry = ttk.Combobox(
+                card, textvariable=variable, values=choices, state="normal",
+                style=picker_style, height=8, font=("Segoe UI", 11),
+            )
+        else:
+            entry = tk.Entry(
+                card,
+                textvariable=variable,
+                font=("Segoe UI", 11),
+                fg=STREAM_DESK["text_strong"],
+                bg=STREAM_DESK["surface_deep"],
+                insertbackground=STREAM_DESK["text_strong"],
+                selectbackground=STREAM_DESK["selected"],
+                selectforeground=STREAM_DESK["text_strong"],
+                relief="flat",
+                highlightbackground=STREAM_DESK["border_strong"],
+                highlightcolor=STREAM_DESK["green"],
+                highlightthickness=1,
+                justify="left",
+            )
         entry.pack(fill="x", ipady=self._ui_px(8))
 
         def finish(accepted: bool) -> None:
@@ -58568,6 +59086,7 @@ class TrackerApp:
         )
         if initial_settings_section not in {
             "Platform",
+            "Dashboard",
             "File Locations",
             "Storage",
             "Streamer.bot",
@@ -58661,6 +59180,7 @@ class TrackerApp:
         )
         settings_section_names = (
             "Platform",
+            "Dashboard",
             "File Locations",
             "Storage",
             "Streamer.bot",
@@ -58672,6 +59192,7 @@ class TrackerApp:
         )
         settings_sidebar_section_names = (
             "Platform",
+            "Dashboard",
             "File Locations",
             "Storage",
             "Streamer.bot",
@@ -58683,6 +59204,7 @@ class TrackerApp:
         )
         settings_section_icons = {
             "Platform": "super_nintendo_console",
+            "Dashboard": "dashboard",
             "File Locations": "windows_file",
             "Storage": "nvme",
             "Streamer.bot": "streamerbot",
@@ -58711,6 +59233,7 @@ class TrackerApp:
         self.guided_app_setup_button = None
 
         def show_settings_section(section_name: str) -> None:
+            search.clear()
             try:
                 ensure_settings_section(section_name)
             except NameError:
@@ -58736,7 +59259,10 @@ class TrackerApp:
             if selected_panel is not None:
                 active_settings_section["name"] = section_name
                 self.active_settings_section_name = section_name
-                selected_panel.tkraise()
+                for panel in settings_panels.values():
+                    if panel is not selected_panel and panel.winfo_manager():
+                        panel.grid_remove()
+                selected_panel.grid(row=0, column=0, sticky="nsew")
                 try:
                     settings_content_canvas.yview_moveto(0.0)
                     settings_content_canvas.after_idle(
@@ -59062,7 +59588,6 @@ class TrackerApp:
                 bg=STREAM_DESK["window"],
                 bd=0,
             )
-            section_panel.grid(row=0, column=0, sticky="nsew")
             settings_panels[section_name] = section_panel
 
         body = self._create_centered_page_panel(
@@ -59093,6 +59618,19 @@ class TrackerApp:
         file_body.columnconfigure(0, weight=1)
         settings_section_bodies["Platform"] = file_body
         settings_sections_built.add("Platform")
+
+        dashboard_body = self._create_centered_page_panel(
+            settings_panels["Dashboard"],
+            outer_bg=STREAM_DESK["window"], panel_bg=STREAM_DESK["surface"],
+            border=STREAM_DESK["border"], max_width=1200,
+            padx=18, pady=16, outer_pad=0,
+        )
+        dashboard_settings = DashboardSettings(
+            self, dashboard_body, STREAM_DESK, MarioCheckbutton, UI_SCALE_PERCENT_OPTIONS,
+        )
+        settings_section_bodies["Dashboard"] = dashboard_body
+        dashboard_body.bind("<Configure>", sync_settings_content_width, add="+")
+        settings_sections_built.add("Dashboard")
 
         local_sni = tk.StringVar(
             value=self.sni_path_var.get()
@@ -62580,8 +63118,13 @@ class TrackerApp:
                         "id": action_id,
                         "name": action_name,
                     }
+            display_values = dashboard_settings.values()
+            display_changed = any(
+                self.config.get(key) != value for key, value in display_values.items()
+            )
             self.config.update(
                 {
+                    **display_values,
                     "selected_platform": new_platform,
                     "sni_path": local_sni.get().strip(),
                     "qusb2snes_path": local_qusb.get().strip(),
@@ -62764,6 +63307,13 @@ class TrackerApp:
 
             if platform_changed:
                 self.root.after(150, self._on_platform_selected)
+
+            if display_changed and not language_changed:
+                dialog.destroy()
+                self.stream_dashboard_resize_callback()
+                self._queue_main_canvas_layout()
+                self._queue_responsive_ui_scale()
+                return
 
             self._show_localized_info(
                 APP_NAME,
@@ -63358,6 +63908,60 @@ class TrackerApp:
                 100,
                 apply_settings_responsive_layout,
             )
+
+        def open_search_result(section_name, caption):
+            # Stay in this dialog so switching sections retains unsaved edits.
+            show_settings_section(section_name)
+            nav_viewport.reveal(settings_nav_rows[section_name])
+            if section_name == caption:
+                return
+
+            # A newly built page can take several layout passes to finish
+            # wrapping. Measure it only once all its rows have been mapped.
+            dialog.update_idletasks()
+            target = self.settings_action_buttons.get((section_name, caption))
+            if target is None:
+                names = {
+                    _settings_search_text(caption),
+                    _settings_search_text(self._translate_ui_text(caption)),
+                }
+                target = next((
+                    widget for widget in iter_settings_widgets(settings_panels[section_name])
+                    if isinstance(widget, (tk.Label, tk.Checkbutton, OutlinedLabel, OutlinedButton))
+                    and widget.winfo_ismapped()
+                    and _settings_search_text(widget.cget("text")) in names
+                ), None)
+            if target is None or not target.winfo_ismapped():
+                return
+            offset = target.winfo_rooty() - settings_content_stack.winfo_rooty()
+            margin = settings_content_canvas.winfo_height() // 3
+            settings_content_canvas.yview_moveto(
+                max(0, offset - margin) / max(1, settings_content_stack.winfo_height())
+            )
+            accent = STREAM_DESK["green"]
+            if target.cget("bg") == accent:
+                accent = STREAM_DESK["window"]
+            marker = tk.Frame(target, bg=accent, bd=0)
+            marker.place(relx=0.5, rely=1, anchor="s", relwidth=0.94, height=self._ui_px(3))
+            self.root.after(2200, lambda: marker.winfo_exists() and marker.destroy())
+
+        search = _SettingsSearch(title_bar, settings_form_area, self, open_search_result)
+        search.pack(side="right")
+        search.add_pages(settings_sidebar_section_names)
+        for page, groups in (
+            ("Storage", storage_settings_groups), ("OBS", obs_settings_groups),
+            ("About & Updates", updates_settings_groups), ("Help", help_settings_groups),
+        ):
+            for group_title, actions in groups:
+                for caption, _ in actions:
+                    search.add(page, caption, group_title)
+        for caption, variable in option_definitions + automation_options:
+            keywords = "tracker automation"
+            if variable is local_mister_save_sram_after_level:
+                keywords += " autosave save ram checkpoint"
+            search.add("Platform", caption, keywords)
+        for _, caption in STREAMERBOT_EVENT_DEFINITIONS + STREAMERBOT_CONTROL_DEFINITIONS:
+            search.add("Streamer.bot", caption, "action mapping control")
 
         dialog.protocol(
             "WM_DELETE_WINDOW",
@@ -65928,7 +66532,7 @@ class TrackerApp:
 
         if (
             self.banner_source_image is None
-            or not hasattr(self, "banner_frame")
+            or getattr(self, "banner_frame", None) is None
             or ImageFilter is None
         ):
             return

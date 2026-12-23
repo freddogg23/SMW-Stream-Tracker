@@ -1,5 +1,5 @@
 param(
-    [string]$Version = '2.3.0',
+    [string]$Version = '2.4.0',
     [string]$ReleaseBaseUrl = 'https://github.com/freddogg23/SMW-Stream-Tracker/releases/download/v',
     [string]$OutputManifestPath = '',
     [switch]$SkipAppBuild,
@@ -323,6 +323,11 @@ $sourceItems = @(
     'smw_live_rom.py',
     'smw_live_share.py',
     'smw_music_live_ui.py',
+    'smw_dashboard.py',
+    'smw_dashboard_editor.py',
+    'smw_dashboard_layouts.py',
+    'smw_dashboard_widgets.py',
+    'smw_compact.py',
     'smw_music_score.py',
     'smw_shared_music.py',
     'smw_stock_music.py',

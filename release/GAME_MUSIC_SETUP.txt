@@ -1,10 +1,10 @@
 SMW STREAM TRACKER
-Game music and Twitch sharing | Windows v2.3.0 | Community game matches
+Game music and Twitch sharing | Windows v2.4.0 | Community game matches
 ================================================================
 
 GETTING STARTED
 
-Install SMWStreamTracker_Setup_2.3.0.exe or use the updater if you already
+Install SMWStreamTracker_Setup_2.4.0.exe or use the updater if you already
 have SMW Stream Tracker installed. You can also run SMWStreamTracker.exe
 directly. Close other copies first because they share the same settings.
 

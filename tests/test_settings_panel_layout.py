@@ -86,6 +86,31 @@ class SettingsPanelLayoutTests(unittest.TestCase):
         fit(SimpleNamespace(width=1300))
         self.assertEqual(check.winfo_reqheight(), natural)
 
+    def test_checked_rows_keep_the_theme_background_and_readable_hover_text(self):
+        dark = tracker.STREAM_DESK_DARK
+        light = tracker.STREAM_DESK_LIGHT
+        for options in ({}, {"selectcolor": "#FFFFFF"}):
+            with self.subTest(options=options):
+                value = tk.BooleanVar(self.form, True)
+                check = tracker.MarioCheckbutton(
+                    self.form, text="Show dashboard banner", variable=value,
+                    bg=dark["surface_alt"], fg=dark["text_strong"], **options,
+                )
+                for palette in (dark, light, dark):
+                    self.app._apply_widget_appearance(check, dark=palette is dark)
+                    # Empty selectcolor tells Tk to paint the row with its own
+                    # background. Only the custom indicator should change.
+                    self.assertEqual(str(check["selectcolor"]), "")
+                    self.assertEqual(check["background"], palette["surface_alt"])
+                    self.assertEqual(check["activebackground"], check["background"])
+                    self.assertEqual(check["foreground"], palette["text_strong"])
+                    self.assertEqual(check["activeforeground"], check["foreground"])
+                    self.assertNotEqual(check["image"], check["selectimage"])
+                    self.assertTrue(value.get())
+                    check.invoke()
+                    self.assertFalse(value.get())
+                    check.invoke()
+
     def test_platform_setup_options_and_automation_use_distinct_rows(self):
         source = inspect.getsource(tracker.TrackerApp._open_settings_dialog)
         rows = [
