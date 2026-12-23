@@ -692,7 +692,8 @@ class StreamerBotWebSocketIntegrationTests(unittest.TestCase):
         app.music_identifier_prefetch_session_id = "level-session"
         app.music_identifier_streamerbot_request = None
         app.music_identifier_thread = None
-        app.music_identifier_sources = {"Game Audio": {"token": "game"}}
+        game_source = {"token": "game"}
+        app._resolve_streamerbot_song_audio_source = MagicMock(return_value=game_source)
         app.root = MagicMock()
         app.root.after.return_value = "monitor-1"
         app.music_identifier_source_var = MagicMock()
@@ -709,13 +710,14 @@ class StreamerBotWebSocketIntegrationTests(unittest.TestCase):
         started = app._prefetch_streamerbot_current_level_song()
 
         self.assertTrue(started)
-        app._start_music_identifier.assert_called_once_with()
+        app._start_music_identifier.assert_called_once_with(source=game_source)
+        app.root.after.assert_not_called()
         self.assertIn(
             "reply immediately",
             app._set_streamerbot_control_status.call_args.args[0],
         )
 
-    def test_fresh_background_song_cache_avoids_another_audio_capture(self):
+    def test_held_song_stops_background_capture_even_on_long_levels(self):
         app = self.tracker.TrackerApp.__new__(self.tracker.TrackerApp)
         app.config = {
             "streamerbot_enabled": True,
@@ -733,7 +735,7 @@ class StreamerBotWebSocketIntegrationTests(unittest.TestCase):
         app._current_level_song_result = MagicMock(
             return_value={
                 "title": "A Song",
-                "_recognized_at_epoch": time.time(),
+                "_recognized_at_epoch": time.time() - 600,
             }
         )
         app._start_music_identifier = MagicMock(return_value=True)
@@ -742,10 +744,28 @@ class StreamerBotWebSocketIntegrationTests(unittest.TestCase):
 
         self.assertTrue(cached)
         app._start_music_identifier.assert_not_called()
-        app.root.after.assert_called_once_with(
-            self.tracker.MUSIC_IDENTIFIER_BACKGROUND_MONITOR_MS,
-            app._prefetch_streamerbot_current_level_song,
-        )
+        app.root.after.assert_not_called()
+
+    def test_goal_and_overworld_cannot_reuse_level_reward_or_prefetch(self):
+        app = self.tracker.TrackerApp.__new__(self.tracker.TrackerApp)
+        app.config = {"streamerbot_enabled": True, "streamerbot_song_reward_enabled": True}
+        app.worker = MagicMock(current_rom_key="test", streamerbot_level_session_id="level-1",
+                               current_amk_identity=None, _amk_finished_level=3,
+                               level_finished=True, current_mode=self.tracker.LEVEL_MODE)
+        app.music_identifier_prefetch_session_id = "level-1"
+        app._start_music_identifier = MagicMock()
+        self.assertEqual(app._current_tracker_music_context_key(), "")
+        self.assertFalse(app._prefetch_streamerbot_current_level_song())
+        app.worker.current_mode = self.tracker.OVERWORLD_MODE
+        app.worker._amk_finished_level = None
+        app.worker.level_finished = False
+        self.assertEqual(app._current_tracker_music_context_key(), "")
+        app.worker.current_amk_identity = (23, *self.tracker.AMK_OVERWORLD_CONTEXT)
+        app.worker.amk_map_session = "map-5"
+        key = app._current_tracker_music_context_key()
+        self.assertEqual(key, "test|amk|overworld|music:23|session:map-5")
+        self.assertFalse(app._prefetch_streamerbot_current_level_song())
+        app._start_music_identifier.assert_not_called()
 
     def test_song_match_can_be_saved_to_redemption_memory_context(self):
         app = self.tracker.TrackerApp.__new__(self.tracker.TrackerApp)
@@ -785,6 +805,7 @@ class StreamerBotWebSocketIntegrationTests(unittest.TestCase):
             "title": "Stickerbrush Symphony",
             "smwcentral_url": "https://www.smwcentral.net/?id=1",
             "_tracker_context_key": context,
+            "_tracker_audio_source": "application|game.exe",
         }
 
         with patch.object(self.tracker, "save_config") as save:
@@ -801,6 +822,7 @@ class StreamerBotWebSocketIntegrationTests(unittest.TestCase):
 
     def test_new_level_session_reuses_a_confirmed_rom_level_song(self):
         app = self.tracker.TrackerApp.__new__(self.tracker.TrackerApp)
+        app.config = {"streamerbot_song_reward_audio_source": "application|game.exe"}
         stable = "sha256:abc|translevel:2|room:20|music:8"
         live = stable + "|session:new-session"
         app._current_tracker_music_context_key = MagicMock(return_value=live)
@@ -811,6 +833,7 @@ class StreamerBotWebSocketIntegrationTests(unittest.TestCase):
                 "title": "Stickerbrush Symphony",
                 "smwcentral_url": "https://www.smwcentral.net/?id=1",
                 "_confirmed_by_user": True,
+                "_tracker_audio_source": "application|game.exe",
             }
         }
 
@@ -820,6 +843,46 @@ class StreamerBotWebSocketIntegrationTests(unittest.TestCase):
         self.assertTrue(result["_from_confirmed_level_memory"])
         self.assertEqual(result["_tracker_context_key"], live)
         self.assertIn(live, app.music_identifier_context_results)
+
+        app.config["streamerbot_song_reward_audio_source"] = "capture|input"
+        self.assertEqual(app._current_level_song_result(), {})
+
+    def test_external_confirmed_song_does_not_create_a_level_cache_entry(self):
+        app = self.tracker.TrackerApp.__new__(self.tracker.TrackerApp)
+        app._current_tracker_music_context_key = MagicMock(
+            return_value="rom|translevel:42|session:live"
+        )
+        app.music_identifier_confirmed_level_songs = {}
+        result = {"title": "Song playing in a browser"}
+
+        self.assertEqual(app._remember_confirmed_level_song(result), result)
+        self.assertEqual(app.music_identifier_confirmed_level_songs, {})
+
+    def test_song_reward_audio_selection_is_saved_separately(self):
+        app = self.tracker.TrackerApp.__new__(self.tracker.TrackerApp)
+        app.config = {"music_identifier_audio_source": "application|chrome.exe"}
+        app.music_identifier_source_var = MagicMock()
+        app.music_identifier_source_var.get.return_value = "Emulator"
+        app.music_identifier_reward_source_var = MagicMock()
+        app.music_identifier_detail_var = MagicMock()
+        app._streamerbot_song_audio_source_label = MagicMock(return_value="Emulator")
+        game_source = {"token": "application|game.exe", "capture_type": "process"}
+        browser_source = {"token": "application|chrome.exe", "is_browser": True}
+        app.music_identifier_sources = {"Emulator": game_source, "Chrome": browser_source}
+        app._scan_music_identifier_sources = MagicMock(
+            return_value=([browser_source, game_source], [])
+        )
+        app._translate_ui_text = str
+        with patch.object(self.tracker, "save_config") as save:
+            app._save_streamerbot_song_audio_source()
+            app.music_identifier_source_var.get.return_value = "Chrome"
+            app._save_streamerbot_song_audio_source()
+
+        save.assert_called_once()
+        self.assertEqual(app.config["music_identifier_audio_source"], "application|chrome.exe")
+        self.assertEqual(app.config["streamerbot_song_reward_audio_source"], "application|game.exe")
+        self.assertEqual(app._resolve_streamerbot_song_audio_source(), game_source)
+        app._scan_music_identifier_sources.assert_called_once_with(source_type="Application audio")
 
     def test_music_context_prefers_the_local_rom_sha256(self):
         app = self.tracker.TrackerApp.__new__(self.tracker.TrackerApp)
@@ -847,6 +910,7 @@ class StreamerBotWebSocketIntegrationTests(unittest.TestCase):
 
     def test_live_song_lookup_uses_memory_context_and_audio_identifier(self):
         app = self.tracker.TrackerApp.__new__(self.tracker.TrackerApp)
+        app.config = {"streamerbot_song_reward_audio_source": "application|game.exe"}
         request = {
             "sceneName": "SNES Scene",
             "userName": "Viewer",
@@ -854,13 +918,12 @@ class StreamerBotWebSocketIntegrationTests(unittest.TestCase):
         }
         app.music_identifier_streamerbot_request = None
         app.music_identifier_thread = None
-        app.music_identifier_sources = {}
-        app.music_identifier_source_var = MagicMock()
-        app.music_identifier_source_var.get.return_value = ""
+        app.music_identifier_sources = {"Chrome": {"token": "application|chrome.exe"}}
+        game_source = {"token": "application|game.exe"}
         app._current_tracker_music_context_key = MagicMock(
-            return_value="rom-key|translevel:42"
+            return_value="rom-key|translevel:42|session:live"
         )
-        app._refresh_music_identifier_sources = MagicMock()
+        app._resolve_streamerbot_song_audio_source = MagicMock(return_value=game_source)
         app._start_music_identifier = MagicMock(return_value=True)
         app._dispatch_streamerbot_song_response = MagicMock()
         app._set_streamerbot_control_status = MagicMock()
@@ -870,10 +933,10 @@ class StreamerBotWebSocketIntegrationTests(unittest.TestCase):
         self.assertTrue(started)
         self.assertEqual(
             app.music_identifier_streamerbot_request["_trackerMusicContextKey"],
-            "rom-key|translevel:42",
+            "rom-key|translevel:42|session:live",
         )
-        app._refresh_music_identifier_sources.assert_called_once_with()
-        app._start_music_identifier.assert_called_once_with()
+        app._resolve_streamerbot_song_audio_source.assert_called_once_with()
+        app._start_music_identifier.assert_called_once_with(source=game_source)
         app._dispatch_streamerbot_song_response.assert_not_called()
         self.assertIn(
             "listening to live game audio",
@@ -882,6 +945,7 @@ class StreamerBotWebSocketIntegrationTests(unittest.TestCase):
 
     def test_live_song_lookup_joins_an_identifier_already_running(self):
         app = self.tracker.TrackerApp.__new__(self.tracker.TrackerApp)
+        app.config = {"streamerbot_song_reward_audio_source": "application|game.exe"}
         request = {
             "sceneName": "SNES Scene",
             "userName": "Viewer",
@@ -890,8 +954,10 @@ class StreamerBotWebSocketIntegrationTests(unittest.TestCase):
         app.music_identifier_streamerbot_request = None
         app.music_identifier_thread = MagicMock()
         app.music_identifier_thread.is_alive.return_value = True
+        app.music_identifier_lookup_context_key = "rom-key|translevel:42|session:live"
+        app.music_identifier_lookup_game_source_token = "application|game.exe"
         app._current_tracker_music_context_key = MagicMock(
-            return_value="rom-key|translevel:42"
+            return_value=app.music_identifier_lookup_context_key
         )
         app._refresh_music_identifier_sources = MagicMock()
         app._start_music_identifier = MagicMock()
@@ -911,6 +977,7 @@ class StreamerBotWebSocketIntegrationTests(unittest.TestCase):
 
     def test_live_song_lookup_queues_behind_previous_level_prefetch(self):
         app = self.tracker.TrackerApp.__new__(self.tracker.TrackerApp)
+        app.config = {"streamerbot_song_reward_audio_source": "application|game.exe"}
         request = {
             "sceneName": "SNES Scene",
             "userName": "Viewer",
@@ -921,6 +988,7 @@ class StreamerBotWebSocketIntegrationTests(unittest.TestCase):
         app.music_identifier_lookup_context_key = (
             "rom|translevel:1|session:old-level"
         )
+        app.music_identifier_lookup_game_source_token = "application|game.exe"
         app.music_identifier_thread = MagicMock()
         app.music_identifier_thread.is_alive.return_value = True
         app._current_tracker_music_context_key = MagicMock(
@@ -946,11 +1014,14 @@ class StreamerBotWebSocketIntegrationTests(unittest.TestCase):
 
     def test_song_result_exposes_title_link_and_ready_chat_message(self):
         app = self.tracker.TrackerApp.__new__(self.tracker.TrackerApp)
-        app.config = {}
+        app.config = {"streamerbot_song_reward_audio_source": "application|game.exe"}
+        context = "rom-key|translevel:42|session:live"
+        app._current_tracker_music_context_key = MagicMock(return_value=context)
         app.music_identifier_streamerbot_request = {
             "sceneName": "SNES Scene",
             "userName": "Viewer",
             "rewardName": "What Song Is Playing?",
+            "_trackerMusicContextKey": context,
         }
         app._dispatch_streamerbot_event = MagicMock(return_value=True)
 
@@ -961,6 +1032,8 @@ class StreamerBotWebSocketIntegrationTests(unittest.TestCase):
                 "smwcentral_url": "https://www.smwcentral.net/?p=section&a=details&id=1",
                 "track_url": "https://files.smwcentral.net/music/example.zip",
                 "confidence_value": 88.0,
+                "_tracker_context_key": context,
+                "_tracker_audio_source": "application|game.exe",
             }
         )
 
@@ -975,6 +1048,54 @@ class StreamerBotWebSocketIntegrationTests(unittest.TestCase):
         self.assertEqual(arguments["sceneName"], "SNES Scene")
         self.assertEqual(arguments["requiredScene"], "SNES Scene")
         self.assertIsNone(app.music_identifier_streamerbot_request)
+
+    def test_streamerbot_reward_does_not_join_or_post_browser_lookup(self):
+        app = self.tracker.TrackerApp.__new__(self.tracker.TrackerApp)
+        app.config = {"streamerbot_song_reward_audio_source": "application|game.exe"}
+        context = "rom-key|translevel:42|session:live"
+        app._current_tracker_music_context_key = MagicMock(return_value=context)
+        app.music_identifier_lookup_context_key = ""
+        app.music_identifier_lookup_game_source_token = ""
+        app.music_identifier_thread = MagicMock()
+        app.music_identifier_thread.is_alive.return_value = True
+        app._set_streamerbot_control_status = MagicMock()
+        app._dispatch_streamerbot_song_response = MagicMock(return_value=True)
+
+        self.assertTrue(app._start_streamerbot_live_song_lookup({"userName": "Viewer"}))
+        self.assertEqual(
+            app.music_identifier_queued_streamerbot_request["_trackerMusicContextKey"],
+            context,
+        )
+        app._dispatch_streamerbot_song_response.assert_not_called()
+
+        app.music_identifier_streamerbot_request = app.music_identifier_queued_streamerbot_request
+        app._complete_streamerbot_song_request(result={"title": "Browser song"})
+        self.assertIsNone(app._dispatch_streamerbot_song_response.call_args.kwargs["result"])
+        self.assertTrue(app._dispatch_streamerbot_song_response.call_args.kwargs["error"])
+
+    def test_song_reward_result_is_discarded_when_level_changes(self):
+        app = self.tracker.TrackerApp.__new__(self.tracker.TrackerApp)
+        context = "rom-key|translevel:42|session:before"
+        source_token = "application|game.exe"
+        app.config = {"streamerbot_song_reward_audio_source": source_token}
+        app._current_tracker_music_context_key = MagicMock(
+            return_value="rom-key|translevel:18|session:after"
+        )
+        request = {"_trackerMusicContextKey": context}
+        app.music_identifier_streamerbot_request = request
+        app._dispatch_streamerbot_song_response = MagicMock(return_value=True)
+
+        app._complete_streamerbot_song_request(
+            result={
+                "title": "Old level song",
+                "_tracker_context_key": context,
+                "_tracker_audio_source": source_token,
+            }
+        )
+
+        app._dispatch_streamerbot_song_response.assert_called_once_with(
+            request, result=None, error="No matching game-audio result for the requested level."
+        )
 
     def test_song_reward_setup_status_describes_current_level_data(self):
         status = self.tracker.streamerbot_song_reward_setup_status(

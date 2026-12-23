@@ -1,5 +1,5 @@
 #define AppName "SMW Stream Tracker"
-#define AppVersion "2.2.3"
+#define AppVersion "2.3.0"
 #define AppPublisher "FredDOGG23"
 #define AppExeName "SMWStreamTracker.exe"
 #ifndef AppExeSource
@@ -17,7 +17,7 @@ VersionInfoCompany={#AppPublisher}
 VersionInfoDescription={#AppName} Update
 VersionInfoProductName={#AppName}
 VersionInfoProductVersion={#AppVersion}
-DefaultDirName={localappdata}\Programs\SMW Stream Tracker
+DefaultDirName={code:TrackerDefaultInstallDirectory}
 UsePreviousAppDir=yes
 DisableDirPage=yes
 DisableProgramGroupPage=yes
@@ -424,6 +424,23 @@ begin
   Result := UpdatedAppStartupCheckPassed and LaunchUpdatedAppSelected;
 end;
 
+function TrackerLocalAppData(): String;
+begin
+  Result := Trim(GetEnv('LOCALAPPDATA'));
+  if Result = '' then
+    Result := ExpandConstant('{localappdata}');
+end;
+
+function TrackerDefaultInstallDirectory(Param: String): String;
+begin
+  Result := AddBackslash(TrackerLocalAppData()) + 'Programs\SMW Stream Tracker';
+end;
+
+function TrackerRollbackDirectory(): String;
+begin
+  Result := AddBackslash(TrackerLocalAppData()) + 'SMWStreamTracker\Rollback';
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   CurrentExe: String;
@@ -439,7 +456,7 @@ begin
       ExpandConstant('{cm:NotInstalled2}')
   else
   begin
-    RollbackDir := ExpandConstant('{localappdata}\SMWStreamTracker\Rollback');
+    RollbackDir := TrackerRollbackDirectory();
     PreviousExe := RollbackDir + '\SMWStreamTracker_previous.exe';
     PreviousHash := RollbackDir + '\SMWStreamTracker_previous.sha256';
     if not ForceDirectories(RollbackDir) then
@@ -466,9 +483,7 @@ begin
     Exit;
 
   AppExecutable := ExpandConstant('{app}\{#AppExeName}');
-  PreviousExecutable := ExpandConstant(
-    '{localappdata}\SMWStreamTracker\Rollback\SMWStreamTracker_previous.exe'
-  );
+  PreviousExecutable := TrackerRollbackDirectory() + '\SMWStreamTracker_previous.exe';
   ResultCode := -1;
   UpdatedAppStartupCheckPassed := Exec(
     AppExecutable,

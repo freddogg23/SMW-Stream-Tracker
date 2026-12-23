@@ -42,7 +42,7 @@ jobs:
           $version = "${{ github.ref_name }}".TrimStart("v")
           .\release\build_release.ps1 -Version $version
 
-      - name: Publish release and sanitize older source downloads
+      - name: Publish the tagged Windows release and update its manifest
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -90,49 +90,14 @@ jobs:
               --notes-file ".\release\DESKTOP_RELEASE_NOTES_$version.md"
           }
 
-          foreach ($oldVersion in @("1.0.3", "1.0.4")) {
-            $oldTag = "v$oldVersion"
-            if (-not (gh release view $oldTag --repo $repo 2>$null)) {
-              continue
+          if ($LASTEXITCODE -ne 0) { throw "Could not publish $tag." }
+          $uploaded = gh release view $tag --repo $repo --json assets | ConvertFrom-Json
+          foreach ($asset in $assets) {
+            $localFile = Get-Item -LiteralPath $asset
+            $remoteFile = @($uploaded.assets | Where-Object { $_.name -eq $localFile.Name })
+            if ($remoteFile.Count -ne 1 -or $remoteFile[0].size -ne $localFile.Length) {
+              throw "Missing or incomplete release upload for $($localFile.Name)."
             }
-
-            $oldSourceName = "SMWStreamTracker_Desktop_${oldVersion}_Source.zip"
-            $oldChecksumName = "SHA256SUMS_$oldVersion.txt"
-            $oldSource = Join-Path $env:RUNNER_TEMP $oldSourceName
-            $oldChecksumDirectory = Join-Path $env:RUNNER_TEMP "checksums-$oldVersion"
-            New-Item -ItemType Directory -Force -Path $oldChecksumDirectory | Out-Null
-
-            git archive --format=zip --output=$oldSource $oldTag
-            if ($LASTEXITCODE -ne 0) {
-              throw "Could not create the privacy-cleaned $oldTag source archive."
-            }
-
-            gh release download $oldTag `
-              --repo $repo `
-              --pattern $oldChecksumName `
-              --dir $oldChecksumDirectory `
-              --clobber
-            $oldChecksum = Join-Path $oldChecksumDirectory $oldChecksumName
-            $oldSourceHash = (Get-FileHash -LiteralPath $oldSource -Algorithm SHA256).Hash.ToLowerInvariant()
-            $replacementLine = "$oldSourceHash  $oldSourceName"
-            $foundSourceLine = $false
-            $updatedChecksum = Get-Content -LiteralPath $oldChecksum | ForEach-Object {
-              if ($_ -match "\s+$([regex]::Escape($oldSourceName))$") {
-                $foundSourceLine = $true
-                $replacementLine
-              }
-              else {
-                $_
-              }
-            }
-            if (-not $foundSourceLine) {
-              $updatedChecksum += $replacementLine
-            }
-            $updatedChecksum | Set-Content -LiteralPath $oldChecksum -Encoding ascii
-
-            gh release upload $oldTag $oldSource $oldChecksum `
-              --repo $repo `
-              --clobber
           }
 
           git restore --source=HEAD --worktree -- ".\release\update_manifest.json"

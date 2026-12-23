@@ -378,7 +378,8 @@ class SmwCentralCommentsTests(unittest.TestCase):
         self.assertIn("root_y + root_height", popup_source)
         self.assertIn("file-preview-button", player_javascript)
         self.assertIn("previewLaunched", player_javascript)
-        self.assertIn("previewAttempts < 30", player_javascript)
+        self.assertIn("state.clicks >= 3", player_javascript)
+        self.assertIn("window.__smwTrackerPreview", player_javascript)
         self.assertIn("const previewLoaded", player_javascript)
         self.assertLess(
             player_javascript.index("preview.dispatchEvent"),

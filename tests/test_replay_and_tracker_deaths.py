@@ -1,9 +1,11 @@
 import importlib.util
 from pathlib import Path
+import queue
 import sqlite3
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 
 MODULE_PATH = (
@@ -38,6 +40,49 @@ class ReplayAndTrackerDeathTests(unittest.TestCase):
 
     def tearDown(self):
         self.temporary_directory.cleanup()
+
+    def test_final_exit_progress_preserves_completion_status(self):
+        database = self.tracker.TrackerDatabase(self.database_path)
+        game = {"title": "Final Exit World", "total_exits": 10}
+        database.add_to_tracker(game, completed_exits=9)
+
+        worker = self.tracker.TrackerWorker(
+            {"completion_detection_always_ask": True},
+            queue.Queue(),
+        )
+        worker.current_matched = True
+        worker.current_hack_title = game["title"]
+        worker.current_hack_record = game
+        worker.game_started = True
+        worker.log = lambda *_args, **_kwargs: None
+        worker.check_for_automatic_completion(9, 10)
+        self.assertTrue(worker.check_for_automatic_completion(10, 10))
+        with mock.patch.object(self.tracker, "STATS_DB_FILE", self.database_path):
+            worker.queue_completed_exit_sync(10, 10)
+            sync_thread = worker.progress_sync_thread
+            if sync_thread is not None:
+                sync_thread.join(timeout=2)
+                self.assertFalse(sync_thread.is_alive())
+        row = database.list_tracked()[0]
+        self.assertEqual(row["completed_exits"], 10)
+        self.assertEqual(row["status"], "In Progress")
+        self.assertEqual(row["date_completed"], "")
+
+        database.complete_hack(
+            game,
+            completed_exits=10,
+            total_exits=10,
+            playtime_seconds=90,
+            rating=4.5,
+            notes="",
+        )
+        completed = database.list_tracked()[0]
+        self.assertTrue(completed["date_completed"])
+
+        database.update_progress(game["title"], 9, 11)
+        row = database.list_tracked()[0]
+        self.assertEqual(row["status"], "Completed")
+        self.assertEqual(row["date_completed"], completed["date_completed"])
 
     def test_completion_saves_and_exports_total_deaths(self):
         database = self.tracker.TrackerDatabase(self.database_path)

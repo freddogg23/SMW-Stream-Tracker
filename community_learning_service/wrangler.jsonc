@@ -3,6 +3,9 @@
   "name": "smw-stream-tracker-community-learning",
   "main": "src/index.js",
   "compatibility_date": "2026-08-27",
+  "vars": {
+    "TWITCH_CLIENT_ID": "p0khmhrm59xf65wba1g0py4juwlb7y"
+  },
   "d1_databases": [
     {
       "binding": "DB",
@@ -10,7 +13,13 @@
       "database_id": "3dbf8e88-06db-4196-91ae-034f2b48192d"
     }
   ],
+  "triggers": { "crons": ["*/5 * * * *"] },
   "ratelimits": [
+    {
+      "name": "LIVE_READ_LIMITER",
+      "namespace_id": "1002",
+      "simple": { "limit": 180, "period": 60 }
+    },
     {
       "name": "LEARNING_RATE_LIMITER",
       "namespace_id": "1001",

@@ -1,7 +1,7 @@
 (() => {
   "use strict";
 
-  const fields = ["hack", "creator", "exits", "deaths", "timer", "achievements"];
+  const fields = ["hack", "creator", "music", "exits", "deaths", "timer", "achievements"];
   const controls = ["search", "random"];
   const fieldStorageKey = "smw-stream-tracker-obs-widget-fields-v1";
   const controlStorageKey = "smw-stream-tracker-obs-widget-controls-v1";
@@ -22,7 +22,7 @@
   const searchResults = document.getElementById("searchResults");
   const playRandomButton = document.getElementById("playRandomButton");
   const commandStatus = document.getElementById("commandStatus");
-  let selectedFields = loadSet(fieldStorageKey, fields, fields);
+  let selectedFields = loadSet(fieldStorageKey, fields, fields.filter((name) => name !== "music"));
   let selectedControls = loadSet(controlStorageKey, controls, controls);
   let randomFilters = loadFilters();
   let liveSocket = null;
@@ -204,6 +204,7 @@
   function render(data) {
     setText("hackValue", data.hack || "No game detected");
     setText("creatorValue", data.creator || "Unknown");
+    setText("musicValue", data.music || "Waiting for music");
     const exits = data.exits || {};
     setText("exitsValue", exits.label || "0 / Unknown");
     const exitPercent = Number.isFinite(exits.total) && exits.total > 0
@@ -418,6 +419,7 @@
       }
     });
     liveSocket.addEventListener("close", () => {
+      setText("musicValue", "Waiting for music");
       liveSocket = null;
       pendingRequestIds.clear();
       searchButton.disabled = false;

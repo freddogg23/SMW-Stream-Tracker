@@ -62,6 +62,23 @@ def _write_stereo_wav(path, left_samples, right_samples, sample_rate=SAMPLE_RATE
 
 
 class SmwcMusicIndexTests(unittest.TestCase):
+    def test_read_only_index_handles_reserved_uri_characters_in_the_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "game #1" / "100%20 music.sqlite"
+            writable = music_index._connect(path)
+            try:
+                writable.execute("CREATE TABLE songs (id INTEGER)")
+                writable.commit()
+            finally:
+                writable.close()
+            reader = music_index._connect(path, read_only=True)
+            try:
+                self.assertEqual(reader.execute("SELECT COUNT(*) FROM songs").fetchone()[0], 0)
+                with self.assertRaises(sqlite3.OperationalError):
+                    reader.execute("INSERT INTO songs VALUES (1)")
+            finally:
+                reader.close()
+
     def _build_index(self, folder, *, version, submission_id, seed):
         database = folder / f"music-{version}.sqlite3"
         reference_path = folder / f"reference-{version}.wav"
@@ -793,6 +810,53 @@ class SmwcMusicIndexTests(unittest.TestCase):
 
         self.assertEqual(matches[0]["title"], "Cloud Only Song")
         cloud_match.assert_called_once()
+
+    def test_cloud_only_match_tries_focused_fingerprint_after_raw_miss(self):
+        endpoint = "https://recognition.example.test"
+        raw_query = list(range(100))
+        focused_query = list(range(100, 200))
+        raw_samples = [0.1] * 200
+        focused_samples = [0.2] * 200
+        with (
+            mock.patch.object(
+                music_index,
+                "_pcm16_channel_variants",
+                return_value=([("mono", raw_samples)], 22050),
+            ),
+            mock.patch.object(
+                music_index, "_music_focused_samples", return_value=focused_samples
+            ),
+            mock.patch.object(
+                music_index,
+                "chromaprint_fingerprint_samples",
+                side_effect=[raw_query, focused_query],
+            ) as fingerprint,
+            mock.patch.object(
+                music_index,
+                "match_cloud_chromaprint_values",
+                side_effect=[[], [{"title": "Music under speech"}]],
+            ) as cloud_match,
+        ):
+            matches = music_index.match_wav(
+                Path("unused.sqlite3"),
+                Path("temporary-sample.wav"),
+                recognition_api_url=endpoint,
+                include_learning_fingerprint=True,
+                cloud_only=True,
+            )
+
+        self.assertEqual(matches[0]["_learning_fingerprint"], focused_query)
+        self.assertEqual(
+            fingerprint.call_args_list,
+            [
+                mock.call(raw_samples, 22050),
+                mock.call(focused_samples, music_index.TARGET_SAMPLE_RATE),
+            ],
+        )
+        self.assertEqual(
+            cloud_match.call_args_list,
+            [mock.call(endpoint, raw_query, limit=3), mock.call(endpoint, focused_query, limit=3)],
+        )
 
     def test_approved_community_model_syncs_and_matches_locally(self):
         with tempfile.TemporaryDirectory() as temp_folder:

@@ -45,3 +45,39 @@ Diagnostics feature redacts usernames, ROM names, and personal paths before
 placing a report on the clipboard.
 
 SMW Stream Tracker never includes, downloads, or uploads a commercial base ROM.
+
+The game music feature downloads an index of song fingerprints and compares
+it with your ROM on this computer.
+
+Twitch sharing is off by default. If you enable it and sign in, the app
+remembers your choice. Quitting stops sharing. When you reopen the app,
+sharing resumes automatically if your saved login is valid. Uncheck the
+option to stop sharing and keep it off without losing your saved login.
+
+The app saves a Twitch refresh token in Windows Credential Manager for
+your user account on this PC to keep you signed in. Each time sharing
+starts, the app sends a temporary access token to the service for validation
+with Twitch. The app never saves that token in its settings file.
+“Forget Twitch Login” turns sharing off, prevents it from resuming and
+removes your saved login from this PC.
+
+While sharing, anyone with your channel name can see your hack title, short
+ROM fingerprint, level, room, music slot and matched song, even when your
+stream is offline. Viewing a channel sends its name and your selected delay
+to the service. The service keeps a short history for delayed playback. Stop
+sharing to clear the history. A lost connection hides the data after
+55 seconds.
+
+When the tracker cannot identify game music, it checks a hash of the song
+sequence with the online community service, even when sharing is off.
+
+“Share new game matches” is on by default. The tracker keeps your saved
+choice. You can turn it off in Game Music & Twitch without changing manual
+Community Song Results or Twitch sharing. When enabled, it sends the service
+proof of the verified match, the song hash, the catalog track ID and a
+pseudonymous tag per song. Neither lookup nor sharing sends your ROM,
+recordings or channel information.
+
+If automatic listening cannot identify a sample, it pauses briefly and
+tries again while the same game music plays. Stop Listening cancels retries
+for the current song.

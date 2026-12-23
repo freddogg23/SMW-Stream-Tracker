@@ -1,4 +1,5 @@
 import importlib.util
+import errno
 import hashlib
 import io
 import inspect
@@ -97,7 +98,7 @@ class MisterSupportTests(unittest.TestCase):
         self.assertIn('event_data.get("mister_host")', schedule_source)
         self.assertIn('event_data.get("sram_payload"', schedule_source)
         self.assertIn("mister_host=normalize_mister_host", worker_source)
-        self.assertIn("MISTER_SRAM_SIZE", worker_source)
+        self.assertIn("_read_mister_sram_snapshot", worker_source)
         self.assertIn("sram_payload=sram_payload", worker_source)
         self.assertIn('event_type == "level_complete"', event_source)
         self.assertIn('event_type == "mister_sram_save"', event_source)
@@ -118,9 +119,12 @@ class MisterSupportTests(unittest.TestCase):
             / "Main_MiSTer_20260816_custom"
             / "input.cpp"
         ).read_text(encoding="utf-8")
-        self.assertIn('!strcmp(cmd, "smw_sram_save")', main_source)
+        self.assertIn('!strncmp(cmd, "smw_sram_save_v2 ', main_source)
         self.assertIn('user_io_status_set("[13]", 1)', main_source)
-        self.assertIn('result = "saved\\n"', main_source)
+        self.assertIn('result = "saved"', main_source)
+        self.assertIn("smw_sram_poll_save();", main_source)
+        save_poll = main_source.split("static void smw_sram_poll_save()", 1)[1]
+        self.assertNotIn("usleep", save_poll.split("int input_test(", 1)[0])
 
         user_io_source = (
             MODULE_PATH.parent
@@ -491,8 +495,14 @@ class MisterSupportTests(unittest.TestCase):
         rom_path = "/media/fat/games/SNES/SMW Stream Tracker/Hack.sfc"
         destination = "/media/fat/saves/SNES/Hack.sav"
         payload = b"s" * self.tracker.MISTER_SRAM_SIZE
-        core_payload = b"c" * (128 * 1024)
+        previous_payload = payload.ljust(128 * 1024, b"p")
+        core_payload = payload.ljust(128 * 1024, b"\0")
+        session = "1" * 32
         sftp = FakeSftp(destination)
+        sftp.files[destination] = previous_payload
+        sftp.files["/tmp/smw_sram_session"] = (
+            f"{session}\n{rom_path}\n{destination}\n".encode()
+        )
         client = SimpleNamespace(open_sftp=lambda: sftp, close=lambda: None)
         app = object.__new__(self.tracker.TrackerApp)
         app.config = {
@@ -503,14 +513,18 @@ class MisterSupportTests(unittest.TestCase):
         app.mister_session_password = ""
         app.root = FakeRoot()
         app.status_var = SimpleNamespace(set=mock.Mock())
+        app.worker = SimpleNamespace(
+            confirm_mister_sram_snapshot=mock.Mock(return_value=payload)
+        )
         app._open_mister_ssh_client = mock.Mock(return_value=client)
         app._verified_mister_peer = mock.Mock()
         app._mister_run_checked = mock.Mock()
 
-        def core_flush(_client):
+        def core_flush(_client, requested_session):
+            self.assertEqual(requested_session, session)
             sftp.files[destination] = core_payload
             sftp.mtimes[destination] = 200
-            return "no-write"
+            return "saved"
 
         app._request_mister_core_sram_flush = mock.Mock(side_effect=core_flush)
 
@@ -544,12 +558,12 @@ class MisterSupportTests(unittest.TestCase):
         self.assertEqual(sftp.files[destination], core_payload)
         self.assertEqual(
             sftp.files[destination + ".smwtracker-previous"],
-            b"previous-save",
+            previous_payload,
         )
         self.assertEqual(len(snapshots), 2)
         self.assertCountEqual(
             snapshot_payloads,
-            [b"previous-save", core_payload],
+            [previous_payload, core_payload],
         )
         self.assertEqual(
             app.config["mister_last_sram_saved_remote_path"],
@@ -561,7 +575,7 @@ class MisterSupportTests(unittest.TestCase):
         )
         self.assertEqual(
             app.config["mister_last_sram_saved_verification"],
-            "core file-write verification",
+            "core write and SRAM match",
         )
         app._mister_run_checked.assert_called_once_with(
             client,
@@ -569,23 +583,73 @@ class MisterSupportTests(unittest.TestCase):
             "MiSTer could not commit the core-owned SRAM save.",
         )
 
-    def test_mister_core_flush_requires_real_core_or_file_write_proof(self):
+    def test_mister_core_flush_requires_an_exact_live_sram_match(self):
         verify = self.tracker.mister_sram_core_flush_verification
+        live = b"s" * self.tracker.MISTER_SRAM_SIZE
         self.assertEqual(
-            verify("saved", 100, 100, b"same", b"same"),
-            "core acknowledgement",
+            verify("saved", live, live + b"padding"),
+            "core write and SRAM match",
         )
         self.assertEqual(
-            verify("no-write", 100, 101, b"same", b"same"),
-            "core file-write verification",
+            verify("no-write", live, live),
+            "already saved",
         )
-        with self.assertRaises(RuntimeError):
-            verify("no-write", 100, 100, b"same", b"same")
-        with self.assertRaises(RuntimeError):
-            verify("not-snes", 100, 101, b"same", b"new")
-        for unsupported in ("", "requested"):
-            with self.assertRaises(self.tracker.MisterSramCoreSupportError):
-                verify(unsupported, 100, 101, b"same", b"new")
+        for status, disk in (
+            ("saved", live[:-1] + b"c"),
+            ("saved", live[:-1]),
+            ("no-write", live[:-1] + b"c"),
+            ("no-write", live + b"padding"),
+            ("rom-changed", live),
+        ):
+            with self.subTest(status=status, size=len(disk)):
+                with self.assertRaises(RuntimeError):
+                    verify(status, live, disk)
+
+    def test_mister_sram_save_does_not_flush_when_existing_save_cannot_be_read(self):
+        app = object.__new__(self.tracker.TrackerApp)
+        host = "192.0.2.45"
+        rom_path = "/media/fat/games/SNES/Hack.sfc"
+        destination = "/media/fat/saves/SNES/Hack.sav"
+        payload = b"s" * self.tracker.MISTER_SRAM_SIZE
+        app.config = {}
+        app.mister_session_password = ""
+        app.root = SimpleNamespace(after=lambda _delay, callback: callback())
+        sftp = mock.Mock()
+        sftp.stat.side_effect = PermissionError(errno.EACCES, "SD read failed")
+        app._open_mister_ssh_client = mock.Mock(
+            return_value=SimpleNamespace(open_sftp=lambda: sftp, close=lambda: None)
+        )
+        app._verified_mister_peer = mock.Mock()
+        app._read_mister_sram_session = mock.Mock(return_value=("1" * 32, destination))
+        app.worker = SimpleNamespace(
+            confirm_mister_sram_snapshot=mock.Mock(return_value=payload)
+        )
+        app._request_mister_core_sram_flush = mock.Mock()
+        app._record_mister_sram_save_failure = mock.Mock()
+        with mock.patch.object(self.tracker, "append_error_log"):
+            app._flush_mister_sram_in_background(
+                {"host": host, "rom_path": rom_path, "sram_payload": payload}
+            )
+        app._request_mister_core_sram_flush.assert_not_called()
+        app._record_mister_sram_save_failure.assert_called_once()
+
+    def test_mister_sram_flush_rejects_acknowledgement_from_another_mount(self):
+        class FakeOutput(io.BytesIO):
+            channel = SimpleNamespace(recv_exit_status=lambda: 0)
+
+        request = "1" * 32
+        session = "2" * 32
+        wrong_session = "3" * 32
+        client = mock.Mock()
+        client.exec_command.return_value = (
+            None,
+            FakeOutput(f"{request} {wrong_session} saved\n".encode()),
+            FakeOutput(),
+        )
+        request_save = self.tracker.TrackerApp._request_mister_core_sram_flush
+        with mock.patch.object(self.tracker.secrets, "token_hex", return_value=request):
+            with self.assertRaisesRegex(RuntimeError, "unrelated SRAM"):
+                request_save(client, session)
 
     def test_mister_rom_root_stays_inside_the_snes_sd_folder(self):
         self.assertEqual(

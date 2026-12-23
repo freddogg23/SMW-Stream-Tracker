@@ -48,7 +48,36 @@ static char core_path[1024] = {};
 static char rbf_path[1024] = {};
 
 static fileTYPE sd_image[16] = {};
-static volatile uint32_t smw_sram_write_generation = 0;
+static uint32_t smw_sram_write_generation = 0;
+static uint32_t smw_sram_mount_generation = 0;
+static char smw_sram_session[33] = {};
+
+const char *user_io_smw_sram_session()
+{
+	return is_snes() ? smw_sram_session : "";
+}
+
+static void smw_sram_clear_session()
+{
+	smw_sram_session[0] = '\0';
+	unlink("/tmp/smw_sram_session");
+}
+
+static void smw_sram_publish_session(const char *rom_path, const char *save_path)
+{
+	if (strpbrk(rom_path, "\r\n") || strpbrk(save_path, "\r\n")) return;
+	struct timespec now = {};
+	if (clock_gettime(CLOCK_MONOTONIC, &now)) return;
+	snprintf(smw_sram_session, sizeof(smw_sram_session), "%08x%08x%08x%08x",
+		(unsigned)getpid(), (unsigned)now.tv_sec, (unsigned)now.tv_nsec,
+		++smw_sram_mount_generation);
+	FILE *session = fopen("/tmp/smw_sram_session.next", "w");
+	if (!session) return;
+	const int written = fprintf(session, "%s\n%s\n%s\n", smw_sram_session, rom_path, save_path);
+	const int closed = fclose(session);
+	if (written < 0 || closed || rename("/tmp/smw_sram_session.next", "/tmp/smw_sram_session"))
+		unlink("/tmp/smw_sram_session.next");
+}
 
 uint32_t user_io_smw_sram_write_generation()
 {
@@ -1409,6 +1438,7 @@ int user_io_get_width()
 
 void user_io_init(const char *path, const char *xml)
 {
+	smw_sram_clear_session();
 	char *name;
 	static char mainpath[512];
 	core_name[0] = 0;
@@ -2344,6 +2374,7 @@ void user_io_file_info(const char *ext)
 
 int user_io_file_mount(const char *name, unsigned char index, char pre, int pre_size)
 {
+	if (!index && is_snes()) smw_sram_clear_session();
 	int writable = 0;
 	int ret = 0;
 	int len = strlen(name);
@@ -3170,7 +3201,18 @@ int user_io_file_tx(const char* name, unsigned char index, char opensave, char m
 	{
 		FileGenerateSavePath(name, (char*)buf);
 		user_io_file_mount((char*)buf, 0, 1);
+		if (is_snes() && snes_file != SNES_FILE_SPC)
+		{
+			char rom_path[1024], save_path[1024];
+			int rom_length = snprintf(rom_path, sizeof(rom_path), "%s", getFullPath(name));
+			int save_length = snprintf(save_path, sizeof(save_path), "%s", getFullPath((char*)buf));
+			if (rom_length > 0 && rom_length < (int)sizeof(rom_path) &&
+				save_length > 0 && save_length < (int)sizeof(save_path))
+				smw_sram_publish_session(rom_path, save_path);
+		}
 	}
+	else if (is_snes() && snes_file == SNES_FILE_ROM)
+		smw_sram_clear_session();
 
 	// signal end of transmission
 	user_io_set_download(0);
@@ -3599,7 +3641,7 @@ void user_io_poll()
 						if (FileWriteAdv(&sd_image[disk], buffer[disk], sz))
 						{
 							sd_image[disk].size = sz;
-							if (is_snes()) smw_sram_write_generation++;
+							if (is_snes() && !disk) smw_sram_write_generation++;
 						}
 					}
 					else
@@ -3624,7 +3666,7 @@ void user_io_poll()
 
 							if (sz && FileWriteAdv(&sd_image[disk], buffer[disk], sz))
 							{
-								if (is_snes()) smw_sram_write_generation++;
+								if (is_snes() && !disk) smw_sram_write_generation++;
 							}
 						}
 					}

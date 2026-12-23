@@ -1,7 +1,9 @@
 param(
-    [string]$Version = '2.2.3',
+    [string]$Version = '2.3.0',
     [string]$ReleaseBaseUrl = 'https://github.com/freddogg23/SMW-Stream-Tracker/releases/download/v',
-    [switch]$SkipAppBuild
+    [string]$OutputManifestPath = '',
+    [switch]$SkipAppBuild,
+    [switch]$AppAndUpdaterOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -12,7 +14,11 @@ $setupExe = Join-Path $dist "SMWStreamTracker_Setup_$Version.exe"
 $updaterExe = Join-Path $dist "SMWStreamTracker_Update_$Version.exe"
 $sourceZip = Join-Path $dist "SMWStreamTracker_Desktop_${Version}_Source.zip"
 $checksumsPath = Join-Path $dist "SHA256SUMS_$Version.txt"
-$manifestPath = Join-Path $PSScriptRoot 'update_manifest.json'
+$manifestPath = if ($OutputManifestPath) {
+    [IO.Path]::GetFullPath($OutputManifestPath)
+} else {
+    Join-Path $PSScriptRoot 'update_manifest.json'
+}
 $releaseNotesPath = Join-Path $PSScriptRoot 'RELEASE_NOTES.txt'
 $runtimeRoot = Join-Path $dist 'runtime'
 
@@ -30,7 +36,7 @@ function Confirm-AppStartup([string]$Path) {
     $process = $null
     try {
         $env:LOCALAPPDATA = $probeRoot
-        $process = Start-Process -FilePath $Path -ArgumentList '--startup-check' -PassThru
+        $process = Start-Process -FilePath $Path -ArgumentList '--startup-check' -WindowStyle Hidden -PassThru
         if (-not $process.WaitForExit(30000)) {
             Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
             throw 'The packaged app startup check did not finish within 30 seconds. A hidden crash dialog or stuck startup thread may be blocking it.'
@@ -205,9 +211,9 @@ if (-not $SkipAppBuild) {
     if ($LASTEXITCODE -ne 0) {
         throw 'The selected Python environment cannot load NumPy. Install the Windows release requirements before packaging local music matching.'
     }
-    & $pythonPath -m unittest tests.test_mister_support -v
+    & $pythonPath -m unittest tests.test_mister_support tests.test_death_counter tests.test_replay_and_tracker_deaths tests.test_automation_features tests.test_dashboard_exit_total tests.test_music_identifier tests.test_smwc_music_index tests.test_cloud_music_publication tests.test_streamerbot_level_events tests.test_updater_relaunch
     if ($LASTEXITCODE -ne 0) {
-        throw 'MiSTer support validation failed. The release was stopped before packaging.'
+        throw 'Windows regression validation failed. The release was stopped before packaging.'
     }
     & $pythonPath -m PyInstaller --noconfirm --clean (Join-Path $projectRoot 'SMWStreamTracker.spec')
     if ($LASTEXITCODE -ne 0) { throw 'PyInstaller failed.' }
@@ -230,12 +236,16 @@ if ($isccCommand) {
 }
 else {
     $bundledIscc = Join-Path $projectRoot 'installer_tools\InnoSetup\ISCC.exe'
+    $parentIscc = Join-Path (Split-Path -Parent $projectRoot) 'installer_tools\InnoSetup\ISCC.exe'
     $workspaceRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $projectRoot))
     $workspaceIscc = Join-Path $workspaceRoot 'installer_tools\InnoSetup\ISCC.exe'
     $localIscc = Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe'
     $defaultIscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
     if (Test-Path -LiteralPath $bundledIscc) {
         $isccPath = $bundledIscc
+    }
+    elseif (Test-Path -LiteralPath $parentIscc) {
+        $isccPath = $parentIscc
     }
     elseif (Test-Path -LiteralPath $workspaceIscc) {
         $isccPath = $workspaceIscc
@@ -251,12 +261,14 @@ else {
     }
 }
 
-& $isccPath (Join-Path $projectRoot 'installer\SMWStreamTrackerInstaller.iss')
-if ($LASTEXITCODE -ne 0) { throw 'Complete installer build failed.' }
+if (-not $AppAndUpdaterOnly) {
+    & $isccPath (Join-Path $projectRoot 'installer\SMWStreamTrackerInstaller.iss')
+    if ($LASTEXITCODE -ne 0) { throw 'Complete installer build failed.' }
+}
 & $isccPath (Join-Path $projectRoot 'installer\SMWStreamTrackerUpdater.iss')
 if ($LASTEXITCODE -ne 0) { throw 'Updater build failed.' }
 
-foreach ($artifact in @($setupExe, $updaterExe)) {
+foreach ($artifact in $(if ($AppAndUpdaterOnly) { @($updaterExe) } else { @($setupExe, $updaterExe) })) {
     if (-not (Test-Path -LiteralPath $artifact -PathType Leaf)) {
         throw "Expected release artifact is missing: $artifact"
     }
@@ -286,6 +298,16 @@ $utf8WithoutBom = New-Object System.Text.UTF8Encoding($false)
     $utf8WithoutBom
 )
 
+if ($AppAndUpdaterOnly) {
+    @($appExe, $updaterExe) | ForEach-Object {
+        $artifactHash = (Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash.ToLowerInvariant()
+        "$artifactHash  $(Split-Path -Leaf $_)"
+    } | Set-Content -LiteralPath $checksumsPath -Encoding ascii
+    Write-Host "App:     $appExe"
+    Write-Host "Updater: $updaterExe"
+    return
+}
+
 $sourceItems = @(
     '.gitignore',
     '.github',
@@ -295,6 +317,16 @@ $sourceItems = @(
     'SMWStreamTrackerLauncher.py',
     'SMWStreamTracker_MARIO_UI_STATS_CHARTS_MARIO_TIGHTER.py',
     'smwc_music_index.py',
+    'smwc_public.py',
+    'smw_game_audio.py',
+    'smw_game_music.py',
+    'smw_live_rom.py',
+    'smw_live_share.py',
+    'smw_music_live_ui.py',
+    'smw_music_score.py',
+    'smw_shared_music.py',
+    'smw_stock_music.py',
+    'smw_twitch_credentials.py',
     'app_assets',
     'banner_background_assets',
     'banner_character_assets',

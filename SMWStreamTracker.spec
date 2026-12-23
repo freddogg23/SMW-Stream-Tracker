@@ -1,5 +1,6 @@
 # -*- mode: python ; coding: utf-8 -*-
 
+import os
 import sys
 from pathlib import Path
 
@@ -144,6 +145,15 @@ pycaw_datas, pycaw_binaries, pycaw_hiddenimports = collect_all('pycaw')
 comtypes_datas, comtypes_binaries, comtypes_hiddenimports = collect_all('comtypes')
 
 
+# Include the unpublished sequence index only in an explicit development preview.
+_preview_data = []
+_preview_dir = os.environ.get("SMW_BUILD_GAME_MUSIC_PREVIEW", "")
+if _preview_dir and _preview_dir != "0":
+    if _preview_dir == "1":
+        _preview_dir = "dist/game-music-dev"
+    _preview_index = Path(SPECPATH) / _preview_dir / "SMWCentralSequences.json.gz"
+    _preview_data.append((str(_preview_index), "music_preview"))
+
 a = Analysis(
     ['SMWStreamTrackerLauncher.py'],
     pathex=[],
@@ -157,7 +167,7 @@ a = Analysis(
         + comtypes_binaries
         + [('tools\\chromaprint\\fpcalc.exe', 'chromaprint')]
     ),
-    datas=[
+    datas=_preview_data + [
         ('banner_background_assets', 'banner_background_assets'),
         ('banner_character_assets', 'banner_character_assets'),
         ('banner_character_assets_user', 'banner_character_assets_user'),

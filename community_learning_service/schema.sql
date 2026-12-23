@@ -119,3 +119,45 @@ CREATE TABLE IF NOT EXISTS music_token_overlay_entries (
 
 CREATE INDEX IF NOT EXISTS music_token_overlay_track_idx
     ON music_token_overlay_entries(track_id);
+
+-- Keep sequence markers separate so stopping can erase all visible data
+-- without allowing an in-flight heartbeat to bring the session back.
+CREATE TABLE IF NOT EXISTS live_sessions (
+    channel TEXT NOT NULL,
+    session TEXT NOT NULL,
+    sequence INTEGER NOT NULL,
+    updated_ms INTEGER NOT NULL,
+    active INTEGER NOT NULL,
+    PRIMARY KEY(channel, session)
+) WITHOUT ROWID;
+CREATE UNIQUE INDEX IF NOT EXISTS live_one_channel
+    ON live_sessions(channel) WHERE active = 1;
+CREATE INDEX IF NOT EXISTS live_sessions_age ON live_sessions(updated_ms);
+
+CREATE TABLE IF NOT EXISTS live_samples (
+    channel TEXT NOT NULL,
+    session TEXT NOT NULL,
+    sampled_ms INTEGER NOT NULL,
+    sequence INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    PRIMARY KEY(channel, sampled_ms, sequence)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS live_samples_age ON live_samples(sampled_ms);
+
+-- Match receipts expire after five minutes. Store only digests of bearer
+-- tokens and sequence-scoped client identifiers, never recordings or ROMs.
+CREATE TABLE IF NOT EXISTS game_song_receipts (
+    receipt_hash TEXT PRIMARY KEY,
+    track_key TEXT NOT NULL,
+    expires_ms INTEGER NOT NULL,
+    redeemed_by TEXT
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS game_song_receipts_expiry ON game_song_receipts(expires_ms);
+
+CREATE TABLE IF NOT EXISTS game_song_votes (
+    sequence_key TEXT NOT NULL,
+    client_hash TEXT NOT NULL,
+    track_key TEXT NOT NULL,
+    PRIMARY KEY(sequence_key, client_hash)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS game_song_votes_lookup ON game_song_votes(sequence_key, track_key);

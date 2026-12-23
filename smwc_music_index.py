@@ -18,6 +18,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import sqlite3
 import subprocess
 import sys
@@ -118,7 +119,7 @@ def _connect(path: Path, *, read_only: bool = False) -> sqlite3.Connection:
     database_path = Path(path).resolve()
     if read_only:
         connection = sqlite3.connect(
-            f"file:{database_path.as_posix()}?mode=ro",
+            f"{database_path.as_uri()}?mode=ro",
             uri=True,
             timeout=20,
         )
@@ -1885,14 +1886,27 @@ def _community_api_json(
 
 
 def fetch_cloud_music_catalog_status(endpoint: object) -> dict[str, Any]:
-    """Return validated public metadata for the online SMW Central catalog."""
-
-    response = _community_api_json(
+    """Read the shared catalog without asking for a scan."""
+    return _cloud_music_catalog_details(_community_api_json(
         endpoint,
         "v1/music/catalog",
         response_limit=64 * 1024,
         timeout=5.0,
-    )
+    ))
+
+
+def request_cloud_music_catalog_refresh(endpoint: object) -> dict[str, Any]:
+    """Request one shared scan. The server decides whether one can start."""
+    return _cloud_music_catalog_details(_community_api_json(
+        endpoint,
+        "v1/music/catalog/refresh",
+        payload={},
+        response_limit=64 * 1024,
+        timeout=10.0,
+    ))
+
+
+def _cloud_music_catalog_details(response: dict[str, Any]) -> dict[str, Any]:
     if response.get("ok") is not True:
         raise MusicIndexError(
             str(response.get("error", "The online music catalog is unavailable."))
@@ -1907,6 +1921,9 @@ def fetch_cloud_music_catalog_status(endpoint: object) -> dict[str, Any]:
         ) from error
     if track_count <= 0:
         raise MusicIndexError("The online SMW Central music catalog is empty.")
+    state = str(response.get("refresh_state") or "").strip().lower()
+    if state not in {"idle", "queued", "running", "cooldown", "failed"}:
+        state = ""  # Older services can still provide music identification.
     return {
         "catalog": "smwcentral",
         "catalog_complete": "1",
@@ -1920,6 +1937,10 @@ def fetch_cloud_music_catalog_status(endpoint: object) -> dict[str, Any]:
         "cloud_updated_at": str(
             response.get("cloud_updated_at", "")
         ).strip(),
+        "refresh_state": state,
+        "last_checked_at": str(response.get("last_checked_at") or "").strip(),
+        "next_check_at": str(response.get("next_check_at") or "").strip(),
+        "manual_available_at": str(response.get("manual_available_at") or "").strip(),
         "track_count": track_count,
     }
 
@@ -1929,6 +1950,7 @@ def match_cloud_chromaprint_values(
     query_values: Sequence[int],
     *,
     limit: int = 3,
+    want_game_receipt: bool = False,
 ) -> list[dict[str, Any]]:
     """Query the shared SMW Central inverted fingerprint catalog.
 
@@ -1943,15 +1965,19 @@ def match_cloud_chromaprint_values(
         return []
     if len(values) > 4096:
         values = values[:4096]
+    limit = max(1, min(5, int(limit)))
+    payload = {
+        "schema_version": 1,
+        "catalog": "smwcentral",
+        "fingerprint_values": values,
+        "limit": limit,
+    }
+    if want_game_receipt is True:
+        payload["want_game_receipt"] = True
     response = _community_api_json(
         endpoint,
         "v1/music/match",
-        payload={
-            "schema_version": 1,
-            "catalog": "smwcentral",
-            "fingerprint_values": values,
-            "limit": max(1, min(5, int(limit))),
-        },
+        payload=payload,
         response_limit=MUSIC_MATCH_API_RESPONSE_LIMIT,
         timeout=5.0,
     )
@@ -1963,7 +1989,7 @@ def match_cloud_chromaprint_values(
     if not isinstance(raw_matches, list):
         raise MusicIndexError("The cloud music service returned invalid data.")
     matches: list[dict[str, Any]] = []
-    for raw_match in raw_matches[: max(1, min(5, int(limit)))]:
+    for position, raw_match in enumerate(raw_matches[:limit]):
         if not isinstance(raw_match, dict):
             continue
         submission_id = str(raw_match.get("submission_id", "")).strip()
@@ -1995,6 +2021,12 @@ def match_cloud_chromaprint_values(
             ),
             "match_strategy": "Cloud landmark fingerprints with time alignment",
         }
+        # A receipt belongs only to the server's first match. Never transfer
+        # it to a runner-up if the first entry fails validation.
+        if want_game_receipt is True and position == 0:
+            receipt = raw_match.get("game_receipt")
+            if isinstance(receipt, str) and re.fullmatch(r"[0-9a-f]{64}", receipt):
+                normalized["_game_receipt"] = receipt
         matches.append(normalized)
     return matches
 
@@ -2933,8 +2965,45 @@ def match_wav(
     source_token: object = "",
     include_learning_fingerprint: bool = False,
     cloud_only: bool = False,
+    want_game_receipt: bool = False,
 ) -> list[dict[str, Any]]:
     variants, sample_rate = _pcm16_channel_variants(Path(sample_path))
+    cloud_options = {"want_game_receipt": True} if want_game_receipt is True else {}
+    if cloud_only:
+        if not str(recognition_api_url or "").strip():
+            raise MusicIndexError(
+                "This build requires the online SMW Central music service."
+            )
+        samples = variants[0][1]
+        previous_query: list[int] = []
+        for attempt in range(2):
+            if progress_callback is not None:
+                progress_callback(attempt, 2)
+            sample = samples if attempt == 0 else _music_focused_samples(samples, sample_rate)
+            rate = sample_rate if attempt == 0 else TARGET_SAMPLE_RATE
+            try:
+                query = chromaprint_fingerprint_samples(sample, rate)
+            except MusicIndexError:
+                continue
+            if len(query) < CHROMAPRINT_MINIMUM_VALUES or query == previous_query:
+                continue
+            previous_query = query
+            matches = match_cloud_chromaprint_values(
+                recognition_api_url,
+                query,
+                limit=limit,
+                **cloud_options,
+            )
+            if matches:
+                if include_learning_fingerprint:
+                    matches[0]["_learning_fingerprint"] = list(query)
+                if progress_callback is not None:
+                    progress_callback(2, 2)
+                return matches
+        if progress_callback is not None:
+            progress_callback(2, 2)
+        return []
+
     focused_variants = [
         (
             f"{label}, music-focused SFX filter",
@@ -2952,18 +3021,11 @@ def match_wav(
         for label, samples in variants
     ]
     with MUSIC_INDEX_LOCK:
-        if cloud_only:
-            if not str(recognition_api_url or "").strip():
-                raise MusicIndexError(
-                    "This build requires the online SMW Central music service."
-                )
-            index_details: dict[str, Any] = {}
-        else:
-            index_details = validate_music_index(
-                index_path,
-                require_tracks=True,
-                require_complete=require_complete,
-            )
+        index_details = validate_music_index(
+            index_path,
+            require_tracks=True,
+            require_complete=require_complete,
+        )
         chromaprint_available = int(
             index_details.get("chromaprint_track_count", 0) or 0
         ) > 0
@@ -3007,8 +3069,7 @@ def match_wav(
                 focused_chromaprint_query = []
         learning_query = focused_chromaprint_query or raw_chromaprint_query
         if (
-            not cloud_only
-            and learned_model_path is not None
+            learned_model_path is not None
             and focused_chromaprint_query
         ):
             learned_matches = match_learned_chromaprint_values(
@@ -3025,8 +3086,7 @@ def match_wav(
                     )
                 return learned_matches
         if (
-            not cloud_only
-            and community_model_path is not None
+            community_model_path is not None
             and focused_chromaprint_query
         ):
             community_matches = match_learned_chromaprint_values(
@@ -3054,10 +3114,9 @@ def match_wav(
                     recognition_api_url,
                     raw_chromaprint_query,
                     limit=limit,
+                    **cloud_options,
                 )
             except MusicIndexError:
-                if cloud_only:
-                    raise
                 cloud_matches = []
             if progress_callback is not None:
                 progress_callback(1, 1)
@@ -3067,10 +3126,6 @@ def match_wav(
                         learning_query
                     )
                 return cloud_matches
-        if cloud_only:
-            if progress_callback is not None:
-                progress_callback(1, 1)
-            return []
         # Early checks use only the cleaned waveform for speed. The final pass
         # also retains the old raw-waveform fallback for unusual,
         # percussion-heavy SPC ports.

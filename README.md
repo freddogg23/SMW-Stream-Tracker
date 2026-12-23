@@ -1,6 +1,6 @@
 # SMW Stream Tracker
 
-**Version 2.2.3**
+**Version 2.3.0**
 
 SMW Stream Tracker is a Windows application for tracking Super Mario World ROM-hack progress, timers, exits, ratings, and stream text. It supports three playable platforms:
 
@@ -9,6 +9,23 @@ SMW Stream Tracker is a Windows application for tracking Super Mario World ROM-h
 - MiSTer FPGA over the local network
 
 The app does **not** include, download, or upload a commercial Super Mario World base ROM. To build playable ROMs from moderated patches, you must provide your own legally obtained clean base ROM.
+
+## What’s new in v2.3.0
+
+- Buttons and panels adapt to the window size. Long forms scroll, and the
+  ROM Builder keeps its import actions accessible on smaller displays.
+- **Music Identifier & Radio → Game Music & Twitch** identifies music in
+  supported games. You can let the tracker listen for unknown songs and
+  remember strong matches for that game.
+- Optional Twitch sharing shows viewers your game, level, room and song.
+  It starts off. Once enabled, the feed is public even when you are off stream.
+- **Share new game matches** starts on. You can turn it off independently
+  of Twitch sharing. Catalog checks are shared across all players.
+- MiSTer save confirmations now check the game and save request. Tracking
+  handles missed exit samples and deaths in quick succession.
+
+Read the [Windows release notes](release/DESKTOP_RELEASE_NOTES_2.3.0.md)
+and [game music setup guide](release/GAME_MUSIC_SETUP.txt).
 
 ## What’s new in v2.2.3
 

@@ -44,3 +44,42 @@ Diagnose kopieren blendet Benutzernamen, ROM-Namen und persönliche Pfade aus.
 
 SMW Stream Tracker enthält, lädt und überträgt niemals ein kommerzielles
 Basis-ROM.
+
+Die App lädt einen Index von Musikfingerabdrücken herunter und vergleicht
+ihn lokal mit der ROM.
+
+Die Twitch-Freigabe ist standardmäßig ausgeschaltet. Wenn du sie aktivierst
+und dich anmeldest, merkt sich die App deine Wahl. Beim Beenden der App
+stoppt die Freigabe. Beim nächsten Start wird sie automatisch fortgesetzt,
+sofern deine gespeicherte Anmeldung gültig ist. Entferne das Häkchen, um
+die Freigabe dauerhaft auszuschalten. Deine Anmeldung bleibt gespeichert.
+
+Damit du dich nicht erneut bei Twitch anmelden musst, speichert die App
+ein Aktualisierungstoken in der Windows-Anmeldeinformationsverwaltung
+für dein Benutzerkonto auf diesem PC. Bei jedem Start der Freigabe
+sendet die App ein temporäres Zugriffstoken an den Dienst, der es bei
+Twitch prüfen lässt. Die App speichert dieses Token nie in ihrer
+Konfigurationsdatei. „Forget Twitch Login“ schaltet die Freigabe dauerhaft
+aus und entfernt die gespeicherte Twitch-Anmeldung von diesem PC.
+
+Bei aktiver Freigabe sieht jeder, der den Kanalnamen kennt, den Hack,
+die ROM-Kurzkennung, das Level, den Raum, den Musikplatz und den erkannten
+Titel, auch ohne laufenden Stream. Beim Abruf erhält der Dienst
+Kanalnamen und Verzögerung. Beim Beenden der Freigabe wird der kurze Verlauf
+gelöscht. Bei Verbindungsabbruch verschwindet die Anzeige nach 55 Sekunden.
+
+Erkennt der Tracker ein Musikstück im Spiel nicht, fragt er den Hashwert
+der Musiksequenz beim Community-Dienst online ab. Das geschieht auch bei
+deaktivierter Freigabe.
+
+„Share new game matches“ ist standardmäßig aktiviert. Deine gespeicherte
+Wahl bleibt erhalten. Du kannst die Option unter „Game Music & Twitch“
+unabhängig von manuellen Community-Songergebnissen und der Twitch-Freigabe
+abschalten. Ist sie aktiv, erhält der Dienst einen Nachweis des bestätigten
+Treffers, den Hashwert des Stücks, die Titel-ID im Katalog und eine
+pseudonyme Kennung pro Stück. Weder die Abfrage noch die Freigabe überträgt
+deine ROM, Aufnahmen oder Kanaldaten.
+
+Erkennt die automatische Suche das Stück nicht, versucht sie es nach einer
+kurzen Pause erneut, solange dieselbe Spielmusik läuft. „Zuhören beenden“
+stoppt weitere Versuche für das aktuelle Stück.

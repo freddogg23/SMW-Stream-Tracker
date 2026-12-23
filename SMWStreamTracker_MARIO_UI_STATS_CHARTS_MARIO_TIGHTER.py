@@ -1,5 +1,6 @@
 import json
 import ctypes
+import errno
 from ctypes import wintypes
 from copy import copy as copy_cell_style
 from array import array
@@ -41,7 +42,7 @@ import webbrowser
 import wave
 import unicodedata
 import xml.etree.ElementTree as ET
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from pathlib import Path, PurePosixPath
 from string import Formatter
 from typing import Any, Callable, Iterable, Sequence
@@ -52,6 +53,12 @@ from urllib.request import Request, urlopen
 import tkinter as tk
 
 import smwc_music_index
+import smwc_public
+from smw_game_music import AMK_OVERWORLD_CONTEXT, AMK_TITLE_CONTEXT
+from smw_game_audio import GameAudio, strong_match
+from smw_shared_music import SharedSongs
+from smw_music_live_ui import LiveMusicUI
+from smw_stock_music import is_stock_song
 
 try:
     import paramiko
@@ -892,8 +899,8 @@ except ImportError:
 
 
 APP_NAME = "SMW Stream Tracker"
-APP_VERSION = "2.2.3"
-APP_BUILD_DATE = "2026-08-31"
+APP_VERSION = "2.3.0"
+APP_BUILD_DATE = "2026-11-16"
 
 GAME_MODE_STAGE_IMAGE_FILES = {
     "play_random_hack": "stage_scene_yoshis_island_2.png",
@@ -1020,13 +1027,7 @@ MUSIC_IDENTIFIER_LISTEN_PROGRESS_WEIGHT = 0.85
 MUSIC_IDENTIFIER_RECENT_CACHE_SECONDS = 30 * 60
 MUSIC_IDENTIFIER_RECENT_CACHE_LIMIT = 96
 MUSIC_IDENTIFIER_CONFIRMED_LEVEL_LIMIT = 2000
-# While the song reward is enabled, keep a very small level-scoped monitor
-# alive. It does no audio work while a fresh answer is cached; it only starts
-# another local listen when the level/music identity changes, a previous
-# sample failed, or the cached answer is old enough to verify again.
-MUSIC_IDENTIFIER_BACKGROUND_MONITOR_MS = 5 * 1000
-MUSIC_IDENTIFIER_BACKGROUND_RETRY_SECONDS = 12
-MUSIC_IDENTIFIER_BACKGROUND_REFRESH_SECONDS = 45
+# Desktop status reads only. The shared service schedules the actual scans.
 SMWC_MUSIC_INDEX_CHECK_INTERVAL_MS = 30 * 60 * 1000
 SMWC_COMMUNITY_LEARNING_SYNC_INTERVAL_MS = 30 * 60 * 1000
 # Developers can exercise a staging Worker without changing a release build by
@@ -2689,7 +2690,7 @@ MISTER_UARTMODE_DOWNLOAD_SHA256 = (
 )
 MISTER_UARTMODE_MAX_BYTES = 128 * 1024
 MISTER_VIRTUAL_STATES_BINARY_SHA256 = (
-    "ecc1852b4ba16979115ee1da6de94a4962ff0590dd272fca2a95380ab34d3b37"
+    "6e65df7853ece738c6a8422e21b4b15f40a197504db94e4f706b5081c6e8f592"
 )
 MISTER_VIRTUAL_STATES_MAX_BYTES = 64 * 1024 * 1024
 MISTER_LEVEL_SRAM_SAVE_DELAY_MS = 2200
@@ -3256,6 +3257,10 @@ def _run_tk_startup_check() -> int:
         probe_root.after(500, probe_app._close_in_app_page)
         probe_app._open_settings_dialog("Streamer.bot")
         probe_root.update_idletasks()
+        probe_app.live_music.open(MarioCheckbutton)
+        probe_root.update_idletasks()
+        probe_app.live_music.dialog.destroy()
+        probe_app.live_music.close()
         return 0
     except Exception as error:
         append_error_log(
@@ -3476,7 +3481,7 @@ SMWC_CATALOG_MINIMUM_EXPECTED = 500
 # response displays a rate-limit message and starts a Retry-After countdown.
 SMWC_API_MINIMUM_INTERVAL_SECONDS = 1.10
 SMWC_API_PAGE_DELAY_SECONDS = 0.0
-SMWC_API_MAX_RETRIES = 8
+SMWC_API_MAX_RETRIES = 3
 SMWC_API_DEFAULT_RATE_LIMIT_WAIT_SECONDS = 20
 SMWC_API_MAX_RATE_LIMIT_WAIT_SECONDS = 180
 SMWC_API_TRANSIENT_HTTP_CODES = frozenset(
@@ -3524,6 +3529,7 @@ RA2SNES_RELEASE_API_URL = (
 )
 RA2SNES_RELEASE_PAGE_URL = "https://github.com/Factor-64/RA2Snes/releases/latest"
 SMWC_API_REQUEST_LOCK = threading.Lock()
+SMWC_SECTION_LOCK = threading.Lock()
 SMWC_API_LAST_REQUEST_TIME = 0.0
 
 SMWC_DIFFICULTY_FALLBACK = {
@@ -3535,12 +3541,7 @@ SMWC_DIFFICULTY_FALLBACK = {
     "diff_6": "Master",
     "diff_7": "Grandmaster",
 }
-SMWC_REFRESH_USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/150.0 Safari/537.36 "
-    "SMWStreamTracker/1.0"
-)
+SMWC_REFRESH_USER_AGENT = f"SMWStreamTracker/{APP_VERSION}"
 
 SMWC_DIFFICULTIES = {
     "newcomer",
@@ -4244,82 +4245,12 @@ def smwc_throttle_request(
         )
 
 
-def smwc_rate_limit_wait_seconds(
-    error: HTTPError,
-    attempt_index: int,
-) -> float:
-    headers = getattr(
-        error,
-        "headers",
-        None,
-    )
-    retry_after = ""
-
-    if headers is not None:
-        retry_after = str(
-            headers.get(
-                "Retry-After",
-                "",
-            )
-            or ""
-        ).strip()
-
-    if retry_after:
-        try:
-            parsed_retry = float(
-                retry_after
-            )
-
-            if parsed_retry >= 0:
-                return min(
-                    SMWC_API_MAX_RATE_LIMIT_WAIT_SECONDS,
-                    max(
-                        2.0,
-                        parsed_retry + 1.0,
-                    ),
-                )
-        except ValueError:
-            pass
-
-    reset_value = ""
-
-    if headers is not None:
-        reset_value = str(
-            headers.get(
-                "X-RateLimit-Reset",
-                "",
-            )
-            or ""
-        ).strip()
-
-    if reset_value:
-        try:
-            reset_timestamp = float(
-                reset_value
-            )
-            seconds_until_reset = (
-                reset_timestamp - time.time()
-            )
-
-            if seconds_until_reset > 0:
-                return min(
-                    SMWC_API_MAX_RATE_LIMIT_WAIT_SECONDS,
-                    max(
-                        2.0,
-                        seconds_until_reset + 1.0,
-                    ),
-                )
-        except ValueError:
-            pass
-
-    exponential_wait = (
-        SMWC_API_DEFAULT_RATE_LIMIT_WAIT_SECONDS
-        * (2 ** max(0, attempt_index))
-    )
-    return min(
+def smwc_rate_limit_wait_seconds(error: HTTPError, attempt_index: int) -> float:
+    fallback = min(
         SMWC_API_MAX_RATE_LIMIT_WAIT_SECONDS,
-        exponential_wait,
+        SMWC_API_DEFAULT_RATE_LIMIT_WAIT_SECONDS * (2 ** max(0, attempt_index)),
     )
+    return smwc_public.retry_after(error.headers, fallback)
 
 
 def smwc_api_json(
@@ -4329,238 +4260,81 @@ def smwc_api_json(
     progress_callback=None,
     max_retries: int = SMWC_API_MAX_RETRIES,
 ) -> dict[str, Any]:
-    if (
-        cancel_event is not None
-        and cancel_event.is_set()
-    ):
-        raise RuntimeError(
-            "Catalog refresh cancelled."
-        )
-
-    query = urlencode(
-        params,
-        doseq=True,
-    )
-    url = SMWC_API_URL + "?" + query
-    header_profiles = (
-        {
-            "User-Agent": SMWC_REFRESH_USER_AGENT,
-            "Accept": (
-                "application/json, "
-                "text/plain, */*"
-            ),
-            "Referer": (
-                "https://www.smwcentral.net/"
-                "?p=section&s=smwhacks"
-            ),
-            "X-Requested-With": (
-                "XMLHttpRequest"
-            ),
-            "Cache-Control": "no-cache",
-        },
-        {
-            "User-Agent": (
-                "python-requests/2.32.3"
-            ),
-            "Accept": "*/*",
-        },
-    )
-    last_error: Exception | None = None
-    attempts = max(
-        1,
-        int(max_retries),
-    )
-
-    for attempt_index in range(attempts):
-        if (
-            cancel_event is not None
-            and cancel_event.is_set()
-        ):
-            raise RuntimeError(
-                "Catalog refresh cancelled."
-            )
-
-        smwc_throttle_request(
-            cancel_event,
-            progress_callback,
-        )
-
-        headers = header_profiles[
-            min(
-                attempt_index,
-                len(header_profiles) - 1,
-            )
-        ]
-        request = Request(
-            url,
-            headers=headers,
-            method="GET",
-        )
-
+    """Read the public catalog, letting all callers observe the site's backoff."""
+    url = SMWC_API_URL + "?" + urlencode(params, doseq=True)
+    request = Request(url, headers={
+        "User-Agent": SMWC_REFRESH_USER_AGENT,
+        "Accept": "application/json, text/plain, */*",
+    })
+    attempts = max(1, int(max_retries))
+    paused = "SMW Central has paused requests. The saved catalog is unchanged. Try again later."
+    for attempt in range(attempts):
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError("Catalog refresh cancelled.")
+        if smwc_public.remaining(url):
+            raise RuntimeError(paused)
+        smwc_throttle_request(cancel_event, progress_callback)
+        if smwc_public.remaining(url):
+            raise RuntimeError(paused)
         try:
-            with urlopen(
-                request,
-                timeout=timeout,
-            ) as response:
-                raw = response.read().decode(
-                    "utf-8",
-                    errors="replace",
-                )
-
+            with urlopen(request, timeout=timeout) as response:
+                raw = response.read().decode("utf-8-sig", errors="replace")
+            # A verification page sometimes returns HTTP 200. Retrying it
+            # with different headers cannot satisfy a human check.
+            if raw.lstrip().startswith("<"):
+                smwc_public.pause(url, 60)
+                raise RuntimeError("SMW Central returned a web page instead of the catalog. Try again later.")
             payload = json.loads(raw)
-
             if not isinstance(payload, dict):
-                raise RuntimeError(
-                    "SMWCentral returned an "
-                    "unexpected JSON response."
-                )
-
+                raise RuntimeError("SMW Central returned an unexpected JSON response.")
             return payload
-
         except HTTPError as error:
-            last_error = error
+            error.close()
+            if error.code in (401, 403):
+                smwc_public.pause(url, smwc_public.retry_after(error.headers, 60))
+                raise RuntimeError("SMW Central declined the catalog request. Try again later.") from error
+            if error.code == 429 or (error.code == 503 and error.headers and error.headers.get("Retry-After")):
+                delay = smwc_rate_limit_wait_seconds(error, attempt)
+                smwc_public.pause(url, delay)
+                if delay > SMWC_API_MAX_RATE_LIMIT_WAIT_SECONDS or attempt + 1 >= attempts:
+                    raise RuntimeError(paused) from error
+                message = "SMW Central is temporarily rate limiting the refresh"
+            elif error.code in SMWC_API_TRANSIENT_HTTP_CODES and attempt + 1 < attempts:
+                delay = min(45.0, 3.0 * (2 ** attempt))
+                message = "SMW Central or Cloudflare is temporarily unavailable"
+            else:
+                raise RuntimeError(f"SMW Central catalog request failed (HTTP {error.code}).") from error
+        except (URLError, TimeoutError, json.JSONDecodeError) as error:
+            if attempt + 1 >= attempts:
+                raise RuntimeError("Could not read the SMW Central catalog.") from error
+            delay = min(30.0, 2.0 * (2 ** attempt))
+            message = "The SMW Central request did not complete"
+        smwc_cancelable_wait(delay, cancel_event, progress_callback, message)
 
-            if error.code == 429:
-                if attempt_index >= attempts - 1:
-                    break
 
-                wait_seconds = (
-                    smwc_rate_limit_wait_seconds(
-                        error,
-                        attempt_index,
-                    )
-                )
-                smwc_cancelable_wait(
-                    wait_seconds,
-                    cancel_event,
-                    progress_callback,
-                    (
-                        "SMWCentral is temporarily "
-                        "rate limiting the refresh"
-                    ),
-                )
-                continue
-
-            if error.code == 403:
-                if attempt_index >= attempts - 1:
-                    break
-
-                wait_seconds = min(
-                    60.0,
-                    8.0
-                    * (
-                        2
-                        ** min(
-                            attempt_index,
-                            3,
-                        )
-                    ),
-                )
-                smwc_cancelable_wait(
-                    wait_seconds,
-                    cancel_event,
-                    progress_callback,
-                    (
-                        "SMWCentral temporarily "
-                        "rejected the request"
-                    ),
-                )
-                continue
-
-            if error.code in SMWC_API_TRANSIENT_HTTP_CODES:
-                if attempt_index >= attempts - 1:
-                    break
-
-                smwc_cancelable_wait(
-                    min(
-                        45.0,
-                        3.0
-                        * (
-                            2
-                            ** attempt_index
-                        ),
-                    ),
-                    cancel_event,
-                    progress_callback,
-                    (
-                        "SMW Central or Cloudflare is "
-                        "temporarily unavailable"
-                    ),
-                )
-                continue
-
-            break
-
-        except (
-            URLError,
-            TimeoutError,
-            json.JSONDecodeError,
-            RuntimeError,
-        ) as error:
-            last_error = error
-
-            if attempt_index >= attempts - 1:
-                break
-
-            smwc_cancelable_wait(
-                min(
-                    30.0,
-                    2.0
-                    * (
-                        2
-                        ** attempt_index
-                    ),
-                ),
-                cancel_event,
-                progress_callback,
-                (
-                    "The SMWCentral request did "
-                    "not complete"
-                ),
-            )
-
-    if isinstance(last_error, HTTPError):
-        if last_error.code == 429:
-            raise RuntimeError(
-                (
-                    "SMWCentral continued rate limiting "
-                    "the catalog after several automatic "
-                    "retries. The existing catalog was "
-                    "left unchanged."
-                )
-            ) from last_error
-
-        if last_error.code == 403:
-            raise RuntimeError(
-                (
-                    "SMWCentral continued rejecting the "
-                    "catalog request after several "
-                    "automatic retries. The existing "
-                    "catalog was left unchanged."
-                )
-            ) from last_error
-
-        if last_error.code in SMWC_API_TRANSIENT_HTTP_CODES:
-            raise RuntimeError(
-                (
-                    "SMW Central's live catalog is temporarily "
-                    f"unavailable (HTTP {last_error.code}). The "
-                    "existing catalog was left unchanged."
-                )
-            ) from last_error
-
-        raise RuntimeError(
-            "SMWCentral catalog API failed with HTTP "
-            f"{last_error.code}."
-        ) from last_error
-
-    raise RuntimeError(
-        "Could not read the SMWCentral catalog API: "
-        + str(
-            last_error
-            or "unknown network error"
+def _smwc_section_info(cancel_event: threading.Event, progress_callback) -> dict[str, Any]:
+    """Stable tag and difficulty definitions are shared by all game lists."""
+    path = APP_DATA_DIR / "SMWCentralSectionInfo.json"
+    with SMWC_SECTION_LOCK:
+        if cancel_event.is_set():
+            raise RuntimeError("Catalog refresh cancelled.")
+        try:
+            if 0 <= time.time() - path.stat().st_mtime < 86400:
+                cached = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(cached, dict) and isinstance(cached.get("fields"), list) and cached["fields"]:
+                    return cached
+        except (OSError, ValueError):
+            pass
+        data = smwc_api_json(
+            {"a": "getsectioninfo", "s": "smwhacks"},
+            cancel_event, progress_callback=progress_callback,
         )
-    )
+        if isinstance(data.get("fields"), list) and data["fields"]:
+            try:
+                write_json_atomic(path, {"fields": data["fields"]})
+            except OSError:
+                pass
+        return data
 
 
 def smwc_section_lookups(
@@ -4574,14 +4348,7 @@ def smwc_section_lookups(
     }
 
     try:
-        payload = smwc_api_json(
-            {
-                "a": "getsectioninfo",
-                "s": "smwhacks",
-            },
-            cancel_event,
-            progress_callback=progress_callback,
-        )
+        payload = _smwc_section_info(cancel_event, progress_callback)
     except RuntimeError:
         return lookups
 
@@ -5757,26 +5524,28 @@ def github_catalog_integer(
         return default
 
 
+def _music_catalog_utc(value: object) -> datetime | None:
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    try:
+        if re.fullmatch(r"\d{9,13}(?:\.\d+)?", raw):
+            epoch = float(raw)
+            return datetime.fromtimestamp(epoch / 1000 if epoch > 10_000_000_000 else epoch, timezone.utc)
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+    except (OverflowError, OSError, TypeError, ValueError):
+        return None
+
+
 def format_smwcentral_cloud_update_time(
     details: dict[str, Any] | None,
 ) -> str:
-    """Format the last completed cloud catalog update in SMWC's UTC reference time."""
+    """Format a shared catalog timestamp in SMWC's UTC reference time."""
     selected = details or {}
-    parsed: datetime | None = None
-    raw_updated_at = str(selected.get("cloud_updated_at", "") or "").strip()
-    if raw_updated_at:
-        try:
-            if re.fullmatch(r"\d{9,13}(?:\.\d+)?", raw_updated_at):
-                epoch_value = float(raw_updated_at)
-                if epoch_value > 10_000_000_000:
-                    epoch_value /= 1000.0
-                parsed = datetime.fromtimestamp(epoch_value, timezone.utc)
-            else:
-                parsed = datetime.fromisoformat(
-                    raw_updated_at.replace("Z", "+00:00")
-                )
-        except (OverflowError, OSError, TypeError, ValueError):
-            parsed = None
+    parsed = _music_catalog_utc(selected.get("cloud_updated_at"))
 
     if parsed is None:
         index_version = str(selected.get("index_version", "") or "").strip()
@@ -5790,34 +5559,57 @@ def format_smwcentral_cloud_update_time(
 
     if parsed is None:
         return ""
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    smwc_time = parsed.astimezone(timezone.utc)
-    clock_text = smwc_time.strftime("%I:%M %p").lstrip("0")
+    clock_text = parsed.strftime("%I:%M %p").lstrip("0")
     return (
-        f"{smwc_time.strftime('%b')} {smwc_time.day}, {smwc_time.year} "
+        f"{parsed.strftime('%b')} {parsed.day}, {parsed.year} "
         f"at {clock_text} UTC"
     )
 
 
 def format_smwcentral_cloud_update_countdown(
     current_time: datetime | None = None,
+    *,
+    details: dict[str, Any] | None = None,
 ) -> str:
-    """Return a live countdown to the next top-of-hour catalog refresh."""
-    selected_time = current_time or datetime.now(timezone.utc)
-    if selected_time.tzinfo is None:
-        selected_time = selected_time.replace(tzinfo=timezone.utc)
-    current_utc = selected_time.astimezone(timezone.utc)
-    next_update = (
-        current_utc.replace(minute=0, second=0, microsecond=0)
-        + timedelta(hours=1)
-    )
-    remaining_seconds = max(
-        0,
-        int(math.ceil((next_update - current_utc).total_seconds())),
-    )
-    minutes, seconds = divmod(remaining_seconds, 60)
-    return f"Next cloud update in {minutes}m {seconds:02d}s"
+    """Only the server knows when anyone last started a shared check."""
+    if not details or not details.get("refresh_state"):
+        return "Shared check schedule unavailable"
+    current = current_time or datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+
+    def remaining(target: datetime) -> str:
+        minutes, seconds = divmod(math.ceil((target - current).total_seconds()), 60)
+        hours, minutes = divmod(minutes, 60)
+        return f"{hours}h {minutes:02d}m {seconds:02d}s" if hours else f"{minutes}m {seconds:02d}s"
+
+    state = details["refresh_state"]
+    if state in {"queued", "running"}:
+        return "One shared check covers everyone. The catalog stays available."
+    automatic = _music_catalog_utc(details.get("next_check_at"))
+    manual = _music_catalog_utc(details.get("manual_available_at"))
+    if automatic is None:
+        schedule = "Automatic schedule pending"
+    elif automatic <= current:
+        schedule = "Automatic check due"
+    else:
+        schedule = "Automatic check in " + remaining(automatic)
+    if manual and manual > current:
+        return schedule + "   ·   Manual check for everyone in " + remaining(manual)
+    if manual is None and (state == "cooldown" or details.get("manual_available_at")):
+        return schedule + "   ·   Manual check time unavailable"
+    return schedule + "   ·   Manual check available"
+
+
+def _music_catalog_status_delay_ms(details: dict[str, Any], visible: bool) -> int:
+    """Follow server jobs with GETs, never by re-submitting a refresh."""
+    next_check = _music_catalog_utc(details.get("next_check_at"))
+    now = datetime.now(timezone.utc)
+    if details.get("refresh_state") in {"queued", "running"} or (next_check and next_check <= now):
+        return (60 if visible else 300) * 1000
+    if next_check:
+        return min(SMWC_MUSIC_INDEX_CHECK_INTERVAL_MS, int((next_check - now).total_seconds() * 1000) + 15_000)
+    return SMWC_MUSIC_INDEX_CHECK_INTERVAL_MS
 
 
 def catalog_available_new_hack_count(
@@ -6894,7 +6686,7 @@ class OutlinedButton(tk.Canvas):
         self._command = command
         self._font_description = font
         self._font = tkfont.Font(
-            master=parent,
+            root=parent,
             font=font,
         )
         self._fg = fg
@@ -6907,13 +6699,13 @@ class OutlinedButton(tk.Canvas):
         )
         self._pressed = False
         self._hovered = False
-        self._padx = int(padx)
-        self._pady = int(pady)
+        self._padx = max(0, int(padx))
+        self._pady = max(0, int(pady))
         self._character_width = int(width)
         self._minimum_width = max(18, int(min_width))
         self._minimum_height = max(18, int(min_height))
         self._fixed_pixel_width = (
-            max(self._minimum_width, int(fixed_pixel_width))
+            max(18, int(fixed_pixel_width))
             if fixed_pixel_width is not None
             else None
         )
@@ -6925,32 +6717,11 @@ class OutlinedButton(tk.Canvas):
         self._shape_photo = None
         self._shape_photo_cache: dict[tuple[int, int, str, str], object] = {}
 
-        text_width = self._font.measure(
-            self._text
-        )
-        image_width = 0
-        if self._image is not None:
-            try:
-                image_width = int(self._image.width()) + 6
-            except (tk.TclError, AttributeError):
-                image_width = 0
-        line_height = self._font.metrics(
-            "linespace"
-        )
-        pixel_width = max(
-            self._minimum_width,
-            self._character_width * 9,
-            text_width
-            + image_width
-            + (self._padx * 2)
-            + 16,
-        )
-        if self._fixed_pixel_width is not None:
-            pixel_width = self._fixed_pixel_width
-        pixel_height = max(
-            self._minimum_height,
-            line_height + (self._pady * 2) + 8,
-        )
+        self._compact_font = None
+        self._height_font = None
+        self._layout_key = None
+        self._height_override = kwargs.pop("height", None)
+        pixel_width, pixel_height = self._button_size()
 
         try:
             canvas_background = str(
@@ -7008,6 +6779,121 @@ class OutlinedButton(tk.Canvas):
         )
 
         self.after_idle(self._redraw)
+
+    def _button_size(self) -> tuple[int, int]:
+        """Use the same pixel measurements at creation and after translation."""
+        self._layout_key = None
+        self._icon_width = self._icon_height = 0
+        if self._image is not None:
+            try:
+                self._icon_width, self._icon_height = self._image.width(), self._image.height()
+            except (tk.TclError, AttributeError):
+                pass
+        self._lines = self._text.split("\n")
+        self._label_width = max(self._font.measure(line) for line in self._lines)
+        line_height = self._font.metrics("linespace")
+        self._gap = max(5, min(12, round(line_height / 3))) if self._text and self._icon_width else 0
+        width = self._fixed_pixel_width or max(
+            self._minimum_width,
+            self._character_width * min(9, self._font.measure("0")),
+            self._label_width + self._icon_width + self._gap + 2 * (self._padx + 4),
+        )
+        self._base_height = max(
+            self._minimum_height,
+            max(line_height * len(self._lines), self._icon_height) + 2 * self._pady + 8,
+        )
+        return width, self._height_override or self._base_height
+
+    def _fit_content(self, width: int, height: int, badge: int):
+        # Hover, focus and press should not repeat any font measurements.
+        key = (width, height, badge)
+        if key == self._layout_key:
+            return self._layout
+        inset = min(10, max(5, self._padx))
+        right = max(inset, badge)
+        available = max(0, width - inset - right)
+        center = (width + inset - right) / 2
+        inner_height = height - (6 if self._stream_style else 8)
+        icon = self._icon_width if self._icon_height <= inner_height and self._icon_width <= available else 0
+        font, label_width = self._font, self._label_width
+        text = self._text
+        line_height = font.metrics("linespace")
+        target_height = self._base_height
+        if text and (label_width + icon + self._gap > available
+                     or line_height * len(self._lines) > inner_height):
+            # Try one modest reduction. Keep the original font untouched so
+            # expanding the window restores the original label immediately.
+            size = self._font.actual("size")
+            smaller = max(9, round(size * 0.9))
+            if smaller < size:
+                if self._compact_font is None:
+                    self._compact_font = tkfont.Font(root=self, font=self._font)
+                    self._compact_font.configure(size=smaller)
+                font = self._compact_font
+                label_width = max(font.measure(line) for line in self._lines)
+                line_height = font.metrics("linespace")
+            if line_height > inner_height and height >= 20:
+                # Some toolbars have a fixed *pixel* height even when Windows
+                # doubles the size of point fonts. Fit one legible line there.
+                inner_height = height - 4
+                if self._height_font is None:
+                    self._height_font = tkfont.Font(root=self, font=self._font)
+                font = self._height_font
+                pixels = max(12, round(inner_height * 0.75))
+                while True:
+                    font.configure(size=-pixels)
+                    line_height = font.metrics("linespace")
+                    if line_height <= inner_height or pixels <= 12:
+                        break
+                    pixels -= 1
+                label_width = max(font.measure(line) for line in self._lines)
+            if icon and label_width + icon + self._gap > available:
+                icon = 0  # Keep the action name ahead of a decorative icon.
+                if self._label_width <= available and self._font.metrics("linespace") * len(self._lines) <= inner_height:
+                    font, label_width = self._font, self._label_width
+                    line_height = font.metrics("linespace")
+
+        text_space = available - (icon + self._gap if icon else 0)
+        wrap = 0
+        text_height = len(self._lines) * line_height
+        if text and label_width > text_space and text_space >= 3 * line_height:
+            # Let Tk wrap with the same glyph metrics that Canvas uses to
+            # draw, including words without spaces and explicit newlines.
+            probe = self.create_text(0, 0, text=text, font=font, width=text_space, justify="center")
+            x1, y1, x2, y2 = self.bbox(probe)
+            self.delete(probe)
+            if y2 - y1 <= max(3 * line_height, inner_height):
+                wrap = text_space
+                label_width, text_height = x2 - x1 - 2, y2 - y1
+                target_height = max(target_height, text_height + 2 * self._pady + 8)
+        if self._height_override is None and target_height != self.winfo_reqheight():
+            super().configure(height=target_height)
+
+        if text and (label_width > text_space or text_height > inner_height):
+            # A fixed-height parent may refuse the extra row. Keep a complete
+            # glyph at the edge and retain the full caption in cget("text").
+            wrap = 0
+            text = " ".join(self._lines)
+            if line_height > inner_height or font.measure("…") > text_space:
+                text = ""
+            elif font.measure(text) > text_space:
+                low, high = 0, len(text)
+                while low < high:
+                    middle = (low + high + 1) // 2
+                    if font.measure(text[:middle] + "…") <= text_space:
+                        low = middle
+                    else:
+                        high = middle - 1
+                text = text[:low].rstrip() + "…"
+            label_width = font.measure(text)
+
+        direction = -1 if self._compound == "right" else 1
+        gap = self._gap if text and icon else 0
+        text_x = center + direction * (icon + gap) / 2
+        image_x = center - direction * (label_width + gap) / 2 if icon else None
+        self._layout = (text, font, wrap, text_x, image_x)
+        self._layout_key = key
+        return self._layout
 
     def _is_enabled(self) -> bool:
         return self._state not in {
@@ -7181,10 +7067,10 @@ class OutlinedButton(tk.Canvas):
                     self._shape_photo_cache.pop(next(iter(self._shape_photo_cache)))
             self._shape_photo = shape_photo
             self.create_image(
-                width / 2,
-                height / 2,
+                0,
+                0,
                 image=shape_photo,
-                anchor="center",
+                anchor="nw",
             )
         else:
             # Legacy light-theme buttons keep the classic Mario-card edge.
@@ -7201,20 +7087,12 @@ class OutlinedButton(tk.Canvas):
                 line_width=1,
             )
 
-        x = width / 2
+        badge_radius = max(4, min(6, int(height * 0.13)))
+        badge_space = 2 * badge_radius + 6 if self._notification_badge else 0
+        text, font, wrap, x, image_x = self._fit_content(width, height, badge_space)
         y = height / 2
-
-        if self._image is not None:
+        if image_x is not None:
             try:
-                image_width = int(self._image.width())
-                text_width = self._font.measure(self._text)
-                gap = 6 if self._text else 0
-                if self._compound == "left":
-                    total_width = image_width + gap + text_width
-                    image_x = width / 2 - total_width / 2 + image_width / 2
-                    x = width / 2 + total_width / 2 - text_width / 2
-                else:
-                    image_x = width / 2
                 self.create_image(
                     image_x,
                     y,
@@ -7224,7 +7102,7 @@ class OutlinedButton(tk.Canvas):
             except (tk.TclError, AttributeError):
                 pass
 
-        if not self._stream_style and str(foreground).casefold() in {
+        if text and not self._stream_style and str(foreground).casefold() in {
             "white",
             "#ffffff",
             "#f2f6ff",
@@ -7233,22 +7111,26 @@ class OutlinedButton(tk.Canvas):
                 self.create_text(
                     x + offset_x,
                     y + offset_y,
-                    text=self._text,
-                    font=self._font,
+                    text=text,
+                    font=font,
+                    width=wrap,
+                    justify="center",
                     fill="#000000",
                     anchor="center",
                 )
 
-        self.create_text(
-            x,
-            y,
-            text=self._text,
-            font=self._font,
-            fill=foreground,
-            anchor="center",
-        )
-        if self._notification_badge:
-            badge_radius = max(4, min(6, int(height * 0.13)))
+        if text:
+            self.create_text(
+                x,
+                y,
+                text=text,
+                font=font,
+                width=wrap,
+                justify="center",
+                fill=foreground,
+                anchor="center",
+            )
+        if self._notification_badge and min(width, height) >= badge_space:
             badge_x = width - badge_radius - 3
             badge_y = badge_radius + 3
             draw_smooth_notification_badge(
@@ -7339,11 +7221,11 @@ class OutlinedButton(tk.Canvas):
         geometry_refresh_needed = False
 
         if "text" in normalized:
-            self._text = str(
-                normalized.pop("text")
-            )
-            redraw_needed = True
-            geometry_refresh_needed = True
+            text = str(normalized.pop("text"))
+            if text != self._text:
+                self._text = text
+                redraw_needed = True
+                geometry_refresh_needed = True
 
         if "command" in normalized:
             self._command = normalized.pop(
@@ -7354,12 +7236,9 @@ class OutlinedButton(tk.Canvas):
             self._font_description = (
                 normalized.pop("font")
             )
-            self._font.configure(
-                **tkfont.Font(
-                    master=self,
-                    font=self._font_description,
-                ).actual()
-            )
+            self._font = tkfont.Font(root=self, font=self._font_description)
+            self._compact_font = None
+            self._height_font = None
             redraw_needed = True
             geometry_refresh_needed = True
 
@@ -7409,6 +7288,7 @@ class OutlinedButton(tk.Canvas):
                 normalized.pop("compound")
             )
             redraw_needed = True
+            geometry_refresh_needed = True
 
         if "state" in normalized:
             self._state = str(
@@ -7424,61 +7304,24 @@ class OutlinedButton(tk.Canvas):
             redraw_needed = True
 
         if "width" in normalized:
-            requested_width = int(
-                normalized.pop("width")
-            )
-            self._character_width = requested_width
-            normalized["width"] = max(
-                self._minimum_width,
-                requested_width * 9,
-            )
+            self._character_width = int(normalized.pop("width"))
+            geometry_refresh_needed = True
+
+        if "height" in normalized:
+            self._height_override = normalized.pop("height")
+            geometry_refresh_needed = True
+
+        if "padx" in normalized:
+            self._padx = max(0, int(normalized.pop("padx")))
             geometry_refresh_needed = True
 
         if "pady" in normalized:
-            self._pady = int(
-                normalized.pop("pady")
-            )
-            normalized["height"] = max(
-                self._minimum_height,
-                self._font.metrics(
-                    "linespace"
-                )
-                + (self._pady * 2)
-                + 8,
-            )
+            self._pady = max(0, int(normalized.pop("pady")))
             geometry_refresh_needed = True
 
         if geometry_refresh_needed:
-            text_width = self._font.measure(
-                self._text
-            )
-            image_width = 0
-            if self._image is not None:
-                try:
-                    image_width = int(
-                        self._image.width()
-                    ) + 6
-                except (
-                    tk.TclError,
-                    AttributeError,
-                ):
-                    image_width = 0
-            normalized["width"] = max(
-                int(normalized.get("width", 0)),
-                self._minimum_width,
-                self._character_width * 9,
-                text_width
-                + image_width
-                + (self._padx * 2)
-                + 16,
-            )
-            normalized["height"] = max(
-                int(normalized.get("height", 0)),
-                self._minimum_height,
-                self._font.metrics("linespace")
-                + (self._pady * 2)
-                + 8,
-            )
+            normalized["width"], normalized["height"] = self._button_size()
+            redraw_needed = True
 
         if normalized:
             super().configure(**normalized)
@@ -7511,6 +7354,7 @@ class OutlinedButton(tk.Canvas):
             "disabledforeground": self._disabled_fg,
             "state": self._state,
             "width": self._character_width,
+            "padx": self._padx,
             "pady": self._pady,
             "image": self._image,
             "compound": self._compound,
@@ -7577,6 +7421,154 @@ class RoundedMenuButton(OutlinedButton):
         if option == "direction":
             return self._direction
         return super().cget(option)
+
+
+class _FormViewport(tk.Frame):
+    """Center a form and let it grow below the fold without clipping controls."""
+
+    def __init__(self, master, *, bg, step, max_width=None, min_width=0, min_height=None):
+        super().__init__(master, bg=bg, bd=0, highlightthickness=0)
+        self.step = step
+        self.max_width = max_width
+        self.min_width = min_width
+        self.min_height = min_height
+        self.canvas = tk.Canvas(
+            self, bg=bg, width=1, height=1, highlightthickness=0,
+            bd=0, takefocus=False, yscrollincrement=1,
+        )
+        self.bar = YellowCanvasScrollbar(
+            self, command=self.canvas.yview, width=max(10, step // 2),
+        )
+        self.canvas.configure(yscrollcommand=self.bar.set)
+        if min_width:
+            self.horizontal = YellowCanvasScrollbar(
+                self, orient=tk.HORIZONTAL, command=self.canvas.xview, width=max(10, step // 2),
+            )
+            self.canvas.configure(xscrollcommand=self.horizontal.set, xscrollincrement=1)
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self._pending = None
+        self._bindings = []
+        self._size = None
+
+    def attach(self, form):
+        self.form = form
+        self.window = self.canvas.create_window(0, 0, window=form, anchor="n")
+        self.canvas.bind("<Configure>", self._queue, add="+")
+        self.form.bind("<Configure>", self._queue, add="+")
+        top = self.winfo_toplevel()
+        for event, callback in (
+            ("<MouseWheel>", self._wheel), ("<Button-4>", self._wheel),
+            ("<Button-5>", self._wheel), ("<FocusIn>", self._focus),
+            ("<Configure>", self._child_resized), ("<Map>", self._child_resized),
+            ("<Unmap>", self._child_resized),
+        ):
+            self._bindings.append((top, event, top.bind(event, callback, add="+")))
+        self.bind("<Destroy>", self._cleanup, add="+")
+        self._queue()
+
+    def _cleanup(self, event):
+        if event.widget is not self:
+            return
+        if self._pending is not None:
+            self.after_cancel(self._pending)
+        for top, event, handle in self._bindings:
+            top.unbind(event, handle)
+        self._bindings.clear()
+
+    def _child_resized(self, event):
+        # A form filling a tall window can gain rows without itself changing
+        # size. Notice expanding filters and validation text in that case.
+        if (self.min_height is None and self.winfo_ismapped()
+                and str(event.widget).startswith(str(self.form) + ".")):
+            self._queue()
+
+    def _queue(self, _event=None):
+        if self._pending is None:
+            self._pending = self.after_idle(self.sync)
+
+    def sync(self):
+        self._pending = None
+        w, h = self.canvas.winfo_width(), self.canvas.winfo_height()
+        if w <= 1 or h <= 1 or not self.form.winfo_exists():
+            return
+        required = self.form.winfo_reqheight() if self.min_height is None else self.min_height
+        # Assess both axes before subtracting the bars. Otherwise each can
+        # keep the other visible after the window grows back to exactly fit.
+        fits = self.winfo_width() >= self.min_width and self.winfo_height() >= required
+        width = max(self.min_width, min(w, self.max_width or w))
+        narrow = not fits and w < self.min_width
+        if self.min_width and narrow != bool(self.horizontal.winfo_manager()):
+            if narrow:
+                self.horizontal.pack(side="bottom", fill="x", before=self.canvas)
+            else:
+                self.horizontal.pack_forget()
+                self.canvas.xview_moveto(0)
+        overflow = not fits and required > h
+        if overflow != bool(self.bar.winfo_manager()):
+            if overflow:
+                self.bar.pack(side="right", fill="y", before=self.canvas)
+            else:
+                self.bar.pack_forget()
+                self.canvas.yview_moveto(0)
+        extent = max(required, h)
+        size = (w, h, width, extent, overflow)
+        if size != self._size:
+            self._size = size
+            self.canvas.coords(self.window, max(w, width) // 2, 0)
+            # With no imposed height, Tk also reports changes in requested
+            # size as a result of wrapped labels or dynamically added fields.
+            self.canvas.itemconfigure(
+                self.window, width=width,
+                height=0 if overflow and self.min_height is None else extent,
+            )
+            self.canvas.configure(scrollregion=(0, 0, max(w, width), extent))
+
+    def _contains(self, widget, *, wheel=False):
+        while widget is not None:
+            if widget is self:
+                return True
+            if wheel and isinstance(widget, (tk.Text, tk.Listbox, ttk.Treeview, ttk.Combobox)):
+                return False
+            if wheel and isinstance(widget, tk.Canvas) and widget is not self.canvas and widget.cget("scrollregion"):
+                return False
+            widget = getattr(widget, "master", None)
+        return False
+
+    def _wheel(self, event):
+        if not self.bar.winfo_ismapped():
+            return
+        target = self.winfo_containing(event.x_root, event.y_root)
+        if not self._contains(target, wheel=True):
+            return
+        delta = getattr(event, "delta", 0)
+        if delta:
+            units = -int(math.copysign(max(1, abs(delta) / 120), delta))
+        else:
+            units = -1 if event.num == 4 else 1
+        self.canvas.yview_scroll(units * self.step * 3, "units")
+        return "break"
+
+    def _focus(self, event):
+        child = event.widget
+        if not self._contains(child):
+            return
+        if self.min_width and self.horizontal.winfo_ismapped():
+            w = self.canvas.winfo_width()
+            x = child.winfo_rootx() - self.canvas.winfo_rootx()
+            if x < 0:
+                self.canvas.xview_scroll(x - 4, "units")
+            elif x + child.winfo_width() > w:
+                self.canvas.xview_scroll(x + child.winfo_width() - w + 4, "units")
+        if not self.bar.winfo_ismapped():
+            return
+        h = self.canvas.winfo_height()
+        if child.winfo_height() >= h:
+            return
+        y = child.winfo_rooty() - self.canvas.winfo_rooty()
+        if y < 0:
+            self.canvas.yview_scroll(y - 4, "units")
+        elif y + child.winfo_height() > h:
+            self.canvas.yview_scroll(y + child.winfo_height() - h + 4, "units")
 
 
 class InAppPage(tk.Frame):
@@ -15154,12 +15146,11 @@ def rom_builder_download_file(
             )
 
     last_error: Exception | None = None
+    host = urlparse(url).hostname or ""
+    is_smwc = host == "smwcentral.net" or host.endswith(".smwcentral.net")
 
-    for attempt in range(
-        1,
-        retries + 1,
-    ):
-        if cancel_event.is_set():
+    for attempt in range(1, retries + 1):
+        if cancel_event.is_set() or (is_smwc and not smwc_public.archive_slot(url, cancel_event)):
             raise RomBuilderCancelled()
 
         temporary_path = destination.with_suffix(
@@ -15196,6 +15187,12 @@ def rom_builder_download_file(
                     if not chunk:
                         break
 
+                    if (is_smwc and not output_file.tell() and chunk.lstrip().startswith(b"<")
+                            and smwc_public.verification_page(chunk)):
+                        smwc_public.pause(url, 60)
+                        raise smwc_public.DownloadPaused(
+                            "SMW Central returned a web page instead of a ZIP. Check the site before retrying."
+                        )
                     output_file.write(chunk)
 
             if (
@@ -15216,7 +15213,7 @@ def rom_builder_download_file(
             )
             return
 
-        except RomBuilderCancelled:
+        except (RomBuilderCancelled, smwc_public.DownloadPaused):
             temporary_path.unlink(
                 missing_ok=True
             )
@@ -15228,10 +15225,24 @@ def rom_builder_download_file(
                 missing_ok=True
             )
 
-            if attempt < retries:
-                time.sleep(
-                    1.5 * attempt
-                )
+            if isinstance(error, HTTPError):
+                with error:
+                    if is_smwc and error.code == 403 and smwc_public.verification_page(error.read(8192)):
+                        smwc_public.pause(url, smwc_public.retry_after(error.headers, 60))
+                        raise smwc_public.DownloadPaused(
+                            "SMW Central requires verification. Check the site before retrying."
+                        ) from error
+                if is_smwc and error.code in (429, 503):
+                    smwc_public.pause(url, smwc_rate_limit_wait_seconds(error, attempt - 1))
+                    if attempt >= retries:
+                        raise smwc_public.DownloadPaused(
+                            "SMW Central is busy. Resume downloads later."
+                        ) from error
+                    continue
+                if 400 <= error.code < 500 and error.code not in (408, 429):
+                    break
+            if attempt < retries and cancel_event.wait(1.5 * attempt):
+                raise RomBuilderCancelled()
 
     raise RuntimeError(
         f"Download failed: {last_error}"
@@ -20229,6 +20240,7 @@ class TrackerDatabase:
                     'Catalog New Keys Since Last Refresh',
                     'Catalog New Refresh Date',
                     'Waiting Last Refresh',
+                    'Waiting Availability Check',
                     'Waiting Count',
                     'Waiting New Since Last Refresh',
                     'Waiting New Keys Since Last Refresh',
@@ -20756,54 +20768,39 @@ class TrackerDatabase:
                     "percentage": 0,
                 }
 
-            completed = max(
-                int(row["completed_exits"] or 0),
-                max(0, int(completed_exits)),
-            )
-            total = max(
-                int(row["total_exits"] or 0),
-                max(0, int(total_exits)),
-            )
-            is_complete = (
-                total > 0
-                and completed >= total
-            )
-            status = (
-                "Completed"
-                if is_complete
-                else "In Progress"
-            )
-            connection.execute(
+            # Recording exits does not approve completion. Keep the legal
+            # transition from Planned when play starts, and let the completion
+            # workflow record the Completed status and date.
+            updated = connection.execute(
                 """
                 UPDATE tracked_hacks
                 SET
-                    total_exits = ?,
-                    completed_exits = ?,
-                    status = ?,
+                    total_exits = MAX(total_exits, ?),
+                    completed_exits = MAX(completed_exits, ?),
+                    status = CASE
+                        WHEN status = 'Planned' THEN 'In Progress'
+                        ELSE status
+                    END,
                     date_started = CASE
                         WHEN date_started = ''
                         THEN ?
                         ELSE date_started
                     END,
-                    date_completed = CASE
-                        WHEN ? = 1
-                             AND date_completed = ''
-                        THEN ?
-                        ELSE date_completed
-                    END,
                     updated_at = CURRENT_TIMESTAMP
                 WHERE id = ?
+                RETURNING total_exits, completed_exits, status
                 """,
                 (
-                    total,
-                    completed,
-                    status,
-                    today,
-                    1 if is_complete else 0,
+                    max(0, int(total_exits)),
+                    max(0, int(completed_exits)),
                     today,
                     int(row["id"]),
                 ),
-            )
+            ).fetchone()
+            if updated is None:
+                return {"found": False, "percentage": 0}
+            total = int(updated["total_exits"])
+            completed = int(updated["completed_exits"])
             percentage = (
                 min(
                     100,
@@ -20818,7 +20815,7 @@ class TrackerDatabase:
                 "completed": completed,
                 "total": total,
                 "percentage": percentage,
-                "status": status,
+                "status": updated["status"],
             }
 
     def complete_hack(
@@ -25790,12 +25787,12 @@ _MUSIC_CLOUD_AND_STREAM_DECK_LOCALIZATION_ROWS = (
         "Verificando impressões digitais musicais online — etapa {current} de {total}.",
     ),
     (
-        "Identification sends only a compact, non-reconstructive fingerprint to the shared SMW Central catalog. Confirmed matches are contributed only when Community Song Results is enabled. No recordings, usernames, Twitch data, or account details are uploaded.",
-        "Identification sends only a compact fingerprint to the shared SMW Central catalogue, mate. Confirmed matches are shared only when Community Song Results is on. No recordings or account details are uploaded.",
-        "La identificación solo envía una huella compacta y no reconstruible al catálogo compartido de SMW Central. Las coincidencias confirmadas solo se aportan si Resultados musicales de la comunidad está activado. No se suben grabaciones, nombres de usuario, datos de Twitch ni datos de cuentas.",
-        "L’identification envoie uniquement une empreinte compacte et non reconstructible au catalogue SMW Central partagé. Les correspondances confirmées ne sont partagées que si Résultats musicaux de la communauté est activé. Aucun enregistrement, nom d’utilisateur, donnée Twitch ou donnée de compte n’est envoyé.",
-        "Die Erkennung sendet nur einen kompakten, nicht rekonstruierbaren Fingerabdruck an den gemeinsamen SMW-Central-Katalog. Bestätigte Treffer werden nur bei aktivierten Community-Songergebnissen beigetragen. Es werden keine Aufnahmen, Benutzernamen, Twitch- oder Kontodaten hochgeladen.",
-        "A identificação envia apenas uma impressão digital compacta e não reconstruível ao catálogo compartilhado do SMW Central. Correspondências confirmadas só são compartilhadas quando Resultados de músicas da comunidade está ativado. Nenhuma gravação, nome de usuário, dado da Twitch ou da conta é enviado.",
+        "The catalog checks music fingerprints. This box shares matches you confirm manually. Automatic game sharing is on by default. You can turn it off in Game Music & Twitch. No recordings, usernames, Twitch data, or account details are sent for recognition.",
+        "The catalogue checks music fingerprints. This box shares matches you confirm yourself. Game matches are shared by default. You can switch that off in Game Music & Twitch. Recognition sends no recordings or account details.",
+        "El catálogo comprueba huellas de música. Esta casilla comparte los resultados que confirmas. Compartir coincidencias automáticas del juego está activado por defecto. Puedes desactivarlo en Game Music & Twitch. No se envían grabaciones ni datos de tu cuenta.",
+        "Le catalogue vérifie les empreintes musicales. Cette case partage les résultats que vous confirmez. Par défaut, les résultats automatiques du jeu sont partagés. Vous pouvez désactiver cette option dans Game Music & Twitch. Aucun enregistrement ni donnée de compte ne sont envoyés.",
+        "Der Katalog prüft Musikfingerabdrücke. Dieses Kästchen teilt manuell bestätigte Treffer. Automatische Spielmusiktreffer werden standardmäßig geteilt. Unter Game Music & Twitch kannst du das abschalten. Die Erkennung sendet keine Aufnahmen oder Kontodaten.",
+        "O catálogo verifica impressões digitais de músicas. Esta opção compartilha os resultados que você confirma. O compartilhamento automático das músicas do jogo vem ativado. Você pode desativá-lo em Game Music & Twitch. Não são enviadas gravações nem dados da conta.",
     ),
     (
         "Checking the first {seconds} seconds now. A confident result will appear immediately.",
@@ -27248,6 +27245,54 @@ _MUSIC_IDENTIFIER_TRANSLATION_ROWS = (
         "NIVEAU D’ENTRÉE : vérifiez la source",
         "EINGANGSPEGEL: Quelle prüfen",
         "NÍVEL DE ENTRADA: verifique a fonte",
+    ),
+    (
+        "Game Music & Twitch",
+        "Game Music & Twitch",
+        "Música del juego y Twitch",
+        "Musique du jeu et Twitch",
+        "Spielmusik und Twitch",
+        "Música do jogo e Twitch",
+    ),
+    (
+        "Use for Game Audio",
+        "Use for Game Audio",
+        "Usar para el audio del juego",
+        "Utiliser pour le son du jeu",
+        "Für Spielton verwenden",
+        "Usar para o áudio do jogo",
+    ),
+    (
+        "Match confirmed",
+        "Match confirmed",
+        "Coincidencia confirmada",
+        "Correspondance confirmée",
+        "Treffer bestätigt",
+        "Correspondência confirmada",
+    ),
+    (
+        "Game audio for unknown songs and rewards · {source}",
+        "Game audio for unknown songs and rewards · {source}",
+        "Audio para canciones desconocidas y recompensas · {source}",
+        "Audio pour les musiques inconnues et les récompenses · {source}",
+        "Spielton für unbekannte Musik und Belohnungen · {source}",
+        "Áudio para músicas desconhecidas e recompensas · {source}",
+    ),
+    (
+        "Choose an emulator or capture input for automatic listening and rewards.",
+        "Choose an emulator or capture input for automatic listening and rewards.",
+        "Elige un emulador o una entrada de captura para la escucha automática y las recompensas.",
+        "Choisissez un émulateur ou une entrée de capture pour l’écoute automatique et les récompenses.",
+        "Emulator oder Aufnahmequelle für automatische Erkennung und Belohnungen auswählen.",
+        "Escolha um emulador ou uma entrada de captura para reconhecimento automático e recompensas.",
+    ),
+    (
+        "Select the emulator or capture input that carries your game audio.",
+        "Select the emulator or capture input that carries your game audio.",
+        "Elige el emulador o la entrada de captura que recibe el audio del juego.",
+        "Sélectionnez l’émulateur ou l’entrée de capture qui reçoit le son du jeu.",
+        "Wähle den Emulator oder den Aufnahmeeingang für den Spielton aus.",
+        "Selecione o emulador ou a entrada de captura que recebe o áudio do jogo.",
     ),
     (
         "Music Identifier & Radio",
@@ -28828,16 +28873,22 @@ DEFAULT_CONFIG = {
     "streamerbot_song_reward_actions_installed": False,
     "streamerbot_song_reply_action": {},
     "streamerbot_song_reward_name": STREAMERBOT_DEFAULT_SONG_REWARD_NAME,
+    "streamerbot_song_reward_audio_source": "",
+    "streamerbot_song_reward_audio_label": "",
     "streamerbot_song_reward_cost": STREAMERBOT_DEFAULT_SONG_REWARD_COST,
     "streamerbot_song_reward_cooldown": (
         STREAMERBOT_DEFAULT_SONG_REWARD_COOLDOWN
     ),
     "music_identifier_audio_source": "",
+    "game_music_auto_listen": True,
+    "game_music_audio_matches": {},
     "music_identifier_source_type": "Application audio",
     # ``music_identifier_level_songs`` is retained only so old settings files
     # load cleanly. New builds persist only explicitly confirmed associations.
     "music_identifier_level_songs": {},
     "music_identifier_confirmed_level_songs": {},
+    "game_music_share_matches": True,
+    "game_music_ignored_tracks": {},
     "music_community_learning_enabled": False,
     "music_community_learning_client_secret": "",
     "music_community_learning_revision": 0,
@@ -29467,46 +29518,24 @@ class MisterSramCoreSupportError(RuntimeError):
 
 def mister_sram_core_flush_verification(
     acknowledgement: object,
-    before_mtime: object,
-    after_mtime: object,
-    before_payload: object,
-    after_payload: object,
+    live_sram: bytes,
+    saved_sram: bytes,
 ) -> str:
-    """Require proof that MiSTer Main/core, not the desktop app, saved SRAM."""
+    """Verify the core saved the same SRAM bytes sampled on that ROM mount."""
     ack = str(acknowledgement or "").strip().casefold()
-    before = bytes(before_payload) if isinstance(
-        before_payload, (bytes, bytearray, memoryview)
-    ) else b""
-    after = bytes(after_payload) if isinstance(
-        after_payload, (bytes, bytearray, memoryview)
-    ) else b""
-    if not after:
-        raise RuntimeError("MiSTer did not leave a complete save file to verify.")
-    if ack == "saved":
-        return "core acknowledgement"
-    if ack == "no-write":
-        try:
-            timestamp_advanced = float(after_mtime) > float(before_mtime)
-        except (TypeError, ValueError):
-            timestamp_advanced = False
-        if not before or after != before or timestamp_advanced:
-            return "core file-write verification"
+    if ack not in {"saved", "no-write"}:
+        raise RuntimeError(f"MiSTer rejected the SRAM save request ({ack}).")
+    if (
+        len(live_sram) != MISTER_SRAM_SIZE
+        or len(saved_sram) < MISTER_SRAM_SIZE
+        or saved_sram[:MISTER_SRAM_SIZE] != live_sram
+        or (ack == "no-write" and saved_sram != live_sram)
+    ):
         raise RuntimeError(
-            "MiSTer reported no SRAM write and its save file did not change."
+            "The on-disk SRAM does not match the current game's live SRAM. "
+            "The previous save backup was kept."
         )
-    if ack == "not-snes":
-        raise RuntimeError("MiSTer is not currently running the SNES core.")
-    if ack == "requested":
-        raise MisterSramCoreSupportError(
-            "MiSTer has an older unverified SRAM command. Run Find & Set Up "
-            "MiSTer to install the verified version."
-        )
-    if not ack:
-        raise MisterSramCoreSupportError(
-            "MiSTer did not recognize the background SRAM command. Run Find & "
-            "Set Up MiSTer for this console."
-        )
-    raise RuntimeError(f"MiSTer rejected the SRAM save request ({ack}).")
+    return "core write and SRAM match" if ack == "saved" else "already saved"
 
 
 def smw_sram_valid_slot_exit_counts(payload: object) -> dict[int, int]:
@@ -29591,6 +29620,7 @@ PIPE_ACTION_ADDRESS = "F50089"     # $7E0089; pipe entry/exit direction
 SPRITE_LOCK_ADDRESS = "F5009D"      # $7E009D; gameplay/sprites are frozen
 PLAYER_LIVES_ADDRESS = "F50DBE"    # $7E0DBE; current player's lives
 MUSIC_TRACK_ADDRESS = "F50DDA"     # $7E0DDA; copy of current music register
+AMK_SLOT_ADDRESS = "F6B000"        # $7FB000; verified AddmusicK layouts only
 PAUSE_FLAG_ADDRESS = "F513D4"      # $7E13D4
 TRANSLEVEL_ADDRESS = "F513BF"      # $7E13BF
 MIDWAY_POINT_FLAG_ADDRESS = "F513CE"  # $7E13CE; nonzero = use midpoint
@@ -29699,6 +29729,9 @@ TITLE_SCREEN_MODES = {
     0x05, 0x06, 0x07, 0x08, 0x09,
     PLAYER_SELECT_MODE,
 }
+# After the logo and title setup, the title bank plays through the demo,
+# file menus and player selection. $0B begins the fade to the overworld.
+TITLE_MUSIC_MODES = frozenset(range(0x05, PLAYER_SELECT_MODE + 1))
 OVERWORLD_MODE = 0x0E
 LEVEL_MODE = 0x14
 
@@ -30008,6 +30041,7 @@ OBS_WIDGET_DEFAULT_PORT = 18765
 OBS_WIDGET_FIELDS = (
     "hack",
     "creator",
+    "music",
     "exits",
     "deaths",
     "timer",
@@ -31118,6 +31152,64 @@ def livesplit_server_is_running(
         return False
 
 
+class _LiveMusicSlotReader:
+    """Keep optional AddmusicK reads off the timer/death polling socket.
+
+    A late reply to a timed-out GetAddress is indistinguishable from the
+    next WRAM reply. Only this reader's own socket may see such a reply.
+    """
+
+    def __init__(self, url: str, device: str, send_request: Callable):
+        self.url = url
+        self.device = device
+        self.send_request = send_request
+        self.socket = None
+        self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="AMK")
+        self.pending: Future[int] | None = None
+        self.context: tuple[int, int] | None = None
+
+    def _read(self) -> int:
+        if self.socket is None:
+            self.socket = websocket.create_connection(self.url, timeout=0.5)
+            self.send_request(self.socket, "Name", ["SMW Stream Tracker Music"])
+            self.send_request(self.socket, "Attach", [self.device])
+        self.send_request(self.socket, "GetAddress", [AMK_SLOT_ADDRESS, "1"])
+        data = self.socket.recv()
+        if not isinstance(data, bytes) or len(data) != 1:
+            raise ValueError("Missing AddmusicK slot byte")
+        return data[0]
+
+    def poll(self, context: tuple[int, int], confirm: int | None = None) -> int | None:
+        """Return a completed read only if the same room is still active."""
+        if self.context != context:
+            self.context = None
+        result = None
+        if self.pending is not None:
+            if not self.pending.done():
+                return None
+            value = self.pending.result()
+            if self.context == context:
+                result = value
+                if value == confirm:
+                    self.pending = None
+                    return value
+        self.context = context
+        self.pending = self.pool.submit(self._read)
+        return result
+
+    def _close_socket(self) -> None:
+        if self.socket is not None:
+            self.socket.close(timeout=0.2)
+
+    def close(self) -> None:
+        # Serialize teardown with an in-flight read, without blocking timers.
+        try:
+            self.pool.submit(self._close_socket)
+        except RuntimeError:
+            pass  # Python is already shutting down the pool.
+        self.pool.shutdown(wait=False)
+
+
 class TrackerWorker:
     def __init__(
         self,
@@ -31129,7 +31221,9 @@ class TrackerWorker:
         self.stop_event = threading.Event()
         self.thread: threading.Thread | None = None
 
-        self.command_queue: queue.Queue[str] = queue.Queue()
+        self.command_queue: queue.Queue[
+            str | tuple[str, str, Future[bytes]]
+        ] = queue.Queue()
 
         self.game_started = False
         self.game_finished = False
@@ -31297,6 +31391,26 @@ class TrackerWorker:
         self.current_mode: int | None = None
         self.current_translevel: int | None = None
         self.current_music_track: int | None = None
+        self.amk_tracking_enabled = False
+        self.amk_song_slots: frozenset[int] = frozenset()
+        self.original_music_map: bytes | None = None
+        self.original_music_title = 0
+        self._amk_held_level: int | None = None
+        self._amk_finished_level: int | None = None
+        self.amk_area_generation = 0
+        self._amk_level_run: tuple | None = None
+        self._amk_room_songs: dict[int, int] = {}
+        self._amk_death_pending = False
+        self._amk_just_respawned = False
+        self.amk_death_generation = 0
+        self._amk_map_track: int | None = None
+        self.amk_map_session = ""
+        self.amk_title_session = ""
+        self._amk_next_probe = 0.0
+        self.current_amk_identity: tuple[int, int, int] | None = None
+        self._amk_candidate: tuple[int, int, int] | None = None
+        self._amk_reader: _LiveMusicSlotReader | None = None
+        self._amk_unavailable = False
 
         # Legacy workbook writes are retained only for optional export/import compatibility.
         self.spreadsheet_update_lock = threading.Lock()
@@ -31737,6 +31851,28 @@ class TrackerWorker:
         )
         self.command_queue.put("mister_sram_snapshot:" + payload)
 
+    def confirm_mister_sram_snapshot(self, host: str, rom_path: str) -> bytes:
+        """Sample on the existing tracking connection from a save worker."""
+        result: Future[bytes] = Future()
+        self.command_queue.put((host, rom_path, result))
+        try:
+            return result.result(timeout=5)
+        finally:
+            result.cancel()
+
+    def _read_mister_sram_snapshot(self, ws: websocket.WebSocket) -> bytes:
+        sram_payload = self.read_memory(
+            ws, f"{SRAM_BASE_ADDRESS:X}", MISTER_SRAM_SIZE
+        )
+        if len(sram_payload) != MISTER_SRAM_SIZE:
+            raise RuntimeError(
+                f"expected {MISTER_SRAM_SIZE} bytes, received "
+                f"{len(sram_payload)}"
+            )
+        if not any(value not in {0x00, 0xFF} for value in sram_payload):
+            raise RuntimeError("the live SRAM buffer is blank")
+        return sram_payload
+
     def send_mister_sram_save_event(
         self,
         reason: str,
@@ -31758,18 +31894,7 @@ class TrackerWorker:
             )
             return
         try:
-            sram_payload = self.read_memory(
-                websocket_connection,
-                f"{SRAM_BASE_ADDRESS:X}",
-                MISTER_SRAM_SIZE,
-            )
-            if len(sram_payload) != MISTER_SRAM_SIZE:
-                raise RuntimeError(
-                    f"expected {MISTER_SRAM_SIZE} bytes, received "
-                    f"{len(sram_payload)}"
-                )
-            if not any(value not in {0x00, 0xFF} for value in sram_payload):
-                raise RuntimeError("the live SRAM buffer is blank")
+            sram_payload = self._read_mister_sram_snapshot(websocket_connection)
         except Exception as error:
             self.log(
                 f"Could not capture live MiSTer SRAM: {error}",
@@ -32431,6 +32556,9 @@ class TrackerWorker:
         self.update_timer_files()
 
     def reset_all_timers_for_new_rom(self) -> None:
+        self.amk_tracking_enabled = False
+        self.original_music_map = None
+        self._stop_amk_reader()
         self.cancel_streamerbot_level_session("ROM changed")
         self.game_started = False
         self.game_finished = False
@@ -32525,6 +32653,7 @@ class TrackerWorker:
 
         snapshot = {
             "title": self.current_hack_title,
+            "rom_key": self.current_rom_key,
             "game": dict(
                 self.current_hack_record
             ),
@@ -32539,7 +32668,7 @@ class TrackerWorker:
                 self.progress_sync_thread
                 and self.progress_sync_thread.is_alive()
             ):
-                return False
+                return
 
             self.progress_sync_thread = threading.Thread(
                 target=self._progress_sync_loop,
@@ -32608,13 +32737,16 @@ class TrackerWorker:
         return True
 
     def _progress_sync_loop(self) -> None:
-        while not self.stop_event.is_set():
+        while True:
             with self.progress_sync_lock:
+                if (
+                    self.stop_event.is_set()
+                    or self.pending_progress_sync is None
+                ):
+                    self.progress_sync_thread = None
+                    return
                 snapshot = self.pending_progress_sync
                 self.pending_progress_sync = None
-
-            if snapshot is None:
-                return
 
             title = str(snapshot["title"])
             game = dict(
@@ -32623,25 +32755,18 @@ class TrackerWorker:
             completed = int(snapshot["completed"])
             total = int(snapshot["total"])
 
-            # Do not let a stale background update overwrite a finished game
-            # or a different ROM that was loaded while Excel was saving.
-            if title != self.current_hack_title:
+            if (
+                title != self.current_hack_title
+                or snapshot["rom_key"] != self.current_rom_key
+            ):
                 continue
-
-            if self.game_finished:
-                continue
-
-            latest_completed = max(
-                completed,
-                int(self.authoritative_exit_count or 0),
-            )
 
             try:
                 result = TrackerDatabase(
                     STATS_DB_FILE
                 ).update_progress(
                     title=title,
-                    completed_exits=latest_completed,
+                    completed_exits=completed,
                     total_exits=total,
                     game=game,
                 )
@@ -32651,8 +32776,8 @@ class TrackerWorker:
                         "database_progress",
                         success=True,
                         title=title,
-                        completed=latest_completed,
-                        total=total,
+                        completed=int(result["completed"]),
+                        total=int(result["total"]),
                         percentage=int(
                             result.get("percentage") or 0
                         ),
@@ -32704,6 +32829,32 @@ class TrackerWorker:
                 command = self.command_queue.get_nowait()
             except queue.Empty:
                 return
+
+            if isinstance(command, tuple):
+                host, rom_path, result = command
+                if not result.set_running_or_notify_cancel():
+                    continue
+                try:
+                    if (
+                        ws is None
+                        or normalize_platform_name(
+                            self.config.get("selected_platform", "")
+                        ) != "MiSTer"
+                        or normalize_mister_host(
+                            self.config.get("mister_host", "MiSTer")
+                        ) != host
+                    ):
+                        raise RuntimeError("The MiSTer tracking connection changed.")
+                    self.send_request(ws, "Info")
+                    active_rom = self.find_rom_path_in_info(
+                        json.loads(ws.recv()).get("Results", [])
+                    )
+                    if active_rom != rom_path:
+                        raise RuntimeError("The active MiSTer game changed.")
+                    result.set_result(self._read_mister_sram_snapshot(ws))
+                except Exception as error:
+                    result.set_exception(error)
+                continue
 
             if command == "refresh_console":
                 try:
@@ -32821,6 +32972,7 @@ class TrackerWorker:
                 # Save the outgoing slot, detach it, and make the next sample
                 # pass through the normal new-ROM initialization path. This
                 # also handles replaying the same ROM intentionally.
+                self._clear_amk_sample(end_level=True)
                 if self.current_time_key:
                     self.save_current_level_progress()
                     self.save_current_game_time()
@@ -37194,6 +37346,248 @@ finally {
     ) -> int:
         return self.read_memory(ws, address, 1)[0]
 
+    @property
+    def current_amk_slot(self) -> int | None:
+        identity = self.current_amk_identity
+        return identity[0] if identity else None
+
+    @property
+    def current_amk_room(self) -> int | None:
+        identity = self.current_amk_identity
+        return identity[1] if identity and identity[1] >= 0 else None
+
+    @property
+    def current_amk_level(self) -> int | None:
+        identity = self.current_amk_identity
+        return identity[2] if identity and identity[2] >= 0 else None
+
+    @property
+    def amk_respawning(self) -> bool:
+        # The map has its own music even when the timer keeps the level alive.
+        return self._amk_death_pending and not self.amk_map_session
+
+    def _note_amk_death(self) -> None:
+        if self._amk_level_run is not None and not self._amk_death_pending:
+            self._amk_death_pending = True
+            # Reject audio spanning even a retry faster than one UI tick.
+            self.amk_death_generation += 1
+
+    def _clear_amk_sample(self, *, end_level: bool = False) -> None:
+        self.current_amk_identity = None
+        self._amk_just_respawned = False
+        if end_level:
+            self._amk_level_run = None
+            self._amk_room_songs.clear()
+            self._amk_death_pending = False
+        self._amk_candidate = None
+        self._amk_held_level = None
+        self._amk_finished_level = None
+        self._amk_map_track = None
+        self.amk_map_session = ""
+        self.amk_title_session = ""
+        self._amk_next_probe = 0.0
+        if self._amk_reader is not None:
+            self._amk_reader.context = None
+
+    def _stop_amk_reader(self) -> None:
+        self._clear_amk_sample(end_level=True)
+        self._amk_unavailable = False
+        if self._amk_reader is not None:
+            self._amk_reader.close()
+            self._amk_reader = None
+
+    def _hold_amk_song(self, slot: int, room: int, level: int) -> None:
+        if (room, level) == AMK_TITLE_CONTEXT:
+            self.amk_title_session = f"title-{time.monotonic_ns()}"
+        else:
+            # Two sides of a door can have identical room, level and slot
+            # numbers. In-flight audio still belongs to the earlier visit.
+            self.amk_area_generation += 1
+            self._amk_held_level = level
+            self._amk_room_songs[room] = slot
+        self.current_amk_identity = (slot, room, level)
+        if self._amk_reader is not None:
+            self._amk_reader.close()
+            self._amk_reader = None
+
+    def _poll_amk_slot(self, raw: dict[str, int], device: str) -> None:
+        if not self.amk_tracking_enabled:
+            if (self._amk_reader is not None or self.current_amk_identity
+                    or self._amk_candidate or self._amk_finished_level is not None
+                    or self._amk_level_run is not None):
+                self._stop_amk_reader()
+            return
+        if self._amk_unavailable:
+            return
+        mode = raw["mode"]
+        # Some retry patches clear $71 one poll before starting the fade.
+        # Keep that single-frame gap from turning the fade into a new area.
+        if self._amk_just_respawned:
+            self._amk_just_respawned = False
+            if 0x0B <= mode <= 0x17 and mode != LEVEL_MODE:
+                self._amk_death_pending = True
+        if mode in TITLE_SCREEN_MODES or mode >= 0x18:
+            if self._amk_level_run is not None:
+                self._clear_amk_sample(end_level=True)
+        elif raw.get("player_state") == 0x09 and self._amk_held_level is not None:
+            # read_game_state has already confirmed $71 twice. Catch the
+            # animation before the slower death counter sees the same sample.
+            self._note_amk_death()
+        if self.amk_title_session and mode not in TITLE_MUSIC_MODES:
+            self._clear_amk_sample()
+        if mode in TITLE_MUSIC_MODES:
+            if self.amk_title_session:
+                return
+            # The title demo runs level code with stale gameplay fields. Never
+            # associate those fields or a pending retry with its soundtrack.
+            context = AMK_TITLE_CONTEXT
+            self._amk_finished_level = None
+            if self._amk_held_level is not None:
+                self._clear_amk_sample()
+        elif mode == OVERWORLD_MODE:
+            # Level flags and level numbers may still describe the previous
+            # room. Map changes can happen without the game leaving mode $0E.
+            context = AMK_OVERWORLD_CONTEXT
+            self._amk_finished_level = None
+            if self._amk_held_level is not None:
+                self._clear_amk_sample()
+            if (self.original_music_map is None and self._amk_map_track == raw.get("music_track")
+                    and time.monotonic() < self._amk_next_probe):
+                return
+        elif mode == LEVEL_MODE:
+            level = raw["translevel"]
+            if self.amk_map_session:
+                # A fast retry can skip the fade between $0E and $14. Never
+                # expose map music while waiting for the retry decision.
+                self._clear_amk_sample()
+            if (raw.get("level_end_timer") or self._amk_finished_level == level
+                    or (self.level_finished and self.level_id == level)):
+                # Ignore the victory fanfare even when $1493 counts down to zero.
+                self._clear_amk_sample(end_level=True)
+                self._amk_finished_level = level
+                return
+            self._amk_finished_level = None
+            context = (raw["level_number"], level)
+            run = (self.current_rom_key, self.active_save_slot, level, self.streamerbot_level_session_id)
+            if run != self._amk_level_run:
+                # Level timing can arm just after the first song is confirmed.
+                initial_session = (*run[:3], "")
+                if self._amk_level_run and self._amk_level_run != initial_session:
+                    self._clear_amk_sample(end_level=True)
+                self._amk_level_run = run
+            traveling = (raw.get("intentional_transition") or raw.get("pipe_timer")
+                         or raw.get("player_state") in INTENTIONAL_LEVEL_TRANSITION_PLAYER_STATES)
+            blocked = raw.get("paused") or raw.get("sprite_lock") or raw.get("player_state") == 0x09
+            if self._amk_death_pending:
+                if blocked or traveling:
+                    return
+                # Only a death can reuse a previously confirmed checkpoint
+                # room. An unseen room must never inherit the death room's song.
+                slot = self._amk_room_songs.get(context[0])
+                if slot in self.amk_song_slots:
+                    if self.current_amk_identity != (slot, *context):
+                        self._clear_amk_sample()
+                        self._hold_amk_song(slot, *context)
+                    self._amk_death_pending = False
+                    self._amk_just_respawned = True
+                    return
+                self._amk_death_pending = False
+                self._clear_amk_sample()
+            if traveling:
+                # Invalidate even for a same-room door. Never sample during
+                # travel or carry the previous room's song into its destination.
+                self._clear_amk_sample()
+                return
+            if self._amk_held_level is not None:
+                # A new room can appear between polls without a visible fade.
+                # Ignore pauses and temporary music cues within the same area.
+                if self.current_amk_identity and self.current_amk_identity[1:] == context:
+                    return
+                self._clear_amk_sample()
+            if blocked:
+                self._clear_amk_sample()
+                return
+            if (self.death_retry_transition_pending and self.death_retry_origin_level == level
+                    and self.death_retry_origin_level_number == context[0]
+                    and context[0] in self._amk_room_songs):
+                # Instant retry patches can skip both $71 and the lives drop.
+                # Let the timer confirm or reject the reload before probing.
+                return
+        elif self._amk_finished_level is not None and 0x0F <= mode <= 0x17:
+            # An exit fade is not a new playable area. Keep the goal lock
+            # until the overworld, title, or a different level appears.
+            return
+        elif self.amk_respawning:
+            # Keep the existing song through a death fade and retry prompt.
+            return
+        else:
+            self._clear_amk_sample()
+            return
+
+        if self._amk_candidate and self._amk_candidate[1:] != context:
+            self._clear_amk_sample()
+        if mode != OVERWORLD_MODE and time.monotonic() < self._amk_next_probe:
+            return
+        confirm = self._amk_candidate[0] if self._amk_candidate else None
+        submaps = self.original_music_map
+        if submaps is not None:
+            # The original engine has no AddmusicK register. Use the same
+            # snapshot, and require two consistent readings just as for AMK.
+            if context == AMK_TITLE_CONTEXT:
+                slot = self.original_music_title
+            elif mode == OVERWORLD_MODE:
+                submap = raw.get("music_submap", -1)
+                slot = submaps[submap] if 0 <= submap < len(submaps) else 0
+            else:
+                slot = raw.get("music_track", 0)
+                if slot not in self.amk_song_slots:
+                    slot = 0
+            if not slot:
+                self._clear_amk_sample()
+                return
+        else:
+            try:
+                if self._amk_reader is None:
+                    self._amk_reader = _LiveMusicSlotReader(
+                        selected_platform_websocket_url(self.config),
+                        device,
+                        self.send_request,
+                    )
+                slot = self._amk_reader.poll(
+                    context, confirm if mode != LEVEL_MODE or self.amk_song_slots else None
+                )
+            except Exception:
+                # Unsupported or exclusive-access bridges fall back to audio
+                # matching. Do not keep probing them on every gameplay tick.
+                self._stop_amk_reader()
+                self._amk_unavailable = True
+                return
+        if slot is None:
+            return
+        candidate = (slot, *context)
+        if (context == AMK_TITLE_CONTEXT or (mode == LEVEL_MODE and self.amk_song_slots)) and (
+                not 0 < slot < 255 or (submaps is None and slot not in self.amk_song_slots)):
+            # Silence and short global cues can linger during area loads.
+            if candidate == self._amk_candidate:
+                self._amk_next_probe = time.monotonic() + 1.0
+            self._amk_candidate = candidate
+            self.current_amk_identity = None
+            return
+        confirmed = candidate == self._amk_candidate
+        self._amk_candidate = candidate
+        if not confirmed:
+            self.current_amk_identity = None
+            return
+        if context == AMK_TITLE_CONTEXT or (mode == LEVEL_MODE and slot in self.amk_song_slots):
+            self._hold_amk_song(slot, *context)
+            return
+        self.current_amk_identity = candidate
+        if mode == OVERWORLD_MODE:
+            if not self.amk_map_session:
+                self.amk_map_session = f"map-{time.monotonic_ns()}"
+            self._amk_map_track = raw.get("music_track")
+            self._amk_next_probe = time.monotonic() + 1.5
+
     def read_game_state(
         self,
         ws: websocket.WebSocket,
@@ -37266,6 +37660,13 @@ finally {
         )
 
         translevel = byte_at(TRANSLEVEL_ADDRESS)
+        # Both players' submaps and the player turn are already in the
+        # standard windows. Read them only for a verified original bank.
+        music_submap = -1
+        if self.original_music_map is not None:
+            turn = byte_at("F50DB3")
+            if turn in (0, 1):
+                music_submap = byte_at("F51F11" if turn == 0 else "F51F12")
         level_flags_address = (
             LEVEL_FLAGS_BASE_ADDRESS + translevel
         )
@@ -37281,6 +37682,7 @@ finally {
             "sprite_lock": byte_at(SPRITE_LOCK_ADDRESS),
             "player_lives": byte_at(PLAYER_LIVES_ADDRESS),
             "music_track": byte_at(MUSIC_TRACK_ADDRESS),
+            "music_submap": music_submap,
             "paused": byte_at(PAUSE_FLAG_ADDRESS),
             "translevel": translevel,
             "midway_point": byte_at(MIDWAY_POINT_FLAG_ADDRESS),
@@ -37365,25 +37767,55 @@ finally {
                 filtered[field] = int(self.active_save_slot)
                 continue
 
-            # Exit progress is monotonic inside one running save.  Reject a
-            # decrease or a multi-exit leap outright; a real slot/ROM change
-            # passes through the normal reset/file-select path and reseeds the
-            # filter.  A normal +1 still receives the confirmation below.
+            # Large increases need stronger confirmation because a bridge can
+            # briefly expose the wrong byte. A long-lived, plausible count in
+            # the same save can be real after a missed sample or a state load.
             if (
                 field == "exits"
                 and self.game_started
                 and self.active_save_slot in {0, 1, 2}
                 and (value < confirmed or value > confirmed + 1)
             ):
-                self.record_reconciliation_correction(
-                    field,
-                    value,
-                    confirmed,
-                    "running exit progress must remain monotonic",
+                total = self.parse_current_exit_total()
+                if (
+                    value < confirmed
+                    or (total is not None and value > total)
+                    or raw["save_slot"] != self.active_save_slot
+                    or raw["mode"] not in {LEVEL_MODE, OVERWORLD_MODE}
+                ):
+                    self.record_reconciliation_correction(
+                        field,
+                        value,
+                        confirmed,
+                        "exit count disagrees with the active save or catalog",
+                    )
+                    self.pending_live_state_fields.pop(field, None)
+                    filtered[field] = confirmed
+                    continue
+                required_samples += 3
+
+            # Preserve a brief, coherent respawn during instant retry. The
+            # following death animation still needs its usual confirmation.
+            if (
+                field == "player_state"
+                and confirmed == 0x09
+                and value == 0
+                and self.death_detection_latched
+                and raw["mode"] == previous_state.get("mode") == LEVEL_MODE
+                and raw["save_slot"] == self.active_save_slot
+                and raw["translevel"] == previous_state.get("translevel")
+                and raw["level_number"] == previous_state.get("level_number")
+                and not raw.get("sprite_lock", 0)
+                and not death_sample_is_suspicious(
+                    raw,
+                    previous_mode=LEVEL_MODE,
+                    slot_lives_baseline_pending=self.slot_lives_baseline_pending,
+                    intentional_transition_pending=(
+                        self.intentional_level_transition_pending
+                    ),
                 )
-                self.pending_live_state_fields.pop(field, None)
-                filtered[field] = confirmed
-                continue
+            ):
+                required_samples = 1
 
             if value == confirmed:
                 rejected = self.pending_live_state_fields.pop(field, None)
@@ -37661,6 +38093,7 @@ finally {
         self.death_detection_latched = True
         self.death_alive_samples = 0
         self.death_latch_saw_lives_drop = lives_signal
+        self._note_amk_death()
         self.level_death_count += 1
         self.death_count += 1
         self.update_death_file()
@@ -38923,6 +39356,8 @@ finally {
                 rom_path = self.get_loaded_rom_path(ws)
 
                 if rom_path != self.previous_rom_path:
+                    # Invalidate the old song before potentially slow saves.
+                    self._clear_amk_sample(end_level=True)
                     if self.previous_rom_path:
                         self.save_current_level_progress()
                         self.save_current_game_time()
@@ -38985,11 +39420,13 @@ finally {
                 last_tick = now
 
                 if rom_path and self.generic_game_active:
+                    self._stop_amk_reader()
                     self.last_successful_connection_sample_at = now
                     self.update_generic_game_timers(delta)
 
                 elif rom_path:
                     raw_state = self.read_game_state(ws)
+                    self._poll_amk_slot(raw_state, device)
                     self.last_successful_connection_sample_at = now
                     state = self.stabilize_live_state(raw_state)
                     if state is None:
@@ -39098,6 +39535,7 @@ finally {
                 )
 
         finally:
+            self._stop_amk_reader()
             self.save_current_level_progress()
             self.save_current_game_time()
             self.save_current_death_count()
@@ -39619,6 +40057,9 @@ class TrackerApp:
         self.tracker_filter_after_id: str | None = None
         self.navigation_rail_active_section: str | None = None
         self.shutdown_in_progress = False
+        self.live_music = LiveMusicUI(self)
+        self.game_audio = GameAudio(self, self.live_music.game, save_config,
+                                    SharedSongs(SMWC_MUSIC_RECOGNITION_API_URL))
         self.custom_hacks_dialog: tk.Toplevel | None = None
         self.custom_hacks_widgets: dict[str, Any] = {}
         self.custom_hacks_records: dict[str, dict[str, Any]] = {}
@@ -39734,6 +40175,9 @@ class TrackerApp:
             value=music_identifier_source_type
         )
         self.music_identifier_source_var = tk.StringVar(value="")
+        self.music_identifier_reward_source_var = tk.StringVar(
+            value=self._streamerbot_song_audio_source_label()
+        )
         self.music_identifier_status_var = tk.StringVar(
             value=self._translate_ui_text("Ready to listen")
         )
@@ -39827,13 +40271,16 @@ class TrackerApp:
             dict[str, Any] | None
         ) = None
         self.music_identifier_lookup_context_key = ""
-        self.music_identifier_lookup_is_external = False
+        self.music_identifier_lookup_game_source_token = ""
         self.music_identifier_prefetch_after_id: str | None = None
         self.music_identifier_prefetch_session_id = ""
-        self.music_identifier_prefetch_attempts: dict[str, float] = {}
         self.music_index_details: dict[str, Any] = {}
         self.music_index_events: queue.Queue = queue.Queue()
         self.music_index_update_thread: threading.Thread | None = None
+        self.music_index_manual_active = False
+        self.music_index_manual_pending = False
+        self.music_index_last_read = 0.0
+        self.music_index_status_unavailable = False
         self.music_index_poll_after_id: str | None = None
         self.music_index_next_check_after_id: str | None = None
         self.music_index_countdown_after_id: str | None = None
@@ -39862,7 +40309,7 @@ class TrackerApp:
             value="Last cloud update: checking catalog…"
         )
         self.music_index_next_update_var = tk.StringVar(
-            value=format_smwcentral_cloud_update_countdown()
+            value="Checking shared schedule…"
         )
         self.obs_settings_dialog: tk.Toplevel | None = None
         self.obs_widget_dialog: tk.Toplevel | None = None
@@ -40056,6 +40503,8 @@ class TrackerApp:
             )
 
             self.root.after(200, self.process_events)
+            self.live_music.sharing.resume()
+            self.live_music.after = self.root.after(500, self.live_music.tick)
             self.root.after(300, self._start_obs_widget_server)
             if bool(self.config.get("auto_connect_on_startup", True)):
                 self.root.after(400, self.start_tracker)
@@ -40594,29 +41043,9 @@ class TrackerApp:
             dialog.geometry(f"{target_width}x{target_height}")
             return target_width, target_height
         self._activate_full_size_dialog_ui(dialog)
-        screen_width = max(800, dialog.winfo_screenwidth())
-        screen_height = max(600, dialog.winfo_screenheight())
-        edge_margin = self._ui_px(48)
-        taskbar_margin = self._ui_px(120)
-        target_width = min(
-            self._ui_px(width),
-            max(640, screen_width - edge_margin),
-        )
-        target_height = min(
-            self._ui_px(height),
-            max(480, screen_height - taskbar_margin),
-        )
-
         self.root.update_idletasks()
-        window_x = max(
-            0,
-            self.root.winfo_rootx()
-            + (self.root.winfo_width() - target_width) // 2,
-        )
-        window_y = max(
-            0,
-            self.root.winfo_rooty()
-            + (self.root.winfo_height() - target_height) // 2,
+        target_width, target_height, window_x, window_y = self._dialog_bounds(
+            self.root, self._ui_px(width), self._ui_px(height),
         )
         dialog.geometry(
             f"{target_width}x{target_height}+{window_x}+{window_y}"
@@ -40628,6 +41057,19 @@ class TrackerApp:
                 min(target_height, self._ui_px(min_height)),
             )
         return target_width, target_height
+
+    def _dialog_bounds(self, owner, width: int, height: int) -> tuple[int, int, int, int]:
+        """Use the owner's monitor, including work areas left of the primary."""
+        left, top, right, bottom = self._monitor_work_area_for_widget(owner)
+        edge = max(10, self._ui_px(12))
+        caption = max(34, self._ui_px(36))
+        width = min(width, max(1, right - left - 2 * edge))
+        height = min(height, max(1, bottom - top - 2 * edge - caption))
+        x = owner.winfo_rootx() + (owner.winfo_width() - width) // 2
+        y = owner.winfo_rooty() + (owner.winfo_height() - height - caption) // 2
+        x = max(left + edge, min(x, right - width - edge))
+        y = max(top + edge, min(y, bottom - height - caption - edge))
+        return width, height, x, y
 
     def _create_centered_page_panel(
         self,
@@ -40642,7 +41084,14 @@ class TrackerApp:
         outer_pad: int = 10,
     ) -> tk.Frame:
         """Create a bounded form panel that stays centered on wide screens."""
-        host = tk.Frame(parent, bg=outer_bg, bd=0, highlightthickness=0)
+        # Settings already provides its own viewport around the active tab.
+        scrollable = isinstance(parent, InAppPage)
+        if scrollable:
+            host = _FormViewport(
+                parent, bg=outer_bg, step=self._ui_px(22), max_width=self._ui_px(max_width),
+            )
+        else:
+            host = tk.Frame(parent, bg=outer_bg, bd=0, highlightthickness=0)
         host.pack(
             fill="both",
             expand=True,
@@ -40650,13 +41099,16 @@ class TrackerApp:
             pady=(0, self._ui_px(outer_pad)),
         )
         panel = tk.Frame(
-            host,
+            host.canvas if scrollable else host,
             bg=panel_bg,
             highlightbackground=border,
             highlightthickness=1,
             padx=self._ui_px(padx),
             pady=self._ui_px(pady),
         )
+        if scrollable:
+            host.attach(panel)
+            return panel
         panel.place(
             relx=0.5,
             y=0,
@@ -40666,10 +41118,7 @@ class TrackerApp:
 
         def fit_panel(event=None) -> None:
             try:
-                available = max(
-                    self._ui_px(360),
-                    int(host.winfo_width()),
-                )
+                available = max(1, int(host.winfo_width()))
                 target = min(available, self._ui_px(max_width))
                 panel.place_configure(width=target)
             except tk.TclError:
@@ -40741,19 +41190,14 @@ class TrackerApp:
             current_width = max(dialog.winfo_width(), dialog.winfo_reqwidth())
             current_height = dialog.winfo_height()
             required_height = dialog.winfo_reqheight() + self._ui_px(padding)
-            maximum_height = max(
-                self._ui_px(480),
-                dialog.winfo_screenheight() - self._ui_px(100),
-            )
-            target_height = min(
-                maximum_height,
-                max(current_height, required_height),
-            )
-            if target_height > current_height:
-                dialog.geometry(
-                    f"{current_width}x{target_height}+"
-                    f"{dialog.winfo_x()}+{max(0, dialog.winfo_y())}"
-                )
+            if required_height <= current_height:
+                return
+            if isinstance(dialog, InAppOverlayDialog):
+                dialog.geometry(f"{current_width}x{required_height}")
+                return
+            width, height, x, y = self._dialog_bounds(dialog, current_width, required_height)
+            if height > current_height:
+                dialog.geometry(f"{width}x{height}+{x}+{y}")
         except tk.TclError:
             pass
 
@@ -42597,16 +43041,20 @@ class TrackerApp:
     ) -> None:
         canvas.delete("all")
         canvas.configure(bg=STREAM_DESK["rail"])
+        button_size = int(canvas.cget("width"))
+
+        def px(value):
+            return round(value * button_size / 46)
+
         if selected:
-            inset = self._ui_px(3)
-            button_size = self._ui_px(46)
+            inset = px(3)
             self._canvas_round_rectangle(
                 canvas,
                 inset,
                 inset,
                 button_size - inset,
                 button_size - inset,
-                self._ui_px(11),
+                px(11),
                 fill=STREAM_DESK["surface_alt"],
                 outline="",
             )
@@ -42618,9 +43066,9 @@ class TrackerApp:
             canvas,
             icon_lookup.get(section, section),
             STREAM_DESK["text_strong"] if selected else STREAM_DESK["muted_dim"],
-            size=self._ui_px(26),
-            origin_x=self._ui_px(10),
-            origin_y=self._ui_px(10),
+            size=px(26),
+            origin_x=px(10),
+            origin_y=px(10),
             full_color=True,
         )
         moderated_new, waiting_new = self._catalog_notification_flags()
@@ -42636,13 +43084,13 @@ class TrackerApp:
         if show_notification:
             draw_smooth_notification_badge(
                 canvas,
-                self._ui_px(34),
-                self._ui_px(5),
-                self._ui_px(43),
-                self._ui_px(14),
+                px(34),
+                px(5),
+                px(43),
+                px(14),
                 fill=STREAM_DESK["red"],
                 outline=STREAM_DESK["text_strong"],
-                outline_width=max(1, self._ui_px(1)),
+                outline_width=max(1, px(1)),
                 tags=("update_badge",),
             )
 
@@ -42720,6 +43168,31 @@ class TrackerApp:
             "<Return>",
             lambda _event: self._open_settings_dialog(),
         )
+        normal_size = self._ui_px(46)
+        normal_gap = self._ui_px(3)
+        normal_top = self._ui_px(14)
+        normal_bottom = self._ui_px(18)
+
+        def fit_rail(event):
+            buttons = self.navigation_rail_buttons
+            dot = self.navigation_connection_dot
+            available = event.height - dot.winfo_reqheight() - 2
+            full_height = (normal_size + 2 * normal_gap) * len(buttons)
+            compact = available < full_height + normal_top - normal_gap + 2 * normal_bottom
+            gap = 1 if compact else normal_gap
+            top = gap if compact else normal_top
+            bottom = 3 if compact else normal_bottom
+            size = min(normal_size, max(1, (available - 2 * bottom) // len(buttons) - 2 * gap))
+            if getattr(rail, "_fit", None) == (compact, size):
+                return
+            rail._fit = (compact, size)
+            dot.pack_configure(pady=bottom)
+            for index, button in enumerate(buttons.values()):
+                button.pack_configure(pady=(gap if index else top, gap))
+                button.configure(width=size, height=size)
+            self._set_navigation_rail_active(self.navigation_rail_active_section, force=True)
+
+        rail.bind("<Configure>", fit_rail, add="+")
         self._set_navigation_rail_active(
             self._navigation_section_for_page(
                 getattr(
@@ -42940,8 +43413,20 @@ class TrackerApp:
         navigation.columnconfigure(1, weight=1)
         navigation.columnconfigure(2, weight=0)
 
+        # A page retains its original scale during a resize so edits and
+        # running tasks survive. Keep it reachable across large DPI changes.
+        # A table's small requested row count leaves room for expanded filters.
+        size_to_content = page_key in {
+            "my_tracker", "unmoderated_hacks", "smwcentral_catalog", "download_missing_hacks",
+            "game_modes",
+        }
+        viewport = _FormViewport(
+            shell, bg=palette["window"], step=self._ui_px(22),
+            min_width=self._ui_px(830), min_height=None if size_to_content else self._ui_px(475),
+        )
+        page_host = tk.Frame(viewport.canvas, bg=palette["window"], bd=0)
         page = InAppPage(
-            shell,
+            page_host,
             self,
             page_key,
             title,
@@ -43023,7 +43508,25 @@ class TrackerApp:
             )
             self.root.after_idle(self._render_in_app_banner)
 
+        viewport.pack(fill="both", expand=True)
         page.pack(fill="both", expand=True)
+        viewport.attach(page_host)
+        if show_in_app_banner:
+            banner = self.in_app_banner_frame
+
+            def fit_banner(event):
+                # Leave room for the controls first on a short display.
+                target = min(banner_height, max(1, event.height - self._ui_px(570)))
+                if target < self._ui_px(45):
+                    if banner.winfo_manager():
+                        banner.pack_forget()
+                else:
+                    if int(banner.cget("height")) != target:
+                        banner.configure(height=target)
+                    if not banner.winfo_manager():
+                        banner.pack(fill="x", before=viewport)
+
+            shell.bind("<Configure>", fit_banner, add="+")
         # Keep the first visible frame stable while the caller constructs the
         # page and its responsive callbacks settle. The cover is lifted only
         # after localization, sizing, and any chart/layout work completes.
@@ -43205,10 +43708,8 @@ class TrackerApp:
             target is not None
             and getattr(target, "page_key", "") == "music_identifier"
         ):
-            # Navigating through the sidebar replaces the page directly
-            # instead of invoking its window-close protocol. Stop an active
-            # recording here as well so no audio capture continues after the
-            # Music Identifier is no longer visible.
+            # Navigation stops manual listening. A background game lookup
+            # remains bound to the live song even when its page is closed.
             self._close_music_identifier_page()
         if target is not None:
             try:
@@ -45591,6 +46092,13 @@ class TrackerApp:
             bg=STREAM_DESK["surface_deep"],
         )
         self.stream_dashboard_timeline_timer_label.pack(side="left")
+        live_song = tk.Label(
+            timeline_head, textvariable=self.live_music.line, width=1,
+            bg=STREAM_DESK["surface_deep"], fg=STREAM_DESK["green"],
+            font=("Segoe UI", 10, "bold"), cursor="hand2", anchor="w",
+        )
+        live_song.pack(side="left", fill="x", expand=True, padx=dashboard_px(16))
+        live_song.bind("<Button-1>", lambda event: self.live_music.open(MarioCheckbutton))
         self.stream_dashboard_timeline_canvas = tk.Canvas(
             timeline,
             height=dashboard_y_px(112),
@@ -48510,6 +49018,11 @@ class TrackerApp:
         if status_variable is not None:
             status_variable.set(str(status_message))
 
+    def _record_mister_sram_already_saved(self) -> None:
+        self._set_mister_sram_dashboard_status(
+            "Current SRAM is already on disk. " + self._mister_sram_saved_status_text()
+        )
+
     def _arm_mister_periodic_sram_save(self, *, reset: bool = False) -> None:
         """Keep one five-minute SRAM timer while the desktop app is open."""
         if reset and self.mister_sram_periodic_after_id is not None:
@@ -48646,15 +49159,18 @@ class TrackerApp:
             self.mister_sram_save_after_id = None
 
     @staticmethod
-    def _request_mister_core_sram_flush(client) -> str:
-        """Ask MiSTer Main to pulse the SNES core's Backup RAM save command."""
+    def _request_mister_core_sram_flush(client, session: str) -> str:
+        """Request a core-owned save on one verified ROM mount."""
+        if not re.fullmatch(r"[0-9a-f]{32}", session):
+            raise ValueError("The MiSTer SRAM session identifier is invalid.")
+        request = secrets.token_hex(16)
+        reply = f"/tmp/smw_sram_save_ack_{request}"
         command = (
-            "rm -f /tmp/smw_sram_save_ack; "
-            "printf 'smw_sram_save\\n' > /dev/MiSTer_cmd; "
-            "for n in 1 2 3 4 5 6 7 8 9 10 11 12; do "
-            "test -s /tmp/smw_sram_save_ack && break; sleep 1; done; "
-            "test -s /tmp/smw_sram_save_ack && "
-            "tr -d '\\r\\n' < /tmp/smw_sram_save_ack"
+            f"trap 'rm -f {reply}' EXIT; "
+            f"printf '%s\\n' 'smw_sram_save_v2 {request} {session}' "
+            "> /dev/MiSTer_cmd || exit 1; "
+            f"for n in 1 2 3 4 5 6 7 8; do test -s {reply} && break; "
+            f"sleep 1; done; cat {reply}"
         )
         _stdin, stdout, stderr = client.exec_command(command, timeout=20)
         exit_status = stdout.channel.recv_exit_status()
@@ -48664,14 +49180,42 @@ class TrackerApp:
         error_output = stderr.read().decode(
             "utf-8", errors="replace"
         ).strip()
-        if exit_status != 0 and not acknowledgement:
+        if exit_status != 0:
             if error_output:
                 append_error_log("MiSTer core SRAM command", error_output)
-            raise MisterSramCoreSupportError(
-                "MiSTer did not recognize the verified background SRAM command. "
-                "Run Find & Set Up MiSTer for this console."
+            raise RuntimeError(
+                "MiSTer did not confirm the requested SRAM save."
             )
-        return acknowledgement
+        parts = acknowledgement.split()
+        if len(parts) != 3 or parts[:2] != [request, session]:
+            raise RuntimeError("MiSTer returned an unrelated SRAM acknowledgement.")
+        return parts[2]
+
+    def _read_mister_sram_session(self, sftp, rom_path: str) -> tuple[str, str]:
+        """Read the ROM and save path named by MiSTer Main's active mount."""
+        expected_path = PurePosixPath(mister_sram_save_destination_for_rom_path(rom_path))
+        try:
+            mount = self._mister_sftp_read(
+                sftp, "/tmp/smw_sram_session", maximum_bytes=4096
+            ).decode("utf-8")
+        except FileNotFoundError as error:
+            raise MisterSramCoreSupportError(
+                "No verified SRAM session is available. Run Find & Set Up "
+                "MiSTer if it is missing while a SNES game is running."
+            ) from error
+        parts = mount.rstrip("\n").split("\n")
+        if len(parts) != 3 or not re.fullmatch(r"[0-9a-f]{32}", parts[0]):
+            raise RuntimeError("MiSTer returned invalid SRAM session information.")
+        session, mounted_rom, mounted_save = parts
+        if PurePosixPath(mounted_rom) != PurePosixPath(rom_path):
+            raise RuntimeError("The active MiSTer game changed.")
+        permitted_paths = {
+            expected_path,
+            expected_path.parent.with_name("RA_SNES") / expected_path.name,
+        }
+        if PurePosixPath(mounted_save) not in permitted_paths:
+            raise RuntimeError("The MiSTer game has an unexpected SRAM disk path.")
+        return session, mounted_save
 
     @staticmethod
     def _write_local_mister_sram_snapshot(
@@ -48736,7 +49280,6 @@ class TrackerApp:
             return
 
         try:
-            destination = mister_sram_save_destination_for_rom_path(rom_path)
             snapshot_root = APP_DATA_DIR / "MiSTer SRAM Backups"
             snapshot_key = hashlib.sha256(
                 rom_path.encode("utf-8", errors="replace")
@@ -48754,28 +49297,35 @@ class TrackerApp:
             self._verified_mister_peer(client)
             sftp = client.open_sftp()
             try:
-                self._mister_sftp_makedirs(
-                    sftp,
-                    str(PurePosixPath(destination).parent),
-                )
+                session, destination = self._read_mister_sram_session(sftp, rom_path)
+                worker = self.worker
+                if worker is None:
+                    raise RuntimeError("The MiSTer tracking connection is unavailable.")
+                live_probe = worker.confirm_mister_sram_snapshot(host, rom_path)
                 try:
-                    before_stat = sftp.stat(destination)
-                    before_mtime = getattr(before_stat, "st_mtime", 0)
+                    sftp.stat(destination)
+                except OSError as error:
+                    if getattr(error, "errno", None) != errno.ENOENT:
+                        raise
+                    before_payload = b""
+                else:
                     before_payload = self._mister_sftp_read(
                         sftp,
                         destination,
                         maximum_bytes=MISTER_SRAM_SAVE_MAX_BYTES,
                     )
-                except OSError:
-                    before_mtime = 0
-                    before_payload = b""
-
                 regression_reason = mister_sram_regression_reason(
                     before_payload,
                     live_probe,
                 )
                 if regression_reason:
                     raise MisterSramRegressionError(regression_reason)
+
+                if before_payload == live_probe:
+                    if self._read_mister_sram_session(sftp, rom_path) != (session, destination):
+                        raise RuntimeError("The active MiSTer game changed.")
+                    self.root.after(0, self._record_mister_sram_already_saved)
+                    return
 
                 if before_payload:
                     self._write_local_mister_sram_snapshot(
@@ -48789,35 +49339,42 @@ class TrackerApp:
                         before_payload,
                     )
 
-                acknowledgement = self._request_mister_core_sram_flush(client)
-                self._mister_run_checked(
-                    client,
-                    "sync",
-                    "MiSTer could not commit the core-owned SRAM save.",
-                )
-                after_stat = sftp.stat(destination)
-                after_mtime = getattr(after_stat, "st_mtime", 0)
+                acknowledgement = self._request_mister_core_sram_flush(client, session)
+                if acknowledgement not in {"saved", "no-write"}:
+                    raise RuntimeError(
+                        f"MiSTer rejected the SRAM save request ({acknowledgement})."
+                    )
+                if acknowledgement == "saved":
+                    self._mister_run_checked(
+                        client,
+                        "sync",
+                        "MiSTer could not commit the core-owned SRAM save.",
+                    )
                 saved_payload = self._mister_sftp_read(
                     sftp,
                     destination,
                     maximum_bytes=MISTER_SRAM_SAVE_MAX_BYTES,
                 )
+                if (
+                    acknowledgement == "saved"
+                    and saved_payload[:MISTER_SRAM_SIZE] != live_probe
+                    and not mister_sram_regression_reason(live_probe, saved_payload)
+                ):
+                    # Gameplay may have advanced SRAM between the sample and
+                    # the write. Require an exact fresh match on the same mount.
+                    live_probe = worker.confirm_mister_sram_snapshot(host, rom_path)
+                if self._read_mister_sram_session(sftp, rom_path) != (session, destination):
+                    raise RuntimeError("The active MiSTer game changed.")
                 verification = mister_sram_core_flush_verification(
-                    acknowledgement,
-                    before_mtime,
-                    after_mtime,
-                    before_payload,
-                    saved_payload,
+                    acknowledgement, live_probe, saved_payload,
                 )
-                final_regression = mister_sram_regression_reason(
-                    live_probe,
-                    saved_payload,
-                )
-                if final_regression:
+                if len(saved_payload) < len(before_payload):
                     raise RuntimeError(
-                        "The MiSTer core save did not contain the current live "
-                        f"progress. {final_regression}"
+                        "The MiSTer core save is shorter than its previous backup."
                     )
+                if acknowledgement == "no-write":
+                    self.root.after(0, self._record_mister_sram_already_saved)
+                    return
 
                 self._write_local_mister_sram_snapshot(
                     snapshot_folder,
@@ -50187,7 +50744,6 @@ class TrackerApp:
         dialog._uses_stream_desk_palette = True
         dialog.title(self._translate_ui_text("MiSTer Setup"))
         self._size_dialog_for_ui(dialog, 980, 840, 820, 700)
-        dialog.minsize(self._ui_px(780), self._ui_px(680))
         dialog.transient(self.root)
         dialog.resizable(True, True)
         dialog.configure(bg=palette["window"])
@@ -50262,14 +50818,16 @@ class TrackerApp:
         )
         footer.pack(side="bottom", fill="x")
 
+        setup_view = _FormViewport(dialog, bg=palette["window"], step=self._ui_px(22))
+        setup_view.pack(fill="both", expand=True)
         content = tk.Frame(
-            dialog,
+            setup_view.canvas,
             bg=palette["window"],
             padx=self._ui_px(18),
             pady=self._ui_px(14),
             bd=0,
         )
-        content.pack(fill="both", expand=True)
+        setup_view.attach(content)
         content.columnconfigure(0, weight=3, uniform="mister_setup_columns")
         content.columnconfigure(1, weight=2, uniform="mister_setup_columns")
         content.rowconfigure(1, weight=1)
@@ -52932,7 +53490,6 @@ class TrackerApp:
             max(1, math.ceil(len(line) / 68))
             for line in message_lines
         )
-        long_message = estimated_wrapped_lines > 5
         dialog_height = min(
             650,
             max(370, 260 + (estimated_wrapped_lines * 28)),
@@ -52944,7 +53501,7 @@ class TrackerApp:
             620,
             320,
         )
-        dialog.resizable(True, long_message)
+        dialog.resizable(True, True)
         dialog.transient(owner)
         dialog.configure(bg=STREAM_DESK["window"])
 
@@ -52965,15 +53522,18 @@ class TrackerApp:
             bg=STREAM_DESK["surface_deep"],
             anchor="w",
         ).pack(fill="x")
-        tk.Label(
+        title_label = tk.Label(
             header,
             text=translated_title or APP_NAME,
             font=("Segoe UI", 18, "bold"),
             fg=STREAM_DESK["text_strong"],
             bg=STREAM_DESK["surface_deep"],
             anchor="w",
+            justify="left",
             pady=self._ui_px(4),
-        ).pack(fill="x")
+        )
+        title_label.pack(fill="x")
+        self._wrap_to_label_width(title_label)
 
         card = tk.Frame(
             dialog,
@@ -53022,18 +53582,32 @@ class TrackerApp:
             fill=accent,
             font=("Segoe UI", 20, "bold"),
         )
-        tk.Label(
+        message_text = tk.Text(
             card,
-            text=translated_message,
             font=("Segoe UI", 11),
             fg=STREAM_DESK["text"],
             bg=STREAM_DESK["surface"],
-            anchor="nw",
-            justify="left",
-            wraplength=self._ui_px(610),
+            wrap="word", width=1, height=1, bd=0, highlightthickness=0,
             padx=self._ui_px(4),
-            pady=self._ui_px(24),
-        ).grid(row=0, column=1, sticky="nsew", padx=(0, self._ui_px(24)))
+            cursor="arrow", takefocus=False,
+        )
+        message_text.insert("1.0", translated_message)
+        message_text.configure(state="disabled")
+        message_text.grid(row=0, column=1, sticky="nsew", padx=(0, self._ui_px(12)),
+                          pady=self._ui_px(18))
+        message_bar = YellowCanvasScrollbar(card, command=message_text.yview, width=self._ui_px(12))
+
+        def update_message_scroll(first, last):
+            message_bar.set(first, last)
+            if float(first) > 0 or float(last) < 1:
+                if message_bar.winfo_manager():
+                    return
+                message_bar.grid(row=0, column=2, sticky="ns", padx=(0, self._ui_px(8)),
+                                 pady=self._ui_px(12))
+            elif message_bar.winfo_manager():
+                message_bar.grid_remove()
+
+        message_text.configure(yscrollcommand=update_message_scroll)
 
         actions = tk.Frame(dialog, bg=STREAM_DESK["window"])
         # Reserve the footer before the expanding message card. At high DPI,
@@ -53911,6 +54485,17 @@ class TrackerApp:
 
         self.import_existing_spreadsheet()
 
+    @staticmethod
+    def _wrap_to_label_width(label) -> None:
+        """Rewrap full-width text after its container actually lays out."""
+        def fit(event):
+            if event.width > 12:
+                width = max(1, event.width - 2 * int(label.cget("padx")) - 4)
+                if int(label.cget("wraplength")) != width:
+                    label.configure(wraplength=width)
+
+        label.bind("<Configure>", fit, add="+")
+
     def _build_main_sidebar_page_heading(
         self,
         parent: tk.Widget,
@@ -53942,14 +54527,17 @@ class TrackerApp:
             bg=palette["window"],
             anchor="w",
         ).pack(anchor="w")
-        tk.Label(
+        title_label = tk.Label(
             header,
             text=self._translate_ui_text(title),
             font=("Segoe UI", 26, "bold"),
             fg=palette["text"],
             bg=palette["window"],
             anchor="w",
-        ).pack(anchor="w", pady=(self._ui_px(2), 0))
+            justify="left",
+        )
+        title_label.pack(fill="x", pady=(self._ui_px(2), 0))
+        self._wrap_to_label_width(title_label)
         return header
 
     def _open_smwcentral_page(self) -> None:
@@ -54077,6 +54665,15 @@ class TrackerApp:
 
     def _music_index_ready_text(self, details: dict[str, Any] | None = None) -> str:
         selected = details or self.music_index_details
+        state = selected.get("refresh_state")
+        message = {
+            "queued": "Shared check queued",
+            "running": "Shared check in progress",
+            "cooldown": "Shared catalog already checked",
+            "failed": "Shared check failed",
+        }.get(state)
+        if message:
+            return f"{message} — {int(selected['track_count']):,} songs available"
         return (
             "Online SMW Central catalog ready — "
             f"{int(selected.get('track_count', 0) or 0):,} songs"
@@ -54086,18 +54683,33 @@ class TrackerApp:
         self,
         details: dict[str, Any] | None = None,
     ) -> str:
-        selected = details or self.music_index_details
+        selected = self.music_index_details if details is None else details
         updated_at = format_smwcentral_cloud_update_time(selected)
-        if not updated_at:
-            return "Last cloud update: unavailable"
-        return "Last cloud update: " + updated_at + " (SMW Central time)"
+        checked_at = format_smwcentral_cloud_update_time(
+            {"cloud_updated_at": selected.get("last_checked_at", "")}
+        )
+        update_text = (
+            "Last cloud update: " + updated_at + " (SMW Central time)"
+            if updated_at else "Last cloud update: unavailable"
+        )
+        if checked_at:
+            update_text += "\nLast successful shared check: " + checked_at
+        return update_text
+
+    def _show_music_cloud_schedule(self) -> None:
+        if self.music_index_status_unavailable:
+            text = "Shared check schedule unavailable"
+        elif self.music_index_details:
+            text = format_smwcentral_cloud_update_countdown(details=self.music_index_details)
+        else:
+            text = "Checking shared schedule…"
+        if self.music_index_next_update_var.get() != text:
+            self.music_index_next_update_var.set(text)
 
     def _refresh_music_cloud_update_countdown(self) -> None:
         self.music_index_countdown_after_id = None
         try:
-            self.music_index_next_update_var.set(
-                format_smwcentral_cloud_update_countdown()
-            )
+            self._show_music_cloud_schedule()
             self.music_index_countdown_after_id = self.root.after(
                 1000,
                 self._refresh_music_cloud_update_countdown,
@@ -54106,15 +54718,14 @@ class TrackerApp:
             self.music_index_countdown_after_id = None
 
     def _start_music_index_update_check(self, *, manual: bool = False) -> None:
-        """Check the cloud catalog without downloading an offline copy."""
-        if (
-            self.music_index_update_thread is not None
-            and self.music_index_update_thread.is_alive()
-        ):
-            if manual:
-                self.music_index_status_var.set(
-                    "Cloud catalog connection check already in progress…"
-                )
+        """Read status. Only the Check Cloud Catalog button requests a shared scan."""
+        if getattr(self, "shutdown_in_progress", False):
+            return
+        if self.music_index_update_thread is not None:
+            # A click during a startup GET must not be dropped. Coalesce double clicks.
+            if manual and not self.music_index_manual_active:
+                self.music_index_manual_pending = True
+                self.music_index_status_var.set("Requesting a shared catalog check…")
             return
         if self.music_index_next_check_after_id is not None:
             try:
@@ -54122,21 +54733,29 @@ class TrackerApp:
             except tk.TclError:
                 pass
             self.music_index_next_check_after_id = None
+        self.music_index_manual_active = manual
         if manual:
-            self.music_index_status_var.set(
-                "Checking the online SMW Central catalog…"
-            )
+            self.music_index_status_var.set("Requesting a shared catalog check…")
 
         def run_update() -> None:
+            unconfirmed = False
             try:
-                details = smwc_music_index.fetch_cloud_music_catalog_status(
-                    SMWC_MUSIC_RECOGNITION_API_URL
-                )
-                self.music_index_events.put(("ready", details))
-            except Exception as error:
-                self.music_index_events.put(("update_error", str(error)))
-            finally:
-                self.music_index_events.put(("update_finished",))
+                if manual:
+                    try:
+                        details = smwc_music_index.request_cloud_music_catalog_refresh(
+                            SMWC_MUSIC_RECOGNITION_API_URL
+                        )
+                    except smwc_music_index.MusicIndexError:
+                        # A legacy server or timeout can still leave song lookup
+                        # usable. Read status once and never retry a POST.
+                        unconfirmed = True
+                if not manual or unconfirmed:
+                    details = smwc_music_index.fetch_cloud_music_catalog_status(
+                        SMWC_MUSIC_RECOGNITION_API_URL
+                    )
+                self.music_index_events.put(("ready", details, unconfirmed))
+            except Exception:
+                self.music_index_events.put(("update_error",))
 
         self.music_index_update_thread = threading.Thread(
             target=run_update,
@@ -54159,46 +54778,39 @@ class TrackerApp:
 
     def _poll_music_index_events(self) -> None:
         self.music_index_poll_after_id = None
-        finished = False
-        while True:
-            try:
-                event = self.music_index_events.get_nowait()
-            except queue.Empty:
-                break
-            event_name = str(event[0])
-            if event_name == "ready":
-                self.music_index_details = dict(event[1])
-                self.music_index_status_var.set(
-                    self._music_index_ready_text()
-                )
-                self.music_index_last_update_var.set(
-                    self._music_index_last_update_text()
-                )
-            elif event_name == "update_error":
-                self.music_index_details = {}
-                self.music_index_status_var.set(
-                    "Online music catalog unavailable — Internet connection required"
-                )
-                self.music_index_last_update_var.set(
-                    "Last cloud update: unavailable"
-                )
-            elif event_name == "update_finished":
-                finished = True
-
-        running = (
-            self.music_index_update_thread is not None
-            and self.music_index_update_thread.is_alive()
-        )
-        if running or not self.music_index_events.empty():
+        try:
+            event = self.music_index_events.get_nowait()
+        except queue.Empty:
             self._queue_music_index_poll()
-        elif finished:
-            try:
-                self.music_index_next_check_after_id = self.root.after(
-                    SMWC_MUSIC_INDEX_CHECK_INTERVAL_MS,
-                    self._start_music_index_update_check,
-                )
-            except tk.TclError:
-                self.music_index_next_check_after_id = None
+            return
+        self.music_index_update_thread = None
+        self.music_index_manual_active = False
+        self.music_index_status_unavailable = event[0] != "ready"
+        self.music_index_last_read = time.monotonic()
+        if self.music_index_status_unavailable:
+            self.music_index_status_var.set("Couldn’t reach the online music catalog. Retrying soon.")
+            delay = 5 * 60 * 1000
+        else:
+            self.music_index_details = dict(event[1])
+            message = self._music_index_ready_text()
+            if event[2] and self.music_index_details.get("refresh_state") not in {"queued", "running"}:
+                message = "Shared check unconfirmed — catalog available"
+            self.music_index_status_var.set(message)
+            delay = _music_catalog_status_delay_ms(
+                self.music_index_details, self._music_identifier_page_is_open()
+            )
+        self.music_index_last_update_var.set(self._music_index_last_update_text())
+        self._show_music_cloud_schedule()
+        if self.music_index_manual_pending:
+            self.music_index_manual_pending = False
+            self._start_music_index_update_check(manual=True)
+            return
+        try:
+            self.music_index_next_check_after_id = self.root.after(
+                delay, self._start_music_index_update_check,
+            )
+        except tk.TclError:
+            self.music_index_next_check_after_id = None
 
     def _refresh_community_music_learning_status(self, note: str = "") -> None:
         status = self._translate_ui_text(
@@ -54472,6 +55084,8 @@ class TrackerApp:
 
     def _open_music_identifier_page(self) -> None:
         """Open the Windows audio recorder and music-identification page."""
+        from smw_music_live_ui import fit_music_buttons, wrap_music_text
+
         palette = self._library_palette()
         dark = self.appearance_var.get() == "dark"
         dialog = self._open_in_app_page(
@@ -54509,14 +55123,30 @@ class TrackerApp:
         )
         source_card.grid(row=0, column=0, sticky="ew")
         source_card.columnconfigure(0, weight=1)
-        tk.Label(
-            source_card,
+        source_heading = tk.Frame(source_card, bg=palette["panel_alt"])
+        source_heading.grid(row=0, column=0, columnspan=2, sticky="ew")
+        source_heading.columnconfigure(1, weight=1)
+        twitch_button = self._make_action_button(
+            source_heading, "Game Music & Twitch", lambda: self.live_music.open(MarioCheckbutton),
+            palette["panel"], palette["selected"], width=22, pad_y=5,
+        )
+        twitch_button.grid(row=0, column=2, sticky="e")
+        source_title = tk.Label(
+            source_heading,
             text=self._translate_ui_text("Audio source"),
             font=("Segoe UI", 13, "bold"),
             fg=palette["text"],
             bg=palette["panel_alt"],
             anchor="w",
-        ).grid(row=0, column=0, columnspan=2, sticky="ew")
+        )
+        source_title.grid(row=0, column=0, sticky="w")
+        live_line = tk.Label(
+            source_heading, textvariable=self.live_music.line, width=1,
+            font=("Segoe UI", 10, "bold"), fg=STREAM_DESK["green"],
+            bg=palette["panel_alt"], anchor="w",
+        )
+        live_line.grid(row=0, column=1, sticky="ew", padx=self._ui_px(14))
+        wrap_music_text(live_line)
         tk.Label(
             source_card,
             text=self._translate_ui_text(
@@ -54542,14 +55172,15 @@ class TrackerApp:
             pady=(0, self._ui_px(9)),
         )
         source_type_row.columnconfigure(1, weight=1)
-        tk.Label(
+        source_type_label = tk.Label(
             source_type_row,
             text=self._translate_ui_text("Source type"),
             font=("Segoe UI", 9, "bold"),
             fg=palette["muted"],
             bg=palette["panel_alt"],
             anchor="w",
-        ).grid(row=0, column=0, sticky="w", padx=(0, self._ui_px(10)))
+        )
+        source_type_label.grid(row=0, column=0, sticky="w", padx=(0, self._ui_px(10)))
         source_type_box = ttk.Combobox(
             source_type_row,
             textvariable=self.music_identifier_source_type_var,
@@ -54581,15 +55212,42 @@ class TrackerApp:
             pad_y=7,
         )
         refresh_button.grid(row=3, column=1, sticky="e")
-        tk.Label(
+        game_source_label = tk.Label(
+            source_card,
+            textvariable=self.music_identifier_reward_source_var,
+            font=("Segoe UI", 9),
+            fg=palette["muted"],
+            bg=palette["panel_alt"],
+            wraplength=self._ui_px(430),
+            justify="left",
+            anchor="w",
+        )
+        game_source_label.grid(row=4, column=0, sticky="ew", pady=(self._ui_px(8), 0))
+        reward_source_button = self._make_action_button(
+            source_card,
+            text="Use for Game Audio",
+            command=self._save_streamerbot_song_audio_source,
+            bg=STREAM_DESK["surface_alt"] if dark else THEME["blue"],
+            active_bg=STREAM_DESK["selected"] if dark else THEME["sky_dark"],
+            width=20,
+            pad_y=6,
+        )
+        reward_source_button.grid(
+            row=4, column=1, sticky="e", pady=(self._ui_px(8), 0)
+        )
+        catalog_status = tk.Label(
             source_card,
             textvariable=self.music_index_status_var,
             font=("Segoe UI", 9, "bold"),
             fg=STREAM_DESK["green"],
             bg=palette["panel_alt"],
+            width=1,
+            wraplength=self._ui_px(430),
+            justify="left",
             anchor="w",
-        ).grid(
-            row=4,
+        )
+        catalog_status.grid(
+            row=5,
             column=0,
             sticky="ew",
             pady=(self._ui_px(9), 0),
@@ -54604,7 +55262,7 @@ class TrackerApp:
             pad_y=6,
         )
         index_button.grid(
-            row=4,
+            row=5,
             column=1,
             sticky="e",
             pady=(self._ui_px(8), 0),
@@ -54612,20 +55270,7 @@ class TrackerApp:
         tk.Label(
             source_card,
             textvariable=self.music_index_last_update_var,
-            font=("Segoe UI", 8, "bold"),
-            fg=palette["muted"],
-            bg=palette["panel_alt"],
-            anchor="w",
-        ).grid(
-            row=5,
-            column=0,
-            columnspan=2,
-            sticky="ew",
-            pady=(self._ui_px(3), 0),
-        )
-        tk.Label(
-            source_card,
-            textvariable=self.music_index_next_update_var,
+            justify="left",
             font=("Segoe UI", 8, "bold"),
             fg=palette["muted"],
             bg=palette["panel_alt"],
@@ -54635,17 +55280,36 @@ class TrackerApp:
             column=0,
             columnspan=2,
             sticky="ew",
+            pady=(self._ui_px(3), 0),
+        )
+        catalog_schedule = tk.Label(
+            source_card,
+            textvariable=self.music_index_next_update_var,
+            justify="left",
+            font=("Segoe UI", 8, "bold"),
+            fg=palette["muted"],
+            bg=palette["panel_alt"],
+            width=1,
+            wraplength=self._ui_px(600),
+            anchor="w",
+        )
+        catalog_schedule.grid(
+            row=7,
+            column=0,
+            columnspan=2,
+            sticky="ew",
             pady=(self._ui_px(2), 0),
         )
-        tk.Label(
+        radio_label = tk.Label(
             source_card,
             text=self._translate_ui_text("Listen to SMW Central Radio"),
             font=("Segoe UI", 9, "bold"),
             fg=palette["muted"],
             bg=palette["panel_alt"],
             anchor="w",
-        ).grid(
-            row=7,
+        )
+        radio_label.grid(
+            row=8,
             column=0,
             sticky="ew",
             pady=(self._ui_px(8), 0),
@@ -54660,20 +55324,21 @@ class TrackerApp:
             pad_y=6,
         )
         radio_button.grid(
-            row=7,
+            row=8,
             column=1,
             sticky="e",
             pady=(self._ui_px(8), 0),
         )
-        tk.Label(
+        community_label = tk.Label(
             source_card,
             textvariable=self.music_community_learning_status_var,
             font=("Segoe UI", 9, "bold"),
             fg=STREAM_DESK["purple"],
             bg=palette["panel_alt"],
             anchor="w",
-        ).grid(
-            row=8,
+        )
+        community_label.grid(
+            row=9,
             column=0,
             sticky="ew",
             pady=(self._ui_px(9), 0),
@@ -54690,10 +55355,10 @@ class TrackerApp:
             bg=palette["panel_alt"],
             activeforeground=palette["text"],
             activebackground=palette["panel_alt"],
-            selectcolor=STREAM_DESK["green"],
+            selectcolor=palette["panel_alt"],
         )
         community_toggle.grid(
-            row=8,
+            row=9,
             column=1,
             sticky="e",
             pady=(self._ui_px(8), 0),
@@ -54701,7 +55366,7 @@ class TrackerApp:
         tk.Label(
             source_card,
             text=self._translate_ui_text(
-                "Identification sends only a compact, non-reconstructive fingerprint to the shared SMW Central catalog. Confirmed matches are contributed only when Community Song Results is enabled. No recordings, usernames, Twitch data, or account details are uploaded."
+                "The catalog checks music fingerprints. This box shares matches you confirm manually. Automatic game sharing is on by default. You can turn it off in Game Music & Twitch. No recordings, usernames, Twitch data, or account details are sent for recognition."
             ),
             font=("Segoe UI", 8),
             fg=palette["muted"],
@@ -54710,12 +55375,68 @@ class TrackerApp:
             justify="left",
             wraplength=self._ui_px(980),
         ).grid(
-            row=9,
+            row=10,
             column=0,
             columnspan=2,
             sticky="ew",
             pady=(self._ui_px(3), 0),
         )
+
+        # Reserve the line below each pair for compact layouts. The long
+        # sharing option should never squeeze the audio picker to zero width.
+        pairs = (
+            (source_box, refresh_button), (game_source_label, reward_source_button),
+            (catalog_status, index_button), (radio_label, radio_button),
+            (community_label, community_toggle),
+        )
+        for child in source_card.grid_slaves():
+            child.grid_configure(row=2 * int(child.grid_info()["row"]))
+            if isinstance(child, tk.Label):
+                wrap_music_text(child)
+        option_width = community_toggle.winfo_reqwidth()
+        wrap_music_text(community_toggle)
+        field_width = tkfont.Font(root=source_card, font=source_box["font"]).measure(
+            "Capture card / audio input      "
+        )
+        source_mode = None
+
+        def fit_source(event):
+            nonlocal source_mode
+            width = event.width - 2 * (self._ui_px(18) + 1)
+            stack = width < max(button.winfo_reqwidth() for _, button in pairs[:-1]) + field_width
+            option_below = stack or width < option_width + field_width
+            heading_width = twitch_button.winfo_reqwidth() + source_title.winfo_reqwidth()
+            line_below = width < heading_width + field_width
+            twitch_below = width < heading_width + self._ui_px(12)
+            type_below = width < source_type_label.winfo_reqwidth() + field_width
+            mode = (stack, option_below, line_below, twitch_below, type_below)
+            if mode == source_mode:
+                return
+            source_mode = mode
+            twitch_button.grid_configure(
+                row=2 if twitch_below else 0, column=0 if twitch_below else 2,
+                columnspan=3 if twitch_below else 1, sticky="ew" if twitch_below else "e",
+            )
+            live_line.grid_configure(
+                row=int(line_below), column=0 if line_below else 1,
+                columnspan=3 if line_below else 1, padx=0 if line_below else self._ui_px(14),
+            )
+            source_type_box.grid_configure(
+                row=int(type_below), column=0 if type_below else 1, columnspan=2 if type_below else 1,
+            )
+            for label, button in pairs:
+                below = option_below if button is community_toggle else stack
+                row = int(label.grid_info()["row"])
+                label.grid_configure(columnspan=2 if below else 1, padx=(0, 0 if below else self._ui_px(10)))
+                top = self._ui_px(5 if below else 8)
+                if button is refresh_button and not below:
+                    top = 0
+                button.grid_configure(
+                    row=row + int(below), column=0 if below else 1,
+                    columnspan=2 if below else 1, sticky="ew", pady=(top, 0),
+                )
+
+        source_card.bind("<Configure>", fit_source, add="+")
         listening_card = tk.Frame(
             panel,
             bg=palette["panel_alt"],
@@ -54747,15 +55468,17 @@ class TrackerApp:
             sticky="n",
             padx=(0, self._ui_px(20)),
         )
-        tk.Label(
+        listen_status = tk.Label(
             listening_card,
             textvariable=self.music_identifier_status_var,
             font=("Segoe UI", 20, "bold"),
             fg=palette["text"],
             bg=palette["panel_alt"],
             anchor="w",
-        ).grid(row=0, column=1, sticky="sw")
-        tk.Label(
+        )
+        listen_status.grid(row=0, column=1, sticky="sew")
+        wrap_music_text(listen_status)
+        listen_detail = tk.Label(
             listening_card,
             textvariable=self.music_identifier_detail_var,
             font=("Segoe UI", 10),
@@ -54764,7 +55487,9 @@ class TrackerApp:
             justify="left",
             anchor="nw",
             wraplength=self._ui_px(760),
-        ).grid(
+        )
+        wrap_music_text(listen_detail)
+        listen_detail.grid(
             row=1,
             column=1,
             sticky="new",
@@ -54777,17 +55502,21 @@ class TrackerApp:
             sticky="ew",
             pady=(0, self._ui_px(8)),
         )
-        input_level_row.columnconfigure(1, weight=1)
-        tk.Label(
+        input_level_row.columnconfigure(0, weight=2)
+        input_level_row.columnconfigure(1, weight=3)
+        input_label = tk.Label(
             input_level_row,
             textvariable=self.music_identifier_input_status_var,
             font=("Segoe UI", 8, "bold"),
             fg=palette["muted"],
             bg=palette["panel_alt"],
             anchor="w",
-        ).grid(row=0, column=0, sticky="w", padx=(0, self._ui_px(10)))
+        )
+        input_label.grid(row=0, column=0, sticky="ew", padx=(0, self._ui_px(10)))
+        wrap_music_text(input_label)
         level_canvas = tk.Canvas(
             input_level_row,
+            width=1,
             height=self._ui_px(10),
             bg=palette["entry"],
             bd=0,
@@ -54798,6 +55527,7 @@ class TrackerApp:
 
         progress_canvas = tk.Canvas(
             listening_card,
+            width=1,
             height=self._ui_px(14),
             bg=palette["entry"],
             bd=0,
@@ -54833,6 +55563,30 @@ class TrackerApp:
             pad_y=10,
             font_size=11,
         )
+        def fit_listening_buttons(_event=None):
+            fit_music_buttons(action_row, self._ui_px(9))
+
+        action_row.bind("<Configure>", fit_listening_buttons)
+        level_canvas.bind("<Configure>", lambda _: self._draw_music_identifier_input_level())
+        progress_canvas.bind("<Configure>", lambda _: self._draw_music_identifier_progress())
+        listening_canvas.bind("<Configure>", lambda _: self._draw_music_identifier_listening_art())
+        listen_mode = None
+
+        def fit_listening(event):
+            nonlocal listen_mode
+            narrow = event.width < self._ui_px(240) + field_width
+            if narrow == listen_mode:
+                return
+            listen_mode = narrow
+            listening_canvas.grid_configure(
+                rowspan=1 if narrow else 5, columnspan=2 if narrow else 1,
+                padx=(0, 0 if narrow else self._ui_px(20)),
+            )
+            for row, child in enumerate((listen_status, listen_detail, input_level_row, progress_canvas, action_row)):
+                child.grid_configure(row=row + int(narrow), column=0 if narrow else 1,
+                                     columnspan=2 if narrow else 1)
+
+        listening_card.bind("<Configure>", fit_listening)
 
         result_card = tk.Frame(
             panel,
@@ -54911,7 +55665,7 @@ class TrackerApp:
             width=24,
             pad_y=8,
         )
-        smwc_button.pack(side="top", fill="x")
+        smwc_button.pack(side="top", fill="x", pady=(self._ui_px(6), 0))
         track_button = self._make_action_button(
             result_actions,
             text="Download Music Submission",
@@ -54928,7 +55682,7 @@ class TrackerApp:
             row=5,
             column=0,
             columnspan=2,
-            sticky="w",
+            sticky="ew",
             pady=(self._ui_px(9), 0),
         )
         teach_button = self._make_action_button(
@@ -54953,12 +55707,33 @@ class TrackerApp:
         reject_button.pack(side="left", padx=(self._ui_px(8), 0))
         teach_button.configure(state="disabled")
         reject_button.configure(state="disabled")
+        for child in result_card.grid_slaves():
+            if isinstance(child, tk.Label):
+                wrap_music_text(child)
+        learning_actions.bind("<Configure>", lambda _: fit_music_buttons(learning_actions, self._ui_px(8)))
+        result_mode = None
+
+        def fit_results(event):
+            nonlocal result_mode
+            below = event.width < result_actions.winfo_reqwidth() + field_width + self._ui_px(52)
+            if below == result_mode:
+                return
+            result_mode = below
+            result_actions.grid_configure(
+                row=5 if below else 0, column=0 if below else 1,
+                rowspan=1 if below else 4, sticky="ew" if below else "e",
+                padx=(0 if below else self._ui_px(14), 0), pady=(self._ui_px(8) if below else 0, 0),
+            )
+            learning_actions.grid_configure(row=6 if below else 5)
+
+        result_card.bind("<Configure>", fit_results)
 
         self.music_identifier_widgets = {
             "page": dialog,
             "source_type_box": source_type_box,
             "source_box": source_box,
             "refresh_button": refresh_button,
+            "reward_source_button": reward_source_button,
             "index_button": index_button,
             "radio_button": radio_button,
             "listening_canvas": listening_canvas,
@@ -54967,6 +55742,7 @@ class TrackerApp:
             "identify_button": identify_button,
             "cancel_button": cancel_button,
             "action_row": action_row,
+            "fit_listening_buttons": fit_listening_buttons,
             "play_button": play_button,
             "smwc_button": smwc_button,
             "track_button": track_button,
@@ -54985,6 +55761,8 @@ class TrackerApp:
             add="+",
         )
         dialog.protocol("WM_DELETE_WINDOW", self._close_music_identifier_page)
+        if self.music_index_last_read and time.monotonic() - self.music_index_last_read >= 60:
+            self._start_music_index_update_check()
         self._refresh_music_identifier_sources(manual=True)
         self._set_music_identifier_running_ui(
             self.music_identifier_thread is not None
@@ -54996,10 +55774,8 @@ class TrackerApp:
         if self.music_identifier_state in {"listening", "identifying"}:
             self._queue_music_identifier_poll()
             self._animate_music_identifier()
-        try:
-            self.root.after(75, self._preload_smwcentral_radio_player)
-        except tk.TclError:
-            pass
+        # The identifier uses the tracker service. Load SMW Central itself
+        # only when someone requests playback here or on the Stream Deck.
         if bool(self.music_community_learning_enabled_var.get()):
             self._start_community_music_learning_sync()
 
@@ -55015,6 +55791,14 @@ class TrackerApp:
             return False
 
     def _close_music_identifier_page(self) -> None:
+        audio = getattr(self, "game_audio", None)
+        if audio and audio.automatic:
+            # Continue the off-page recording and its event poll. The animation
+            # stops itself when the page is no longer visible.
+            self.music_identifier_widgets = {}
+            return
+        if audio:
+            audio.finish()
         self._cancel_music_identifier(silent=True)
         for attribute_name in (
             "music_identifier_poll_after_id",
@@ -55030,6 +55814,8 @@ class TrackerApp:
 
     def _scan_music_identifier_sources(
         self,
+        *,
+        source_type: str | None = None,
     ) -> tuple[list[dict[str, Any]], list[str]]:
         """Read the selected Windows app sessions or recording endpoints."""
 
@@ -55041,14 +55827,15 @@ class TrackerApp:
                 "music_identifier_source_type_var",
                 None,
             )
-            source_type = str(
-                source_type_var.get()
-                if source_type_var is not None
-                else self.config.get(
-                    "music_identifier_source_type",
-                    "Application audio",
-                )
-            ).strip()
+            if source_type is None:
+                source_type = str(
+                    source_type_var.get()
+                    if source_type_var is not None
+                    else self.config.get(
+                        "music_identifier_source_type",
+                        "Application audio",
+                    )
+                ).strip()
             if source_type == "Capture card / audio input":
                 for source in enumerate_windows_music_audio_sources(
                     include_inputs=True
@@ -55341,12 +56128,20 @@ class TrackerApp:
         self._set_music_identifier_learning_buttons(False)
         self._refresh_music_identifier_learning_status(
             "Match confirmed. This ROM and level can now answer instantly while the app is online."
+            if confirmed_result.get("_confirmed_by_user")
+            else "Match confirmed."
         )
         self.music_identifier_confidence_var.set(
-            self._translate_ui_text("Confirmed — Community Song Results updated")
+            self._translate_ui_text("Match confirmed")
         )
 
     def _reject_music_identifier_match(self) -> None:
+        if self.music_identifier_last_result.get("_game_audio_key"):
+            try:
+                self.game_audio.forget(self.music_identifier_last_result)
+            except OSError:
+                self.music_identifier_detail_var.set("Couldn't remove the saved song. Check your settings file.")
+                return
         rejected_context = str(
             self.music_identifier_last_result.get("_tracker_context_key", "")
         ).strip()
@@ -55379,7 +56174,67 @@ class TrackerApp:
         self.music_identifier_artist_var.set("")
         self.music_identifier_confidence_var.set("")
 
-    def _start_music_identifier(self) -> bool:
+    def _streamerbot_song_audio_source_label(self) -> str:
+        source_label = str(
+            self.config.get("streamerbot_song_reward_audio_label", "") or ""
+        )
+        if source_label:
+            return self._format_ui_text("Game audio for unknown songs and rewards · {source}", source=source_label)
+        return self._translate_ui_text("Choose an emulator or capture input for automatic listening and rewards.")
+
+    def _save_streamerbot_song_audio_source(self) -> None:
+        source = self.music_identifier_sources.get(
+            self.music_identifier_source_var.get(), {}
+        )
+        token = str(source.get("token", "") or "")
+        if not token or source.get("is_browser"):
+            self.music_identifier_detail_var.set(
+                self._translate_ui_text(
+                    "Select the emulator or capture input that carries your game audio."
+                )
+            )
+            return
+        settings = {
+            "streamerbot_song_reward_audio_source": token,
+            "streamerbot_song_reward_audio_label": self.music_identifier_source_var.get(),
+        }
+        try:
+            save_config({**self.config, **settings})
+        except OSError as error:
+            self.music_identifier_detail_var.set(str(error))
+            return
+        self.config.update(settings)
+        if getattr(self, "game_audio", None):
+            self.game_audio.reset()
+        self.music_identifier_reward_source_var.set(
+            self._streamerbot_song_audio_source_label()
+        )
+
+    def _resolve_streamerbot_song_audio_source(self) -> dict[str, Any] | None:
+        token = str(self.config.get("streamerbot_song_reward_audio_source", "") or "")
+        if not token:
+            return None
+        sources, _errors = self._scan_music_identifier_sources(
+            source_type=(
+                "Application audio"
+                if token.startswith("application|")
+                else "Capture card / audio input"
+            )
+        )
+        return next(
+            (
+                source for source in sources
+                if source.get("token") == token and not source.get("is_browser")
+            ),
+            None,
+        )
+
+    def _start_music_identifier(
+        self,
+        *,
+        source: dict[str, Any] | None = None,
+        automatic: bool = False,
+    ) -> bool:
         if self.music_identifier_thread is not None and self.music_identifier_thread.is_alive():
             return False
         if not bool(self.music_index_details.get("cloud_only", False)):
@@ -55391,11 +56246,13 @@ class TrackerApp:
                     "Music identification starts only after the online SMW Central catalog is connected. Check the cloud catalog and try again."
                 )
             )
-            self._start_music_index_update_check(manual=True)
+            self._start_music_index_update_check()
             return False
-        source = self.music_identifier_sources.get(
-            self.music_identifier_source_var.get()
-        )
+        manual = source is None
+        if manual:
+            source = self.music_identifier_sources.get(
+                self.music_identifier_source_var.get()
+            )
         if source is None:
             self.music_identifier_status_var.set(
                 self._translate_ui_text("Select an audio source")
@@ -55407,7 +56264,7 @@ class TrackerApp:
             )
             return False
         application_capture = str(source.get("capture_type", "")) == "process"
-        if application_capture:
+        if application_capture and manual:
             # Browser renderer PIDs can change after any capture. Resolve the
             # current audio session and stable parent process for every click,
             # while keeping the user's application selection unchanged.
@@ -55420,13 +56277,20 @@ class TrackerApp:
             if application_capture
             else MUSIC_IDENTIFIER_RECORD_SECONDS
         )
-        self.config["music_identifier_audio_source"] = str(
-            source.get("token", "")
-        )
-        try:
-            save_config(self.config)
-        except OSError:
-            pass
+        source_token = str(source.get("token", "") or "")
+        if manual:
+            self.config["music_identifier_audio_source"] = source_token
+            try:
+                save_config(self.config)
+            except OSError:
+                pass
+        audio = getattr(self, "game_audio", None)
+        if audio is not None:
+            audio.begin(source, automatic)
+            if automatic and not audio.recording:
+                audio.finish()
+                return False
+        want_game_receipt = bool(audio and audio.wants_receipt())
         while True:
             try:
                 self.music_identifier_events.get_nowait()
@@ -55477,14 +56341,17 @@ class TrackerApp:
         self._set_music_identifier_learning_buttons(False)
         # Pin this recording to the exact live level/session that started it.
         # A room transition can happen before fingerprinting finishes.
-        self.music_identifier_lookup_context_key = (
-            ""
-            if bool(source.get("is_browser", False))
-            else self._current_tracker_music_context_key()
-        )
-        self.music_identifier_lookup_is_external = bool(
-            source.get("is_browser", False)
-        )
+        self.music_identifier_lookup_context_key = ""
+        self.music_identifier_lookup_game_source_token = ""
+        if (
+            source_token
+            and source_token == self.config.get("streamerbot_song_reward_audio_source")
+            and not source.get("is_browser")
+        ):
+            context_key = self._current_tracker_music_context_key()
+            if "|session:" in context_key:
+                self.music_identifier_lookup_context_key = context_key
+                self.music_identifier_lookup_game_source_token = source_token
         self._set_music_identifier_running_ui(True)
         self._draw_music_identifier_progress()
         self._draw_music_identifier_input_level()
@@ -55553,6 +56420,7 @@ class TrackerApp:
                         recognition_api_url=SMWC_MUSIC_RECOGNITION_API_URL,
                         source_token=str(source.get("token", "")),
                         include_learning_fingerprint=True,
+                        want_game_receipt=want_game_receipt,
                         cloud_only=True,
                     )
                 except smwc_music_index.MusicIndexError:
@@ -55562,7 +56430,8 @@ class TrackerApp:
                     confidence = float(
                         candidate.get("confidence", 0.0) or 0.0
                     )
-                    if confidence >= MUSIC_IDENTIFIER_EARLY_MATCH_CONFIDENCE:
+                    if (confidence >= MUSIC_IDENTIFIER_EARLY_MATCH_CONFIDENCE
+                            and (not automatic or strong_match(candidate))):
                         early_result.update(prepare_result(candidate))
                         self.music_identifier_events.put(
                             ("result", dict(early_result))
@@ -55630,6 +56499,7 @@ class TrackerApp:
                     recognition_api_url=SMWC_MUSIC_RECOGNITION_API_URL,
                     source_token=str(source.get("token", "")),
                     include_learning_fingerprint=True,
+                    want_game_receipt=want_game_receipt,
                     cloud_only=True,
                 )
                 result = prepare_result(dict(matches[0])) if matches else {}
@@ -55657,13 +56527,25 @@ class TrackerApp:
         self._animate_music_identifier()
         return True
 
+    def _show_game_audio_retry(self, message: str) -> None:
+        if self.music_identifier_state not in {"no_match", "error"}:
+            return
+        if message:
+            self.music_identifier_status_var.set(message)
+        else:
+            self.music_identifier_status_var.set(self._translate_ui_text("No match this time"))
+            self.music_identifier_detail_var.set("Automatic listening ended for the previous song.")
+        self._set_music_identifier_running_ui(False)
+
     def _cancel_music_identifier(self, *, silent: bool = False) -> None:
         running = (
             self.music_identifier_thread is not None
             and self.music_identifier_thread.is_alive()
         )
+        audio = getattr(self, "game_audio", None)
+        stopped_game = bool(not silent and audio and (not running or audio.recording) and audio.stop())
         self.music_identifier_cancel_event.set()
-        if not running:
+        if not running and not stopped_game:
             return
 
         # Stop the visible listening state in the button callback itself.  The
@@ -55672,7 +56554,7 @@ class TrackerApp:
         # background.  This keeps Stop Listening instantaneous even when a
         # fingerprint pass happens to be in progress.
         self.music_identifier_state = "cancelled"
-        animation_after_id = self.music_identifier_animation_after_id
+        animation_after_id = getattr(self, "music_identifier_animation_after_id", None)
         self.music_identifier_animation_after_id = None
         if animation_after_id is not None:
             try:
@@ -55690,13 +56572,13 @@ class TrackerApp:
                 self._translate_ui_text("Listening stopped")
             )
             self.music_identifier_detail_var.set(
-                self._translate_ui_text(
+                "Automatic listening stopped for this song." if stopped_game else self._translate_ui_text(
                     "The audio capture stopped. Temporary sample cleanup is finishing in the background."
                 )
             )
             self._set_music_identifier_running_ui(
                 False,
-                cleanup_pending=True,
+                cleanup_pending=running,
             )
             self._draw_music_identifier_listening_art()
             self._draw_music_identifier_input_level()
@@ -55704,7 +56586,8 @@ class TrackerApp:
 
         # Keep the lightweight event poll alive only long enough to observe the
         # worker's exit and re-enable Identify What's Playing.
-        self._queue_music_identifier_poll()
+        if running:
+            self._queue_music_identifier_poll()
 
     def _queue_music_identifier_poll(self) -> None:
         if self.music_identifier_poll_after_id is not None:
@@ -55719,6 +56602,27 @@ class TrackerApp:
 
     def _poll_music_identifier_events(self) -> None:
         self.music_identifier_poll_after_id = None
+        audio = getattr(self, "game_audio", None)
+        automatic = bool(audio and audio.automatic)
+        if audio and audio.recording and not audio.still_current():
+            # A manual listen can finish after a death or area change, but
+            # never save the interrupted sample as this level's music.
+            self.music_identifier_lookup_context_key = ""
+            self.music_identifier_lookup_game_source_token = ""
+            if automatic:
+                self.music_identifier_cancel_event.set()
+            else:
+                audio.finish()
+        lookup_context_key = self.music_identifier_lookup_context_key
+        if lookup_context_key and (
+            lookup_context_key != self._current_tracker_music_context_key()
+            or self.music_identifier_lookup_game_source_token
+            != self.config.get("streamerbot_song_reward_audio_source")
+        ):
+            # A sample can span a level transition even if the next room
+            # happens to reuse the same song register.
+            self.music_identifier_lookup_context_key = ""
+            self.music_identifier_lookup_game_source_token = ""
         finished = False
         while True:
             try:
@@ -55726,6 +56630,19 @@ class TrackerApp:
             except queue.Empty:
                 break
             event_name = str(event[0])
+            if automatic and self.music_identifier_cancel_event.is_set():
+                if event_name not in {"result", "no_match", "error", "cancelled"}:
+                    continue
+                event_name = "cancelled"
+            if automatic and event_name == "result":
+                if not audio.still_current():
+                    event_name = "cancelled"
+                elif audio.rejected(event[1]):
+                    event_name = "no_match"
+                    event = ("no_match", "You rejected this match. Try a clearer sample.")
+                elif not strong_match(event[1]):
+                    event_name = "no_match"
+                    event = ("no_match", "No confident match. Try a clearer part of the song.")
             cancelled_by_user = (
                 self.music_identifier_cancel_event.is_set()
                 and self.music_identifier_state == "cancelled"
@@ -55874,6 +56791,7 @@ class TrackerApp:
                 self._draw_music_identifier_progress()
             elif event_name == "result":
                 result = dict(event[1])
+                receipt = result.pop("_game_receipt", "")
                 learning_values = result.pop("_learning_fingerprint", [])
                 learning_source = str(
                     result.pop("_learning_source_token", "") or ""
@@ -55883,44 +56801,14 @@ class TrackerApp:
                     for value in learning_values
                 ]
                 self.music_identifier_pending_learning_source = learning_source
-                pending_song_request = getattr(
-                    self,
-                    "music_identifier_streamerbot_request",
-                    None,
-                )
-                requested_context_key = (
-                    str(
-                        pending_song_request.get(
-                            "_trackerMusicContextKey",
-                            "",
-                        )
-                    ).strip()
-                    if isinstance(pending_song_request, dict)
-                    else ""
-                )
-                lookup_context_key = str(
-                    getattr(
-                        self,
-                        "music_identifier_lookup_context_key",
-                        "",
+                saved_game_match = bool(audio and audio.recording and audio.remember(result, receipt))
+                if self.music_identifier_lookup_context_key:
+                    result["_tracker_audio_source"] = (
+                        self.music_identifier_lookup_game_source_token
                     )
-                    or ""
-                ).strip()
-                # A lookup can finish while Mario is already entering another
-                # room. Associate it with the context captured when recording
-                # began, never whichever room happens to be active at finish.
-                if not bool(
-                    getattr(
-                        self,
-                        "music_identifier_lookup_is_external",
-                        False,
-                    )
-                ):
                     result = self._remember_current_level_song(
                         result,
-                        context_key=(
-                            lookup_context_key or requested_context_key
-                        ),
+                        context_key=self.music_identifier_lookup_context_key,
                     )
                 self.music_identifier_last_result = result
                 self.music_identifier_state = "success"
@@ -55953,19 +56841,22 @@ class TrackerApp:
                     bool(self.music_identifier_pending_learning_values)
                 )
                 self._refresh_music_identifier_learning_status(
+                    "Remembered for this game. Use Wrong Match to forget it."
+                    if saved_game_match else
                     "Confirm the result to contribute to Community Song Results."
                 )
                 self._draw_music_identifier_progress()
                 self._complete_streamerbot_song_request(result=result)
                 finished = True
             elif event_name == "no_match":
+                retrying = automatic and audio.retry_current()
                 self.music_identifier_state = "no_match"
                 self.music_identifier_progress_var.set(1.0)
                 self.music_identifier_status_var.set(
                     self._translate_ui_text("No match this time")
                 )
                 self.music_identifier_detail_var.set(
-                    self._translate_ui_text(
+                    "The tracker will try a fresh sample while this song is playing." if retrying else self._translate_ui_text(
                         str(event[1])
                         if len(event) > 1 and str(event[1]).strip()
                         else "Try again during a section with clear music and less sound effects."
@@ -55998,6 +56889,8 @@ class TrackerApp:
                 )
                 finished = True
             elif event_name == "error":
+                if automatic:
+                    audio.retry_current(error=True)
                 self.music_identifier_state = "error"
                 self.music_identifier_status_var.set(
                     self._translate_ui_text("Could not identify the music")
@@ -56015,6 +56908,8 @@ class TrackerApp:
             self.music_identifier_thread is not None
             and self.music_identifier_thread.is_alive()
         )
+        if audio and (finished or (not thread_running and self.music_identifier_events.empty())):
+            audio.finish()
         if finished or not thread_running:
             self.music_identifier_input_level = 0.0
             if self.music_identifier_state == "success":
@@ -56032,7 +56927,7 @@ class TrackerApp:
             self._draw_music_identifier_progress()
         if not thread_running:
             self.music_identifier_lookup_context_key = ""
-            self.music_identifier_lookup_is_external = False
+            self.music_identifier_lookup_game_source_token = ""
         if (
             (finished or not thread_running)
             and isinstance(
@@ -56064,6 +56959,7 @@ class TrackerApp:
         source_type_box = widgets.get("source_type_box")
         source_box = widgets.get("source_box")
         refresh_button = widgets.get("refresh_button")
+        reward_source_button = widgets.get("reward_source_button")
         radio_button = widgets.get("radio_button")
         identify_button = widgets.get("identify_button")
         cancel_button = widgets.get("cancel_button")
@@ -56072,6 +56968,8 @@ class TrackerApp:
         smwc_button = widgets.get("smwc_button")
         track_button = widgets.get("track_button")
         controls_busy = bool(running or cleanup_pending)
+        audio = getattr(self, "game_audio", None)
+        can_stop = running or bool(audio and audio.retry)
         try:
             if source_type_box is not None:
                 source_type_box.configure(
@@ -56081,15 +56979,21 @@ class TrackerApp:
                 source_box.configure(state="disabled" if controls_busy else "readonly")
             if refresh_button is not None:
                 refresh_button.configure(state="disabled" if controls_busy else "normal")
+            if reward_source_button is not None:
+                reward_source_button.configure(
+                    state="disabled" if controls_busy else "normal"
+                )
             if radio_button is not None:
                 radio_button.configure(state="disabled" if controls_busy else "normal")
             if identify_button is not None:
                 identify_button.configure(state="disabled" if controls_busy else "normal")
             if cancel_button is not None and action_row is not None:
-                if running and not cancel_button.winfo_manager():
+                if can_stop and not cancel_button.winfo_manager():
                     cancel_button.pack(side="left", padx=(self._ui_px(9), 0))
-                elif not running and cancel_button.winfo_manager():
+                elif not can_stop and cancel_button.winfo_manager():
                     cancel_button.pack_forget()
+                if fit_buttons := widgets.get("fit_listening_buttons"):
+                    fit_buttons()
             playable_match = bool(
                 self.music_identifier_last_result.get("smwcentral_url")
             )
@@ -57581,6 +58485,83 @@ class TrackerApp:
         else:
             setup_button.focus_set()
 
+    def _stack_settings_rows(
+        self, panel: tk.Frame, min_width: int, *, keep_title: bool = False
+    ) -> None:
+        """Stack the cells of a settings form when its own column gets narrow."""
+        columns, _ = panel.grid_size()
+        cells = [
+            (child, {key: value for key, value in child.grid_info().items()
+                     if key in {"row", "column", "columnspan", "sticky", "padx", "pady"}})
+            for child in panel.grid_slaves()
+        ]
+        cells.sort(key=lambda item: (item[1]["row"], item[1]["column"]))
+        stacked = False
+
+        def arrange(event) -> None:
+            nonlocal stacked
+            if event.width <= 1:
+                return
+            # The app can reduce spacing on a small monitor while Windows
+            # still renders the labels at a higher DPI.
+            threshold = max(self._ui_px(min_width), min_width * panel.winfo_fpixels("1i") / 96)
+            narrow = event.width < threshold
+            if narrow == stacked:
+                return
+            stacked = narrow
+            for index, (child, original) in enumerate(cells):
+                if not narrow:
+                    child.grid_configure(**original)
+                elif keep_title and index == len(cells) - 1:
+                    # Keep the heading icon beside its title.
+                    continue
+                elif keep_title and index == 0:
+                    child.grid_configure(columnspan=columns - 1, sticky="ew")
+                else:
+                    child.grid_configure(
+                        row=index, column=0, columnspan=columns, sticky="ew",
+                        padx=0, pady=original["pady"] or self._ui_px(3),
+                    )
+
+        panel.bind("<Configure>", arrange, add="+")
+
+    @staticmethod
+    def _wrap_settings_text(widget: tk.Widget) -> None:
+        """Fit text to its allocated cell, including compound checkbox icons."""
+        if not isinstance(widget, (tk.Label, tk.Checkbutton)):
+            return
+        if widget.cget("image") and not isinstance(widget, tk.Checkbutton):
+            return
+        initial_wrap = widget.cget("wraplength")
+
+        def fit(event) -> None:
+            if event.width <= 1:
+                return
+            # A non-stretching widget sizes itself from its requested width.
+            # Wrapping that width repeatedly would shrink it on every resize.
+            if widget.winfo_manager() == "grid":
+                grid = widget.grid_info()
+                sticky = grid["sticky"]
+                if ("w" not in sticky or "e" not in sticky or
+                        (grid["columnspan"] == 1 and
+                         not widget.master.grid_columnconfigure(grid["column"], "weight"))):
+                    if widget.cget("wraplength") != initial_wrap:
+                        widget.configure(wraplength=initial_wrap)
+                    return
+            elif widget.winfo_manager() != "pack" or widget.pack_info()["fill"] not in ("x", "both"):
+                return
+            inset = sum(widget.winfo_pixels(widget.cget(key))
+                        for key in ("padx", "borderwidth", "highlightthickness"))
+            available = event.width - 2 * inset - 2
+            images = getattr(widget, "_mario_checkbox_images", ())
+            if images:
+                available -= images[0].width() + widget.winfo_pixels(widget.cget("padx"))
+            wrap = max(40, available)
+            if int(widget.cget("wraplength")) != wrap:
+                widget.configure(wraplength=wrap, justify="left")
+
+        widget.bind("<Configure>", fit, add="+")
+
     def _open_settings_dialog(self, initial_section: str = "Platform") -> None:
         initial_settings_section = (
             str(initial_section or "Platform").strip() or "Platform"
@@ -57659,8 +58640,11 @@ class TrackerApp:
         settings_shell.columnconfigure(0, weight=0, minsize=self._ui_px(220))
         settings_shell.columnconfigure(1, weight=1)
         settings_shell.rowconfigure(0, weight=1)
+        nav_viewport = _FormViewport(
+            settings_shell, bg=STREAM_DESK["surface_deep"], step=self._ui_px(22),
+        )
         settings_nav = tk.Frame(
-            settings_shell,
+            nav_viewport.canvas,
             bg=STREAM_DESK["surface_deep"],
             padx=self._ui_px(7),
             pady=self._ui_px(8),
@@ -57668,7 +58652,8 @@ class TrackerApp:
             highlightthickness=1,
             bd=0,
         )
-        settings_nav.grid(
+        nav_viewport.attach(settings_nav)
+        nav_viewport.grid(
             row=0,
             column=0,
             sticky="nsew",
@@ -57899,6 +58884,7 @@ class TrackerApp:
                 cursor="hand2",
             )
             section.pack(side="left", fill="both", expand=True)
+            self._wrap_settings_text(section)
             section_command = (
                 lambda _event, name=section_name: show_settings_section(name)
             )
@@ -57990,7 +58976,10 @@ class TrackerApp:
             content_bottom = 0
             for child in children:
                 try:
-                    if not child.winfo_ismapped():
+                    # Grid and pack already contribute their natural sizes
+                    # to winfo_reqheight. Including the stretched height of
+                    # the platform form here makes the scrollregion grow.
+                    if not child.winfo_ismapped() or child.winfo_manager() != "place":
                         continue
                     child_bottom = int(child.winfo_y()) + max(
                         int(child.winfo_reqheight()),
@@ -58905,7 +59894,7 @@ class TrackerApp:
                 bd=0,
                 highlightthickness=0,
             )
-            brand_icon.grid(row=0, column=2, sticky="e")
+            brand_icon.grid(row=0, column=3, sticky="e")
             self._draw_stream_desk_icon(
                 brand_icon,
                 "streamerbot",
@@ -58933,10 +59922,16 @@ class TrackerApp:
             )
             download_streamerbot_button.grid(
                 row=0,
-                column=1,
+                column=2,
                 sticky="e",
                 padx=(0, self._ui_px(14)),
             )
+            self._make_action_button(
+                heading_row, "Game Music & Twitch",
+                lambda: self.live_music.open(MarioCheckbutton, dialog),
+                STREAM_DESK["surface_alt"], STREAM_DESK["selected"],
+                width=22, pad_y=7,
+            ).grid(row=0, column=1, sticky="e", padx=(0, self._ui_px(10)))
             self.settings_action_buttons[
                 ("Streamer.bot", "Install Streamer.bot")
             ] = download_streamerbot_button
@@ -59115,7 +60110,7 @@ class TrackerApp:
             test_button_holder.grid(
                 row=4,
                 column=1,
-                sticky="e",
+                sticky="ew",
                 pady=(self._ui_px(8), 0),
             )
 
@@ -60000,7 +60995,8 @@ class TrackerApp:
                 pad_y=7,
                 font_size=10,
             )
-            test_button.pack(side="right")
+            test_button_holder.columnconfigure(0, weight=1)
+            test_button.grid(row=0, column=1, sticky="e")
             self.settings_action_buttons[
                 ("Streamer.bot", "Test & Load Actions")
             ] = test_button
@@ -60016,13 +61012,19 @@ class TrackerApp:
                 pad_y=7,
                 font_size=10,
             )
-            recommended_button.pack(
-                side="right",
+            recommended_button.grid(
+                row=0, column=0, sticky="e",
                 padx=(0, self._ui_px(8)),
             )
             self.settings_action_buttons[
                 ("Streamer.bot", "Apply Recommended Mappings")
             ] = recommended_button
+            self._stack_settings_rows(heading_row, 730, keep_title=True)
+            self._stack_settings_rows(test_button_holder, 480)
+            self._stack_settings_rows(connection_card, 950)
+            self._stack_settings_rows(mapping_columns, 1140)
+            self._stack_settings_rows(mappings_card, 450)
+            self._stack_settings_rows(controls_card, 560)
 
         settings_section_builders[
             "Streamer.bot"
@@ -60265,6 +61267,7 @@ class TrackerApp:
                 pady=(self._ui_px(5), 0),
             )
             elgato_body.rowconfigure(4, weight=1)
+            self._stack_settings_rows(install_card, 580)
 
         settings_section_builders["Elgato"] = build_elgato_settings_page
 
@@ -60424,7 +61427,7 @@ class TrackerApp:
             justify="left",
             wraplength=self._ui_px(900),
         )
-        platform_title_label.grid(row=0, column=0, sticky="w")
+        platform_title_label.grid(row=0, column=0, sticky="ew")
         selected_platform_logo = getattr(
             self,
             "platform_icon_photos",
@@ -60864,6 +61867,7 @@ class TrackerApp:
                     local_retroarch_core,
                     choose_retroarch_core,
                 )
+                self._stack_settings_rows(retroarch_fields, 630)
                 setup_row += 1
             note_label = tk.Label(
                 setup_page,
@@ -60983,7 +61987,7 @@ class TrackerApp:
             option_widget.grid(
                 row=option_index // 2,
                 column=option_index % 2,
-                sticky="w",
+                sticky="ew",
                 padx=(0, self._ui_px(18)),
                 pady=self._ui_px(3),
             )
@@ -61060,7 +62064,7 @@ class TrackerApp:
             ).grid(
                 row=1 + option_index // 2,
                 column=option_index % 2,
-                sticky="w",
+                sticky="ew",
                 padx=(0, self._ui_px(18)),
                 pady=self._ui_px(1),
             )
@@ -61077,13 +62081,15 @@ class TrackerApp:
             sticky="ew",
             pady=(self._ui_px(8), 0),
         )
+        reconciliation_row.columnconfigure(2, weight=1)
         tk.Label(
             reconciliation_row,
             text="Statistic reconciliation:",
             font=("Segoe UI", 10, "bold"),
             fg=STREAM_DESK["text_strong"],
             bg=STREAM_DESK["surface_deep"],
-        ).pack(side="left")
+            anchor="w",
+        ).grid(row=0, column=0, sticky="w")
         ttk.Combobox(
             reconciliation_row,
             textvariable=local_reconciliation_mode,
@@ -61091,16 +62097,18 @@ class TrackerApp:
             state="readonly",
             width=15,
             font=("Segoe UI", 10),
-        ).pack(side="left", padx=(self._ui_px(8), self._ui_px(18)))
+        ).grid(row=0, column=1, sticky="w", padx=(self._ui_px(8), self._ui_px(18)))
+        refresh_interval = tk.Frame(reconciliation_row, bg=STREAM_DESK["surface_deep"], bd=0)
+        refresh_interval.grid(row=0, column=2, sticky="ew")
         tk.Label(
-            reconciliation_row,
+            refresh_interval,
             text="Refresh every",
             font=("Segoe UI", 10, "bold"),
             fg=STREAM_DESK["text_strong"],
             bg=STREAM_DESK["surface_deep"],
         ).pack(side="left")
         refresh_hours_entry = self._make_compact_entry(
-            reconciliation_row,
+            refresh_interval,
             local_catalog_auto_refresh_hours,
             width=5,
         )
@@ -61110,12 +62118,15 @@ class TrackerApp:
             ipady=self._ui_px(3),
         )
         tk.Label(
-            reconciliation_row,
+            refresh_interval,
             text="hours",
             font=("Segoe UI", 10),
             fg=STREAM_DESK["muted"],
             bg=STREAM_DESK["surface_deep"],
         ).pack(side="left")
+
+        self._stack_settings_rows(reconciliation_row, 585)
+        self._stack_settings_rows(automation_card, 650)
 
         def refresh_platform_preview(_event=None) -> None:
             platform_name = local_platform.get().strip() or "FXPAK Pro"
@@ -61885,10 +62896,11 @@ class TrackerApp:
             buttons: list[OutlinedButton],
             columns: int,
         ) -> None:
-            for column_index in range(2):
+            for column_index in range(max(2, group_frame.grid_size()[0])):
                 group_frame.columnconfigure(
                     column_index,
                     weight=1 if column_index < columns else 0,
+                    uniform="settings_actions" if column_index < columns else "",
                 )
             for button_index, action_button in enumerate(buttons):
                 column_index = button_index % columns
@@ -62000,7 +63012,7 @@ class TrackerApp:
                 0,
                 minsize=self._ui_px(nav_width),
             )
-            settings_nav.grid_configure(
+            nav_viewport.grid_configure(
                 padx=(0, self._ui_px(shell_gap)),
             )
             settings_nav.configure(
@@ -62076,7 +63088,7 @@ class TrackerApp:
                     row=0,
                     column=0,
                     columnspan=3,
-                    sticky="w",
+                    sticky="ew",
                 )
                 platform_logo_label.grid_configure(
                     row=1,
@@ -62122,6 +63134,7 @@ class TrackerApp:
                 )
                 platform_setup_section.grid_configure(row=4)
                 options_frame.grid_configure(row=5)
+                automation_card.grid_configure(row=6)
                 for option_index, option_widget in enumerate(
                     platform_option_widgets
                 ):
@@ -62137,7 +63150,7 @@ class TrackerApp:
                     row=0,
                     column=0,
                     columnspan=1,
-                    sticky="w",
+                    sticky="ew",
                 )
                 platform_logo_label.grid_configure(
                     row=0,
@@ -62182,6 +63195,7 @@ class TrackerApp:
                 )
                 platform_setup_section.grid_configure(row=2)
                 options_frame.grid_configure(row=3)
+                automation_card.grid_configure(row=4)
                 for option_index, option_widget in enumerate(
                     platform_option_widgets
                 ):
@@ -62269,7 +63283,7 @@ class TrackerApp:
                         columnspan=2,
                         rowspan=1,
                         sticky="ew",
-            pady=(self._ui_px(5), 0),
+                        pady=(self._ui_px(5), 0),
                     )
                 else:
                     location_value.grid_configure(
@@ -62286,21 +63300,6 @@ class TrackerApp:
                         sticky="e",
                         pady=(0, 0),
                     )
-            readable_wrap = max(
-                self._ui_px(220),
-                page_width
-                - self._ui_px(nav_width + shell_pad * 2 + shell_gap + 180),
-            )
-            for widget in iter_settings_widgets(dialog):
-                try:
-                    wraplength = int(float(widget.cget("wraplength")))
-                except (AttributeError, KeyError, tk.TclError, TypeError, ValueError):
-                    continue
-                if wraplength > 0:
-                    try:
-                        widget.configure(wraplength=readable_wrap)
-                    except (AttributeError, KeyError, tk.TclError):
-                        pass
             settings_content_canvas.after_idle(sync_settings_content_width)
 
         def scroll_settings_content(event) -> str | None:
@@ -62317,9 +63316,27 @@ class TrackerApp:
             settings_content_canvas.yview_scroll(units, "units")
             return "break"
 
+        # A centered panel is placed inside the canvas, so a new requested
+        # height after text wrapping does not resize the canvas by itself.
+        extent_pending = False
+
+        def measure_settings_extent() -> None:
+            nonlocal extent_pending
+            extent_pending = False
+            sync_settings_content_width()
+
+        def queue_settings_extent(_event) -> None:
+            nonlocal extent_pending
+            if not extent_pending:
+                extent_pending = True
+                settings_content_canvas.after_idle(measure_settings_extent)
+
         def bind_settings_mousewheel_tree(parent: tk.Widget) -> None:
             for scroll_widget in iter_settings_widgets(parent):
                 try:
+                    self._wrap_settings_text(scroll_widget)
+                    if isinstance(scroll_widget, tk.Frame):
+                        scroll_widget.bind("<Configure>", queue_settings_extent, add="+")
                     scroll_widget.bind(
                         "<MouseWheel>",
                         scroll_settings_content,
@@ -67168,6 +68185,18 @@ class TrackerApp:
             waiting=f"{waiting_count:,}",
         )
 
+    def _refresh_catalog_freshness_label(self) -> None:
+        self.catalog_new_hacks_var.set(self._catalog_freshness_status_text())
+        waiting = self.catalog_available_waiting_count
+        if waiting is None:
+            waiting = self.catalog_new_waiting_count
+        try:
+            self.catalog_new_hacks_label.configure(
+                fg=THEME["bad" if waiting or self.catalog_new_moderated_count else "good"]
+            )
+        except tk.TclError:
+            pass
+
     def _check_catalog_freshness_async(self, *, force: bool = False) -> None:
         if hasattr(self, "catalog_last_refresh_var"):
             self.catalog_last_refresh_var.set(
@@ -67197,26 +68226,65 @@ class TrackerApp:
         self.catalog_freshness_thread = threading.Thread(
             target=self._catalog_freshness_worker,
             args=(generation, cancel_event),
+            kwargs={"force": force},
             daemon=True,
         )
         self.catalog_freshness_thread.start()
+
+    def _waiting_catalog_availability(
+        self, metadata: dict[str, str], cancel_event: threading.Event, *, force: bool,
+    ) -> int | None:
+        # A due automatic refresh already reads the full queue and reports
+        # newly added entries. Don't also fetch it for the startup badge.
+        if not force and self._automatic_catalog_refresh_due():
+            return None
+
+        # Reopening the tracker shortly after an import or a successful check
+        # can reuse the count. This never supplies data for an actual import.
+        key = "Waiting Availability Check"
+        last_refresh = metadata.get("Waiting Last Refresh", "")
+        now = time.time()
+        ttl = 5 * 60
+        if last_refresh:
+            try:
+                if 0 <= now - datetime.fromisoformat(last_refresh).timestamp() < ttl:
+                    return 0
+            except (ValueError, OSError, OverflowError):
+                pass
+        if not force and metadata.get(key):
+            try:
+                cached = json.loads(metadata[key])
+                if (cached["last_refresh"] == last_refresh
+                        and 0 <= now - cached["checked_at"] < ttl
+                        and type(cached["count"]) is int and cached["count"] >= 0):
+                    return cached["count"]
+            except (ValueError, KeyError, TypeError):
+                pass
+
+        result = fetch_smwcentral_catalog(cancel_event, waiting=True)
+        count = catalog_available_waiting_hack_count(self.stats_db.load_catalog(), result["games"])
+        if result.get("complete") and not cancel_event.is_set():
+            try:
+                self.stats_db.set_metadata(key, json.dumps({
+                    "last_refresh": last_refresh, "checked_at": time.time(), "count": count,
+                }))
+            except (OSError, sqlite3.Error):
+                pass  # A cache write failure must not suppress a live alert.
+        return count
 
     def _catalog_freshness_worker(
         self,
         generation: int,
         cancel_event: threading.Event,
+        *,
+        force: bool = False,
     ) -> None:
         waiting_available: int | None = None
         try:
             metadata = self.stats_db.metadata()
             try:
-                waiting_result = fetch_smwcentral_catalog(
-                    cancel_event,
-                    waiting=True,
-                )
-                waiting_available = catalog_available_waiting_hack_count(
-                    self.stats_db.load_catalog(),
-                    list(waiting_result.get("games", [])),
+                waiting_available = self._waiting_catalog_availability(
+                    metadata, cancel_event, force=force,
                 )
             except Exception:
                 # Moderated freshness can still be checked when the live
@@ -67376,6 +68444,9 @@ class TrackerApp:
             self._downloader_prepared_preview_cache = None
             self._catalog_playable_filter_cache = None
             self._reload_catalog_new_since_refresh_state()
+            if waiting_summary is not None:
+                self.catalog_available_waiting_count = None
+                self._refresh_catalog_freshness_label()
             self._refresh_catalog_notification_badges()
             self._refresh_database_status()
             if self.worker is not None:
@@ -72822,6 +73893,7 @@ class TrackerApp:
             columns=columns,
             show="tree headings",
             selectmode="browse",
+            height=3,
             style="MyTracker.Treeview",
         )
         headings = {
@@ -73039,6 +74111,8 @@ class TrackerApp:
             bg=palette["window"],
         )
         legacy_note_frame.pack(
+            side="bottom",
+            before=tree_frame,
             fill="x",
             padx=14,
             pady=(0, 5),
@@ -73068,6 +74142,8 @@ class TrackerApp:
             bg=palette["window"],
         )
         button_bar.pack(
+            side="bottom",
+            before=legacy_note_frame,
             fill="x",
             padx=14,
             pady=(0, 12),
@@ -78546,6 +79622,7 @@ class TrackerApp:
             columns=columns,
             show="tree headings",
             selectmode="browse",
+            height=3,
         )
         headings = {
             "#0": "ROM Hack Title",
@@ -78634,12 +79711,13 @@ class TrackerApp:
             yscrollcommand=update_custom_hacks_scrollbar
         )
         self._install_treeview_cell_grid(tree)
+        scrollbar.pack(side="right", fill="y")
         tree.pack(
             side="left",
             fill="both",
             expand=True,
         )
-        scrollbar.pack(side="right", fill="y")
+        self._add_table_width_scrollbar(tree, tree_frame)
         tree.bind(
             "<Double-1>",
             lambda _event: self._edit_custom_hack(),
@@ -78659,6 +79737,8 @@ class TrackerApp:
             bg=palette["window"],
         )
         button_bar.pack(
+            side="bottom",
+            before=tree_frame,
             fill="x",
             padx=14,
             pady=(0, 12),
@@ -81966,8 +83046,8 @@ class TrackerApp:
             bg=title_bar_background,
             highlightbackground=palette["border"],
             highlightthickness=0 if catalog_view_only else 1,
-            padx=self._ui_px(28 if not catalog_view_only else 18),
-            pady=self._ui_px(22 if not catalog_view_only else 12),
+            padx=self._ui_px(18),
+            pady=self._ui_px(12),
         )
         title_bar.pack(
             fill="x"
@@ -82021,13 +83101,13 @@ class TrackerApp:
                 bg=palette["panel"],
                 bd=0,
             )
-            header_actions.pack(side="right", padx=(self._ui_px(14), 0))
+            header_actions.pack(side="right", padx=(self._ui_px(12), 0))
             header_options = tk.Frame(
                 header_actions,
                 bg=palette["panel"],
                 bd=0,
             )
-            header_options.pack(side="left", padx=(0, self._ui_px(14)))
+            header_options.grid(row=0, column=0, rowspan=3, padx=(0, self._ui_px(12)))
             header_options.columnconfigure(0, weight=1)
             header_options.columnconfigure(1, weight=1)
 
@@ -82143,7 +83223,6 @@ class TrackerApp:
                 pad_y=10,
                 font_size=12,
             )
-            primary_download_button.pack(side="right")
             self.downloader_widgets["primary_download_button"] = (
                 primary_download_button
             )
@@ -82156,10 +83235,6 @@ class TrackerApp:
                 width=17,
                 pad_y=10,
                 font_size=11,
-            )
-            import_snes_roms_button.pack(
-                side="right",
-                padx=(0, self._ui_px(9)),
             )
             self.downloader_widgets["import_snes_roms_button"] = (
                 import_snes_roms_button
@@ -82176,13 +83251,41 @@ class TrackerApp:
                 pad_y=10,
                 font_size=11,
             )
-            import_snes_rom_folder_button.pack(
-                side="right",
-                padx=(0, self._ui_px(9)),
-            )
             self.downloader_widgets["import_snes_rom_folder_button"] = (
                 import_snes_rom_folder_button
             )
+            actions = (primary_download_button, import_snes_roms_button, import_snes_rom_folder_button)
+
+            def layout_builder_header(_event=None):
+                width = title_bar.winfo_width() - self._ui_px(36) - 2
+                if width < 1:
+                    return
+                gap = self._ui_px(8)
+                options = header_options.winfo_reqwidth() + self._ui_px(12)
+                widths = [button.winfo_reqwidth() for button in actions]
+                beside_title = width - title_copy.winfo_reqwidth() - self._ui_px(12)
+                below = beside_title < options + max(widths)
+                stack = (width if below else beside_title) < options + sum(widths) + gap * 2
+                layout = (below, stack)
+                if getattr(title_bar, "_layout", None) == layout:
+                    return
+                title_bar._layout = layout
+                title_copy.pack_configure(side="top" if below else "left")
+                header_actions.pack_configure(
+                    side="top" if below else "right",
+                    padx=(0 if below else self._ui_px(12), 0),
+                    pady=(gap if below else 0, 0),
+                )
+                for index, button in enumerate(actions):
+                    button.grid(
+                        row=index if stack else 0, column=1 if stack else 3 - index,
+                        rowspan=1 if stack else 3, sticky="ew",
+                        padx=(0, gap if index and not stack else 0),
+                        pady=(self._ui_px(4) if index and stack else 0, 0),
+                    )
+
+            title_bar.bind("<Configure>", layout_builder_header, add="+")
+            dialog.add_prepaint_callback(layout_builder_header)
 
         legal_panel = tk.Frame(
             dialog,
@@ -82414,13 +83517,6 @@ class TrackerApp:
                 padx=14,
                 pady=(0, 8),
             )
-        for filter_column in range(9):
-            filter_panel.columnconfigure(
-                filter_column,
-                weight=1,
-                uniform="downloader_filters",
-            )
-
         filter_specs = (
             (
                 "Type",
@@ -82493,13 +83589,9 @@ class TrackerApp:
             ),
         )
 
-        for column_index, (
-            label_text,
-            variable,
-            values,
-            width,
-        ) in enumerate(filter_specs):
-            OutlinedLabel(
+        filter_fields = []
+        for label_text, variable, values, width in filter_specs:
+            caption = tk.Label(
                 filter_panel,
                 text=label_text,
                 font=("Segoe UI", 9, "bold"),
@@ -82507,16 +83599,8 @@ class TrackerApp:
                 bg=palette["panel"],
                 anchor="center",
                 justify="center",
-            ).grid(
-                row=0,
-                column=column_index,
-                sticky="ew",
-                padx=(
-                    (0, 8 + self._ui_px(27))
-                    if column_index == 0
-                    else (8, 8 + self._ui_px(27))
-                ),
             )
+            self._wrap_to_label_width(caption)
             combo = ttk.Combobox(
                 filter_panel,
                 textvariable=variable,
@@ -82525,17 +83609,7 @@ class TrackerApp:
                 width=width,
                 style="Downloader.TCombobox",
             )
-            combo.grid(
-                row=1,
-                column=column_index,
-                sticky="ew",
-                padx=(
-                    (0, 8)
-                    if column_index == 0
-                    else (8, 8)
-                ),
-                pady=(3, 0),
-            )
+            filter_fields.append((caption, combo))
             combo.bind(
                 "<<ComboboxSelected>>",
                 lambda _event: self._queue_downloader_preview_refresh(70),
@@ -82625,10 +83699,38 @@ class TrackerApp:
         ).grid(
             row=3,
             column=7,
+            columnspan=2,
             sticky="e",
             padx=(8, 0),
             pady=(3, 0),
         )
+        search_fields = [(widget, widget.grid_info()) for widget in filter_panel.grid_slaves()]
+
+        def layout_catalog_filters(event):
+            columns = 9 if event.width >= self._ui_px(1320) else 5
+            if getattr(filter_panel, "_columns", None) == columns:
+                return
+            filter_panel._columns = columns
+            for index in range(9):
+                filter_panel.columnconfigure(
+                    index, weight=int(index < columns),
+                    uniform="downloader_filters" if index < columns else "",
+                )
+            for index, (caption, combo) in enumerate(filter_fields):
+                row, column = divmod(index, columns)
+                caption.grid(row=row * 2, column=column, sticky="ew", padx=4, pady=(5 if row else 0, 0))
+                combo.grid(row=row * 2 + 1, column=column, sticky="ew", padx=4, pady=(3, 0))
+            for widget, position in search_fields:
+                col = int(position["column"])
+                start, span = (col, position["columnspan"]) if columns == 9 else {
+                    0: (0, 2), 4: (2, 2), 7: (4, 1),
+                }[col]
+                widget.grid_configure(
+                    row=int(position["row"]) + (2 if columns == 5 else 0),
+                    column=start, columnspan=span,
+                )
+
+        filter_panel.bind("<Configure>", layout_catalog_filters, add="+")
         search_var.trace_add(
             "write",
             lambda *_args: self._queue_downloader_preview_refresh(),
@@ -82984,6 +84086,7 @@ class TrackerApp:
             columns=columns,
             show="tree headings",
             selectmode="browse",
+            height=3,
             style="Downloader.Treeview",
         )
         selection_checkbox_images: dict[str, Any] = {}
@@ -83365,14 +84468,11 @@ class TrackerApp:
             side="bottom",
             fill="x",
         )
+        scrollbar.pack(side="right", fill="y")
         tree.pack(
             side="left",
             fill="both",
             expand=True,
-        )
-        scrollbar.pack(
-            side="right",
-            fill="y",
         )
         self._bind_fast_vertical_scroll(
             tree,
@@ -83467,7 +84567,7 @@ class TrackerApp:
         self.downloader_widgets[
             "progress"
         ] = progress
-        OutlinedLabel(
+        download_status = tk.Label(
             progress_panel,
             textvariable=status_var,
             font=("Segoe UI", 9),
@@ -83475,10 +84575,12 @@ class TrackerApp:
             bg=palette["panel"],
             anchor="w",
             justify="left",
-        ).pack(
+        )
+        download_status.pack(
             fill="x",
             pady=(0 if catalog_view_only else 6, 0),
         )
+        self._wrap_to_label_width(download_status)
 
         if not catalog_view_only:
             catalog_maintenance_panel = tk.Frame(
@@ -83557,10 +84659,6 @@ class TrackerApp:
             width=16,
             pad_y=5,
         )
-        refresh_button.pack(
-            side="left"
-        )
-
         if catalog_view_only:
             self.catalog_page_refresh_button = self._make_action_button(
                 button_panel,
@@ -83570,10 +84668,6 @@ class TrackerApp:
                 active_bg=THEME["green_dark"],
                 width=34,
                 pad_y=5,
-            )
-            self.catalog_page_refresh_button.pack(
-                side="left",
-                padx=(8, 0),
             )
             self.downloader_widgets["moderated_refresh_button"] = (
                 self.catalog_page_refresh_button
@@ -83587,14 +84681,10 @@ class TrackerApp:
                 width=33,
                 pad_y=5,
             )
-            self.catalog_page_waiting_refresh_button.pack(
-                side="left",
-                padx=(8, 0),
-            )
             self.downloader_widgets["waiting_refresh_button"] = (
                 self.catalog_page_waiting_refresh_button
             )
-            self._make_action_button(
+            reset_button = self._make_action_button(
                 button_panel,
                 text="Reset Catalog",
                 command=self.reset_smwcentral_catalog,
@@ -83602,8 +84692,9 @@ class TrackerApp:
                 active_bg="#B92824",
                 width=15,
                 pad_y=5,
-            ).pack(side="left", padx=(8, 0))
+            )
         else:
+            refresh_button.pack(side="left")
             self.downloader_widgets[
                 "download_button"
             ] = primary_download_button
@@ -83628,7 +84719,7 @@ class TrackerApp:
                 "cancel_button"
             ] = cancel_button
 
-        self._make_action_button(
+        close_button = self._make_action_button(
             button_panel,
             text="Close",
             command=self._close_hack_downloader,
@@ -83636,9 +84727,16 @@ class TrackerApp:
             active_bg="#384D65",
             width=11,
             pad_y=5,
-        ).pack(
-            side="right"
         )
+        if catalog_view_only:
+            buttons = (refresh_button, self.catalog_page_refresh_button,
+                       self.catalog_page_waiting_refresh_button, reset_button, close_button)
+            for column, button in enumerate(buttons):
+                button_panel.columnconfigure(column, weight=button.winfo_reqwidth())
+                button.grid(row=0, column=column, sticky="ew",
+                            padx=(self._ui_px(6) if column else 0, 0))
+        else:
+            close_button.pack(side="right")
 
         dialog.protocol(
             "WM_DELETE_WINDOW",
@@ -88089,6 +89187,10 @@ class TrackerApp:
                 except RomBuilderCancelled:
                     raise
 
+                except smwc_public.DownloadPaused as error:
+                    fatal_error = str(error)
+                    break  # Retain completed downloads and write their reports.
+
                 except Exception as error:
                     results.append(
                         {
@@ -88523,14 +89625,17 @@ class TrackerApp:
             bg=palette["panel"],
             anchor="w",
         ).pack(fill="x")
-        tk.Label(
+        title_label = tk.Label(
             panel,
             text=self._translate_ui_text(title),
             font=("Segoe UI", 23, "bold"),
             fg=palette["text"],
             bg=palette["panel"],
             anchor="w",
-        ).pack(fill="x", pady=(self._ui_px(3), 0))
+            justify="left",
+        )
+        title_label.pack(fill="x", pady=(self._ui_px(3), 0))
+        self._wrap_to_label_width(title_label)
         if subtitle:
             subtitle_label = tk.Label(
                 panel,
@@ -88542,16 +89647,7 @@ class TrackerApp:
                 justify="left",
             )
             subtitle_label.pack(fill="x", pady=(self._ui_px(5), 0))
-            panel.bind(
-                "<Configure>",
-                lambda event: subtitle_label.configure(
-                    wraplength=max(
-                        self._ui_px(360),
-                        int(event.width) - self._ui_px(56),
-                    )
-                ),
-                add="+",
-            )
+            self._wrap_to_label_width(subtitle_label)
         tk.Frame(
             panel,
             bg=STREAM_DESK["green"],
@@ -90367,7 +91463,7 @@ class TrackerApp:
         hero.rowconfigure(0, weight=1)
 
         hero_copy = tk.Frame(hero, bg=STREAM_DESK["surface"], bd=0)
-        hero_copy.grid(row=0, column=0, sticky="w", padx=(0, self._ui_px(30)))
+        hero_copy.grid(row=0, column=0, sticky="ew", padx=(0, self._ui_px(30)))
         hero_title_label = tk.Label(
             hero_copy,
             textvariable=title_var,
@@ -90403,6 +91499,15 @@ class TrackerApp:
         hero_rules_label.pack(
             fill="x", anchor="w", pady=(self._ui_px(14), 0)
         )
+
+        def fit_mode_copy(event):
+            # Use the actual space left by the translated menu and artwork.
+            copy_wraplength = min(self._ui_px(900), max(1, event.width - 6))
+            for label in (hero_title_label, hero_description_label, hero_rules_label):
+                if int(label.cget("wraplength")) != copy_wraplength:
+                    label.configure(wraplength=copy_wraplength, justify="left")
+
+        hero_copy.bind("<Configure>", fit_mode_copy, add="+")
 
         symbol_canvas = tk.Canvas(
             hero,
@@ -90732,25 +91837,9 @@ class TrackerApp:
                     padx=(0, self._ui_px(30 if symbol_size >= self._ui_px(165) else 16))
                 )
 
-                available_copy_width = max(
-                    self._ui_px(260),
-                    page_width
-                    - menu_width
-                    - (detail_pad * 2)
-                    - (hero_pad_x * 2)
-                    - symbol_size
-                    - self._ui_px(58),
-                )
-                copy_wraplength = min(self._ui_px(900), available_copy_width)
                 hero_title_label.configure(font=("Segoe UI", title_size, "bold"))
-                hero_description_label.configure(
-                    font=("Segoe UI", description_size),
-                    wraplength=copy_wraplength,
-                )
-                hero_rules_label.configure(
-                    font=("Segoe UI", rules_size),
-                    wraplength=copy_wraplength,
-                )
+                hero_description_label.configure(font=("Segoe UI", description_size))
+                hero_rules_label.configure(font=("Segoe UI", rules_size))
                 eyebrow.configure(
                     font=("Segoe UI", max(8, menu_font_size - 2), "bold")
                 )
@@ -98254,6 +99343,29 @@ class TrackerApp:
             daemon=True,
         ).start()
 
+    def _add_table_width_scrollbar(self, tree, host) -> None:
+        """Keep columns reachable below their combined minimum width."""
+        bar = YellowCanvasScrollbar(
+            host, orient=tk.HORIZONTAL, width=self._ui_px(12), command=tree.xview,
+        )
+
+        def update(first, last):
+            bar.set(first, last)
+            if float(first) > 0 or float(last) < 1:
+                if not bar.winfo_manager():
+                    bar.pack(side="bottom", fill="x", before=tree)
+            elif bar.winfo_manager():
+                bar.pack_forget()
+
+        tree.configure(xscrollcommand=update)
+
+    def _library_card_viewport(self, body):
+        viewport = _FormViewport(body, bg=STREAM_DESK["window"], step=self._ui_px(20))
+        viewport.pack(fill="both", expand=True)
+        cards = tk.Frame(viewport.canvas, bg=STREAM_DESK["window"], bd=0)
+        viewport.attach(cards)
+        return cards
+
     def _build_stream_desk_game_library(
         self,
         dialog: tk.Widget,
@@ -98646,8 +99758,7 @@ class TrackerApp:
         )
         advanced_filters_button.pack(side="left")
 
-        panels = tk.Frame(body, bg=STREAM_DESK["window"], bd=0)
-        panels.pack(fill="both", expand=True)
+        panels = self._library_card_viewport(body)
         panels.columnconfigure(0, weight=3, uniform="library_panels")
         panels.columnconfigure(1, weight=2, uniform="library_panels")
         panels.rowconfigure(0, weight=1)
@@ -98790,6 +99901,7 @@ class TrackerApp:
         )
         ready_tree = ttk.Treeview(
             list_shell,
+            height=5,
             columns=("creator", "difficulty", "new_status", "added"),
             show="tree headings",
             selectmode="browse",
@@ -98817,6 +99929,7 @@ class TrackerApp:
         ready_tree.configure(yscrollcommand=ready_scrollbar.set)
         ready_scrollbar.pack(side="right", fill="y", padx=(self._ui_px(5), 0))
         ready_tree.pack(side="left", fill="both", expand=True)
+        self._add_table_width_scrollbar(ready_tree, list_shell)
         self._install_treeview_cell_grid(ready_tree)
         self._install_shared_difficulty_tree_pills(
             ready_tree,
@@ -99257,6 +100370,7 @@ class TrackerApp:
         detail_canvas = tk.Canvas(
             detail_scroll_shell,
             bg=STREAM_DESK["surface"],
+            height=self._ui_px(124),
             bd=0,
             highlightthickness=0,
             yscrollincrement=max(12, self._ui_px(24)),
@@ -99977,55 +101091,6 @@ class TrackerApp:
             except (OSError, ValueError, tk.TclError):
                 return
 
-        def load_detail_screenshots(
-            selected_snapshot: dict[str, Any],
-            generation: int,
-            screenshot_urls: list[str],
-        ) -> None:
-            def download_one(
-                screenshot_index: int,
-                screenshot_url: str,
-            ) -> tuple[int, str, bytes]:
-                request = Request(
-                    screenshot_url,
-                    headers={"User-Agent": "SMW-Stream-Tracker/1.1"},
-                )
-                with urlopen(request, timeout=20) as response:
-                    image_bytes = response.read(8 * 1024 * 1024 + 1)
-                if len(image_bytes) > 8 * 1024 * 1024:
-                    raise ValueError("Screenshot exceeds 8 MB")
-                return screenshot_index, screenshot_url, image_bytes
-
-            indexed_loaded: list[tuple[int, str, bytes]] = []
-            failures = 0
-            worker_count = max(1, min(4, len(screenshot_urls)))
-            with ThreadPoolExecutor(max_workers=worker_count) as executor:
-                futures = {
-                    executor.submit(download_one, index, screenshot_url)
-                    for index, screenshot_url in enumerate(screenshot_urls[:4])
-                }
-                for future in as_completed(futures):
-                    try:
-                        indexed_loaded.append(future.result())
-                    except (OSError, HTTPError, URLError, ValueError):
-                        failures += 1
-            loaded = [
-                (url, data)
-                for _index, url, data in sorted(indexed_loaded, key=lambda item: item[0])
-            ]
-            try:
-                self.root.after(
-                    0,
-                    lambda: show_detail_screenshots(
-                        selected_snapshot,
-                        generation,
-                        loaded,
-                        failures,
-                    ),
-                )
-            except tk.TclError:
-                pass
-
         def render_selected_details(
             game: dict[str, Any],
             *,
@@ -100059,47 +101124,68 @@ class TrackerApp:
             else:
                 detail_metadata_status_var.set("")
 
-            if screenshot_urls and Image is not None and ImageTk is not None:
-                reset_detail_gallery(tr("Loading screenshots…"))
-                threading.Thread(
-                    target=load_detail_screenshots,
-                    args=(dict(resolved), generation, screenshot_urls),
-                    name="GameLibraryScreenshots",
-                    daemon=True,
-                ).start()
-            else:
-                reset_detail_gallery(
-                    tr("Loading screenshots…")
-                    if metadata_missing and fetch_missing
-                    else tr("No screenshots are available for this hack.")
+            load_images = bool(screenshot_urls and Image is not None and ImageTk is not None)
+            load_metadata = metadata_missing and fetch_missing
+            reset_detail_gallery(
+                tr("Loading screenshots…")
+                if load_images or load_metadata
+                else tr("No screenshots are available for this hack.")
+            )
+            fit_detail_content()
+            if not (load_images or load_metadata):
+                return
+
+            expected_identity = game_identity(resolved)
+
+            def is_current() -> bool:
+                return (
+                    generation == detail_generation["value"]
+                    and expected_identity == game_identity(selected_game)
+                    and dialog.winfo_exists()
                 )
 
-            if metadata_missing and fetch_missing:
-                expected_identity = game_identity(resolved)
-
-                def metadata_finished(
-                    updated: dict[str, Any] | None,
-                    failed: bool,
-                ) -> None:
-                    if expected_identity != game_identity(selected_game):
-                        return
-                    if failed or updated is None:
-                        detail_metadata_status_var.set(
-                            tr("The full hack details could not be loaded from SMW Central.")
-                        )
+            def metadata_finished(
+                updated: dict[str, Any] | None,
+                failed: bool,
+            ) -> None:
+                if not is_current():
+                    return
+                if failed or updated is None:
+                    detail_metadata_status_var.set(
+                        tr("The full hack details could not be loaded from SMW Central.")
+                    )
+                    if not load_images:
                         reset_detail_gallery(
                             tr("No screenshots are available for this hack.")
                         )
-                        fit_detail_content()
-                        return
-                    selected_game.update(updated)
-                    render_selected_details(updated, fetch_missing=False)
+                    fit_detail_content()
+                    return
+                selected_game.update(updated)
+                render_selected_details(updated, fetch_missing=False)
 
-                self._start_hack_feature_metadata_fetch(
-                    resolved,
-                    on_complete=metadata_finished,
-                )
-            fit_detail_content()
+            def load_details() -> None:
+                if not is_current():
+                    return
+                if load_images:
+                    self._queue_hack_screenshots(
+                        screenshot_urls[:4],
+                        is_current,
+                        lambda loaded, failures: show_detail_screenshots(
+                            resolved, generation, loaded, failures
+                        ),
+                    )
+                if load_metadata:
+                    self._start_hack_feature_metadata_fetch(
+                        resolved,
+                        on_complete=metadata_finished,
+                    )
+
+            # A search or filter updates the selection on every keystroke.
+            # Show local details immediately but wait for the row to settle.
+            if fetch_missing:
+                self.root.after(250, load_details)
+            else:
+                load_details()
 
         def select_game(
             game: dict[str, Any],
@@ -100311,6 +101397,9 @@ class TrackerApp:
                 selected = tree_item_games.get(selected_item)
                 if selected is not None:
                     select_game(selected, sync_tree=False)
+            else:
+                # A filter can remove the last row while its preview is pending.
+                detail_generation["value"] += 1
             self._schedule_shared_difficulty_tree_pills(ready_tree)
             self._schedule_game_title_tree_overlay(ready_tree)
 
@@ -100489,7 +101578,7 @@ class TrackerApp:
 
         def resize_library_panels(_event=None) -> None:
             try:
-                stacked = int(panels.winfo_width()) < 900
+                stacked = int(panels.winfo_width()) < self._ui_px(1080)
                 if library_layout_state["stacked"] == stacked:
                     return
                 library_layout_state["stacked"] = stacked
@@ -100756,8 +101845,7 @@ class TrackerApp:
                 padx=(self._ui_px(7), 0),
             )
 
-        panels = tk.Frame(body, bg=STREAM_DESK["window"], bd=0)
-        panels.pack(fill="both", expand=True)
+        panels = self._library_card_viewport(body)
         panels.columnconfigure(0, weight=3, uniform="non_smw_library")
         panels.columnconfigure(1, weight=2, uniform="non_smw_library")
         panels.rowconfigure(0, weight=1)
@@ -100818,6 +101906,7 @@ class TrackerApp:
         tree_shell.pack(fill="both", expand=True)
         rom_tree = ttk.Treeview(
             tree_shell,
+            height=5,
             columns=("name", "format", "ra", "added"),
             show="tree headings",
             selectmode="browse",
@@ -100895,6 +101984,7 @@ class TrackerApp:
         rom_tree.configure(yscrollcommand=scrollbar.set)
         scrollbar.pack(side="right", fill="y", padx=(self._ui_px(5), 0))
         rom_tree.pack(side="left", fill="both", expand=True)
+        self._add_table_width_scrollbar(rom_tree, tree_shell)
         self._install_treeview_cell_grid(rom_tree)
 
         title_var = tk.StringVar(master=parent, value="")
@@ -107849,6 +108939,63 @@ class TrackerApp:
         )
         return True
 
+    def _queue_hack_screenshots(
+        self,
+        urls: list[str],
+        is_current: Callable[[], bool],
+        on_ready: Callable[[list[tuple[str, bytes]], int], None],
+    ) -> None:
+        """Share preview requests between the library and the full gallery."""
+        self._ensure_smwcentral_home_image_cache()
+        pool = getattr(self, "_hack_screenshot_pool", None)
+        if pool is None:
+            pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="HackScreenshots")
+            self._hack_screenshot_pool = pool
+
+        def download_one(url: str) -> bytes:
+            data = self._load_smwcentral_home_image_bytes(url)
+            if not data:
+                return b""
+            # A verification or error page can arrive with HTTP status 200.
+            # Keep it out of the gallery without dropping the other images.
+            with Image.open(io.BytesIO(data)) as image:
+                image.verify()
+            return data
+
+        pending: dict[int, Future[bytes]] = {}
+        images: dict[int, bytes] = {}
+        remaining = iter(enumerate(urls))
+
+        def advance() -> None:
+            # Only the UI thread checks Tk widgets or schedules more work.
+            if getattr(self, "shutdown_in_progress", False) or not is_current():
+                for future in pending.values():
+                    future.cancel()
+                return
+            for index, future in list(pending.items()):
+                if not future.done():
+                    continue
+                del pending[index]
+                try:
+                    data = future.result()
+                except (OSError, ValueError, SyntaxError, EOFError, Image.DecompressionBombError):
+                    continue
+                if data:
+                    images[index] = data
+            while len(pending) < 2:
+                item = next(remaining, None)
+                if item is None:
+                    break
+                index, url = item
+                pending[index] = pool.submit(download_one, url)
+            if pending:
+                self.root.after(50, advance)
+                return
+            loaded = [(urls[index], images[index]) for index in sorted(images)]
+            on_ready(loaded, len(urls) - len(loaded))
+
+        advance()
+
     def _show_hack_details_popup(
         self,
         game: dict[str, Any],
@@ -108368,52 +109515,12 @@ class TrackerApp:
             except (OSError, ValueError, tk.TclError):
                 return
 
-        def load_screenshots() -> None:
-            def download_one(
-                screenshot_index: int,
-                screenshot_url: str,
-            ) -> tuple[int, str, bytes]:
-                request = Request(
-                    screenshot_url,
-                    headers={"User-Agent": "SMW-Stream-Tracker/1.1"},
-                )
-                with urlopen(request, timeout=20) as response:
-                    image_bytes = response.read(8 * 1024 * 1024 + 1)
-                if len(image_bytes) > 8 * 1024 * 1024:
-                    raise ValueError("Screenshot exceeds 8 MB")
-                return screenshot_index, screenshot_url, image_bytes
-
-            indexed_loaded: list[tuple[int, str, bytes]] = []
-            failures = 0
-            worker_count = max(1, min(4, len(screenshot_urls)))
-            with ThreadPoolExecutor(max_workers=worker_count) as executor:
-                futures = {
-                    executor.submit(download_one, index, screenshot_url)
-                    for index, screenshot_url in enumerate(screenshot_urls)
-                }
-                for future in as_completed(futures):
-                    try:
-                        indexed_loaded.append(future.result())
-                    except (OSError, HTTPError, URLError, ValueError):
-                        failures += 1
-            loaded = [
-                (screenshot_url, image_bytes)
-                for _index, screenshot_url, image_bytes in sorted(
-                    indexed_loaded,
-                    key=lambda item: item[0],
-                )
-            ]
-            try:
-                self.root.after(0, lambda: show_screenshots(loaded, failures))
-            except tk.TclError:
-                pass
-
         if screenshot_urls and Image is not None and ImageTk is not None:
-            threading.Thread(
-                target=load_screenshots,
-                name="HackDetailScreenshots",
-                daemon=True,
-            ).start()
+            self._queue_hack_screenshots(
+                screenshot_urls,
+                lambda: self.hack_details_dialog is dialog and dialog.winfo_exists(),
+                show_screenshots,
+            )
         elif screenshot_urls:
             show_screenshots([], len(screenshot_urls))
 
@@ -110593,6 +111700,15 @@ class TrackerApp:
                 radio=self.smwcentral_spc_native_state,
                 connected=self.connection_is_connected,
             )
+            live = getattr(self, "live_music", None)
+            current = live.game.current(self.worker) if live and self.connection_is_connected else {}
+            title = current.get("title", "")
+            identity = getattr(self.worker, "current_amk_identity", None)
+            if title and identity and identity[1:] == AMK_OVERWORLD_CONTEXT:
+                title = "Overworld · " + title
+            elif title and identity and identity[1:] == AMK_TITLE_CONTEXT:
+                title = "Title screen · " + title
+            state["music"] = title[:160]
         except (AttributeError, tk.TclError):
             return
         with self.obs_widget_state_lock:
@@ -111119,6 +112235,31 @@ class TrackerApp:
                 return "unknown"
 
         normalized_game = os.path.normcase(os.path.normpath(game_key)).casefold()
+        amk = getattr(worker, "current_amk_identity", None)
+        if (getattr(worker, "amk_tracking_enabled", False) is True
+                and not getattr(worker, "_amk_unavailable", False) and amk is None):
+            # Room and music bytes from the timer snapshot may still be
+            # from the last area until the new music slot is confirmed.
+            return ""
+        if isinstance(amk, tuple) and amk[1:] == AMK_TITLE_CONTEXT:
+            if not 0 < amk[0] < 255:
+                return ""
+            session = getattr(worker, "amk_title_session", "")
+            return f"{normalized_game}|amk|title|music:{amk[0]}|session:{session}"
+        if isinstance(amk, tuple) and amk[1:] == AMK_OVERWORLD_CONTEXT:
+            if not 0 < amk[0] < 255:
+                return ""
+            # A death can keep the level timer session alive on the map.
+            # Never save or return that level's audio for an overworld song.
+            map_session = getattr(worker, "amk_map_session", "")
+            return f"{normalized_game}|amk|overworld|music:{amk[0]}|session:{map_session}"
+        if (getattr(worker, "current_mode", None) == OVERWORLD_MODE
+                or getattr(worker, "level_finished", False) is True
+                or isinstance(getattr(worker, "_amk_finished_level", None), int)):
+            return ""
+        if isinstance(amk, tuple) and len(amk) == 3:
+            music_track, room_number, translevel = amk
+            normalized_game += "|amk"
         context_key = (
             f"{normalized_game}|translevel:{identity_number(translevel)}"
             f"|room:{identity_number(room_number)}"
@@ -111129,6 +112270,10 @@ class TrackerApp:
         # room, and music byte from sharing a cached identification.
         if level_session_id:
             context_key += f"|session:{level_session_id}"
+            generation = getattr(worker, "amk_area_generation", 0)
+            if isinstance(amk, tuple) and isinstance(generation, int) and generation:
+                # Keep the transient area token out of the durable ROM key.
+                context_key += f"|area:{generation}"
         return context_key
 
     @staticmethod
@@ -111199,11 +112344,13 @@ class TrackerApp:
         confirmed_result = dict(result)
         live_context = str(context_key).strip() or str(
             confirmed_result.get("_tracker_context_key", "")
-        ).strip() or self._current_tracker_music_context_key()
+        ).strip()
         stable_context = self._stable_tracker_music_context_key(live_context)
-        if not stable_context or not str(
-            confirmed_result.get("title", "")
-        ).strip():
+        if (
+            not stable_context
+            or not confirmed_result.get("_tracker_audio_source")
+            or not str(confirmed_result.get("title", "")).strip()
+        ):
             return confirmed_result
         confirmed_result.pop("_recognized_at_epoch", None)
         confirmed_result["_tracker_context_key"] = stable_context
@@ -111237,8 +112384,18 @@ class TrackerApp:
     def _current_level_song_result(self) -> dict[str, Any]:
         """Return only song data belonging to the level currently in play."""
 
+        live = getattr(self, "live_music", None)
+        if live is not None:
+            matched = live.game.current(self.worker)
+            if matched:
+                return matched
+            if (getattr(self.worker, "amk_tracking_enabled", False)
+                    and not getattr(self.worker, "_amk_unavailable", False)
+                    and self.worker.current_amk_identity is None):
+                return {}  # A previous room's audio must not bridge a transition.
         context_key = self._current_tracker_music_context_key()
-        if not context_key:
+        source_token = self.config.get("streamerbot_song_reward_audio_source")
+        if not source_token or "|session:" not in context_key:
             return {}
         self._prune_recent_music_results()
         context_results = getattr(
@@ -111248,15 +112405,12 @@ class TrackerApp:
         )
         if isinstance(context_results, dict):
             result = context_results.get(context_key, {})
-            if isinstance(result, dict) and str(result.get("title", "")).strip():
+            if (
+                isinstance(result, dict)
+                and result.get("_tracker_audio_source") == source_token
+                and str(result.get("title", "")).strip()
+            ):
                 return dict(result)
-        last_result = getattr(self, "music_identifier_last_result", {})
-        if (
-            isinstance(last_result, dict)
-            and last_result.get("_tracker_context_key") == context_key
-            and str(last_result.get("title", "")).strip()
-        ):
-            return dict(last_result)
         stable_context = self._stable_tracker_music_context_key(context_key)
         confirmed_songs = getattr(
             self,
@@ -111268,6 +112422,7 @@ class TrackerApp:
             if (
                 isinstance(confirmed, dict)
                 and bool(confirmed.get("_confirmed_by_user", False))
+                and confirmed.get("_tracker_audio_source") == source_token
                 and str(confirmed.get("title", "")).strip()
             ):
                 remembered = dict(confirmed)
@@ -111308,7 +112463,9 @@ class TrackerApp:
         ):
             return False
         clean_session_id = str(session_id or "").strip()
-        if not clean_session_id:
+        if not clean_session_id or clean_session_id == getattr(
+            self, "music_identifier_prefetch_session_id", ""
+        ):
             return False
         previous_after_id = getattr(
             self,
@@ -111331,34 +112488,6 @@ class TrackerApp:
             return False
         return True
 
-    def _keep_streamerbot_song_prefetch_monitoring(
-        self,
-        session_id: object,
-    ) -> bool:
-        """Check the live song again without overlapping audio work."""
-
-        clean_session_id = str(session_id or "").strip()
-        if not clean_session_id:
-            return False
-        return self._schedule_streamerbot_song_prefetch(
-            clean_session_id,
-            delay_ms=MUSIC_IDENTIFIER_BACKGROUND_MONITOR_MS,
-        )
-
-    @staticmethod
-    def _music_identifier_result_age(result: object) -> float | None:
-        if not isinstance(result, dict):
-            return None
-        try:
-            recognized_at = float(
-                result.get("_recognized_at_epoch", 0.0) or 0.0
-            )
-        except (TypeError, ValueError):
-            return None
-        if recognized_at <= 0.0:
-            return None
-        return max(0.0, time.time() - recognized_at)
-
     def _prefetch_streamerbot_current_level_song(self) -> bool:
         """Start a silent level-scoped lookup for instant reward replies."""
 
@@ -111372,64 +112501,36 @@ class TrackerApp:
             getattr(self, "music_identifier_prefetch_session_id", "") or ""
         ).strip()
         current_context = self._current_tracker_music_context_key()
-        if not expected_session or not current_context.endswith(
+        if not expected_session or not current_context.partition("|area:")[0].endswith(
             f"|session:{expected_session}"
         ):
             return False
-        # Keep watching this session even after a successful match. Most calls
-        # are a cheap context/cache check. A new music byte is picked up on the
-        # next pass, and long levels are verified occasionally in case a hack
-        # changes songs without updating the normal SMW music register.
-        self._keep_streamerbot_song_prefetch_monitoring(expected_session)
-        current_song = self._current_level_song_result()
-        song_age = self._music_identifier_result_age(current_song)
-        if current_song and (
-            song_age is None
-            or song_age < MUSIC_IDENTIFIER_BACKGROUND_REFRESH_SECONDS
-        ):
+        # Leave automatic retries for supported music slots to GameAudio.
+        if self._current_level_song_result():
             return True
-        if isinstance(
-            getattr(self, "music_identifier_streamerbot_request", None),
-            dict,
-        ):
-            return True
+        worker = getattr(self, "worker", None)
+        audio = getattr(self, "game_audio", None)
+        if audio is not None and (not audio.enabled or
+                (getattr(worker, "amk_tracking_enabled", False)
+                 and not getattr(worker, "_amk_unavailable", False))):
+            # The game music poll owns automatic listening. A live
+            # redemption can still join the recording in progress.
+            return False
+        mode = getattr(worker, "current_mode", None)
+        if isinstance(mode, int) and mode != LEVEL_MODE:
+            return False
+        if (getattr(worker, "amk_tracking_enabled", False) is True
+                and not getattr(worker, "_amk_unavailable", False)
+                and getattr(worker, "current_amk_identity", None) is None):
+            return False
+        if isinstance(getattr(self, "music_identifier_streamerbot_request", None), dict):
+            return False
         identifier_thread = getattr(self, "music_identifier_thread", None)
         if identifier_thread is not None and identifier_thread.is_alive():
-            active_context = str(
-                getattr(self, "music_identifier_lookup_context_key", "") or ""
-            ).strip()
-            if active_context == current_context:
-                return True
-            # Let the old level's result finish under its own key, then prepare
-            # the new level without ever mixing their songs.
-            return True
+            return False
 
-        attempts = getattr(
-            self,
-            "music_identifier_prefetch_attempts",
-            None,
-        )
-        if not isinstance(attempts, dict):
-            attempts = {}
-            self.music_identifier_prefetch_attempts = attempts
-        now = time.time()
-        previous_attempt = float(attempts.get(current_context, 0.0) or 0.0)
-        if now - previous_attempt < MUSIC_IDENTIFIER_BACKGROUND_RETRY_SECONDS:
-            return True
-        attempts[current_context] = now
-        if len(attempts) > MUSIC_IDENTIFIER_RECENT_CACHE_LIMIT:
-            oldest_context = min(attempts, key=attempts.get)
-            attempts.pop(oldest_context, None)
-
-        sources = getattr(self, "music_identifier_sources", {})
-        selected_label = ""
-        try:
-            selected_label = str(self.music_identifier_source_var.get()).strip()
-        except (AttributeError, tk.TclError):
-            pass
-        if not isinstance(sources, dict) or selected_label not in sources:
-            self._refresh_music_identifier_sources()
-        started = self._start_music_identifier()
+        source = self._resolve_streamerbot_song_audio_source()
+        started = source is not None and self._start_music_identifier(source=source)
         if started:
             self._set_streamerbot_control_status(
                 "Listening quietly for the current level song so the "
@@ -111444,6 +112545,11 @@ class TrackerApp:
         """Identify uncached current-level music and reply when it finishes."""
 
         request = dict(request) if isinstance(request, dict) else {}
+        if getattr(getattr(self, "worker", None), "amk_respawning", False) is True:
+            self._dispatch_streamerbot_song_response(
+                request, error="Mario is respawning. Try again when the level music resumes."
+            )
+            return False
         pending_request = getattr(
             self,
             "music_identifier_streamerbot_request",
@@ -111465,22 +112571,30 @@ class TrackerApp:
             )
             return False
 
-        request["_trackerMusicContextKey"] = (
-            self._current_tracker_music_context_key()
-        )
+        requested_context = self._current_tracker_music_context_key()
+        if "|session:" not in requested_context:
+            self._dispatch_streamerbot_song_response(
+                request, error="The tracker is not currently tracking a playable level."
+            )
+            return False
+        source_token = self.config.get("streamerbot_song_reward_audio_source")
+        if not source_token:
+            self._set_streamerbot_control_status(
+                "In Music Identifier & Radio, select the emulator or capture input "
+                "and click Use for Game Audio."
+            )
+            self._dispatch_streamerbot_song_response(
+                request, error="No game audio source is configured for the song reward."
+            )
+            return False
+        request["_trackerMusicContextKey"] = requested_context
         identifier_thread = getattr(self, "music_identifier_thread", None)
         if identifier_thread is not None and identifier_thread.is_alive():
-            active_context = str(
-                getattr(self, "music_identifier_lookup_context_key", "") or ""
-            ).strip()
-            requested_context = str(
-                request.get("_trackerMusicContextKey", "") or ""
-            ).strip()
-            if active_context and active_context != requested_context:
-                # A background lookup from the previous room must never answer
-                # a redemption for the new room. Queue the redemption and run
-                # its lookup as soon as the old sample has released the audio
-                # source.
+            if (
+                self.music_identifier_lookup_context_key != requested_context
+                or self.music_identifier_lookup_game_source_token != source_token
+            ):
+                # An unrelated recording must finish before capturing game audio.
                 self.music_identifier_queued_streamerbot_request = request
                 self._set_streamerbot_control_status(
                     "Current song requested — switching the prepared lookup "
@@ -111494,20 +112608,22 @@ class TrackerApp:
             )
             return True
 
-        sources = getattr(self, "music_identifier_sources", {})
-        selected_label = ""
-        try:
-            selected_label = str(self.music_identifier_source_var.get()).strip()
-        except (AttributeError, tk.TclError):
-            pass
-        if not isinstance(sources, dict) or selected_label not in sources:
-            self._refresh_music_identifier_sources()
+        source = self._resolve_streamerbot_song_audio_source()
+        if source is None:
+            self._set_streamerbot_control_status(
+                "The song reward audio source is unavailable. Start game audio "
+                "or choose another source in Music Identifier & Radio."
+            )
+            self._dispatch_streamerbot_song_response(
+                request, error="The configured game audio source is unavailable."
+            )
+            return False
 
         self.music_identifier_streamerbot_request = request
-        if self._start_music_identifier():
+        if self._start_music_identifier(source=source):
             self._set_streamerbot_control_status(
                 "Current song requested — listening to live game audio and "
-                "checking the local SMW Central music index."
+                "checking the online SMW Central catalog."
             )
             return True
 
@@ -111550,6 +112666,13 @@ class TrackerApp:
                 pass
             return True
         self.music_identifier_queued_streamerbot_request = None
+        if (
+            queued_request["_trackerMusicContextKey"]
+            != self._current_tracker_music_context_key()
+        ):
+            return self._dispatch_streamerbot_song_response(
+                queued_request, error="The tracked level changed before listening began."
+            )
         return self._start_streamerbot_live_song_lookup(queued_request)
 
     def _send_streamerbot_chat_message_async(self, message: object) -> bool:
@@ -111624,7 +112747,12 @@ class TrackerApp:
             or result.get("download_url")
             or ""
         ).strip()
-        found = bool(title and song_url and not error)
+        stock = is_stock_song(result)
+        if stock:
+            artist = result["author"]
+        found = not error and (
+            stock or bool(title and song_url and result.get("strategy") != "Stock SMW")
+        )
         if found:
             chat_message = (
                 f"{requester}, the song playing is “{title}”"
@@ -111633,7 +112761,7 @@ class TrackerApp:
             )
             if artist:
                 chat_message += f" by {artist}"
-            chat_message += f". Listen on SMW Central: {song_url}"
+            chat_message += "." if stock else f". Listen on SMW Central: {song_url}"
         else:
             chat_message = (
                 f"Sorry {requester}, the tracker could not identify the song "
@@ -111702,6 +112830,18 @@ class TrackerApp:
         if not isinstance(request, dict):
             return False
         self.music_identifier_streamerbot_request = None
+        if result:
+            context_key = request.get("_trackerMusicContextKey")
+            source_token = self.config.get("streamerbot_song_reward_audio_source")
+            if (
+                not context_key
+                or not source_token
+                or result.get("_tracker_context_key") != context_key
+                or result.get("_tracker_audio_source") != source_token
+                or self._current_tracker_music_context_key() != context_key
+            ):
+                result = None
+                error = "No matching game-audio result for the requested level."
         return self._dispatch_streamerbot_song_response(
             request,
             result=result,
@@ -111764,7 +112904,7 @@ class TrackerApp:
             # the first request in a new level still records a fresh sample.
             if direct_song_reward:
                 current_context = self._current_tracker_music_context_key()
-                if "|session:" in current_context:
+                if "|session:" in current_context or "|amk|" in current_context:
                     current_song = self._current_level_song_result()
                     if current_song:
                         self._dispatch_streamerbot_song_response(
@@ -111772,8 +112912,7 @@ class TrackerApp:
                             result=current_song,
                         )
                         self._set_streamerbot_control_status(
-                            "Posted the verified current-level song from the "
-                            "live level cache."
+                            "Posted the verified game music."
                         )
                         return
                 self._start_streamerbot_live_song_lookup(arguments)
@@ -111788,7 +112927,7 @@ class TrackerApp:
                 result=current_song,
             )
             self._set_streamerbot_control_status(
-                f'Posted the current level song for the "{required_scene}" scene.'
+                f'Posted the game music for the "{required_scene}" scene.'
             )
             return
 
@@ -113284,7 +114423,7 @@ class TrackerApp:
             pady=12,
             outer_pad=10,
         )
-        tk.Label(
+        summary = tk.Label(
             content,
             text=(
                 "Required and optional parts are shown separately. An optional tool that is not "
@@ -113298,7 +114437,9 @@ class TrackerApp:
             wraplength=self._ui_px(900),
             padx=16,
             pady=10,
-        ).pack(fill="x", padx=4, pady=(2, 10))
+        )
+        summary.pack(fill="x", padx=4, pady=(2, 10))
+        self._wrap_to_label_width(summary)
         rows = tk.Frame(content, bg=palette["window"])
         rows.pack(fill="both", expand=True, padx=4, pady=2)
 
@@ -113316,7 +114457,7 @@ class TrackerApp:
                 highlightthickness=1,
             )
             row.pack(fill="x", pady=(0, 5))
-            tk.Label(
+            status_label = tk.Label(
                 row,
                 text=status,
                 font=("Segoe UI", 10, "bold"),
@@ -113325,18 +114466,23 @@ class TrackerApp:
                 width=14,
                 padx=8,
                 pady=11,
-            ).pack(side="left", fill="y")
+            )
+            status_label.pack(side="left", fill="y")
+            self._wrap_to_label_width(status_label)
             text_area = tk.Frame(row, bg=row.cget("bg"))
             text_area.pack(side="left", fill="both", expand=True, padx=12, pady=7)
-            tk.Label(
+            title_label = tk.Label(
                 text_area,
                 text=title,
                 font=("Segoe UI", 11, "bold"),
                 fg=palette["text"],
                 bg=text_area.cget("bg"),
                 anchor="w",
-            ).pack(fill="x")
-            tk.Label(
+                justify="left",
+            )
+            title_label.pack(fill="x")
+            self._wrap_to_label_width(title_label)
+            detail_label = tk.Label(
                 text_area,
                 text=detail,
                 font=("Segoe UI", 9),
@@ -113344,7 +114490,9 @@ class TrackerApp:
                 bg=text_area.cget("bg"),
                 anchor="w",
                 justify="left",
-            ).pack(fill="x")
+            )
+            detail_label.pack(fill="x")
+            self._wrap_to_label_width(detail_label)
 
         actions = tk.Frame(content, bg=palette["window"])
         actions.pack(fill="x", padx=4, pady=(10, 2))
@@ -115795,6 +116943,11 @@ class TrackerApp:
         title_value = title_value or "Loading music…"
         subtitle_value = str(state.get("subtitle", "") or "").strip()
         details_value = str(state.get("details", "") or "").strip()
+        if state.get("verification_required"):
+            # Keep the prompt out of the song metadata sent to OBS.
+            title_value = "SMW Central needs verification"
+            subtitle_value = "Complete the check in the SMW Central window."
+            details_value = "Press Play to bring it back."
         elapsed = str(state.get("elapsed", "0:00") or "0:00")
         duration = str(state.get("duration", "0:00") or "0:00")
         try:
@@ -116541,6 +117694,19 @@ class TrackerApp:
             self._stop_smwcentral_webview_process()
             return
         native_state = self._read_smwcentral_spc_state()
+        if native_state.get("verification_required"):
+            # The site can wait for a person longer than the loading timeout.
+            # Only a live helper may extend it, never an abandoned state file.
+            updated = native_state.get("updated_at")
+            if isinstance(updated, (int, float)) and abs(time.time() - updated) < 5:
+                self.smwcentral_spc_launch_monotonic = time.monotonic()
+            if (not self.smwcentral_spc_preloaded
+                    and not self.smwcentral_spc_native_state.get("verification_required")):
+                self.smwcentral_spc_native_state.clear()
+                self._update_smwcentral_native_spc_player(native_state)
+        elif native_state and self.smwcentral_spc_native_state.pop("verification_required", False):
+            self.smwcentral_spc_launch_monotonic = time.monotonic()
+            self._update_smwcentral_native_spc_player(native_state)
         if (
             self.smwcentral_spc_preloaded
             and native_state.get("engine_ready")
@@ -116796,20 +117962,6 @@ class TrackerApp:
         except tk.TclError:
             pass
 
-    def _preload_smwcentral_radio_player(self) -> None:
-        """Warm the hidden SMW Central engine while the music page is open."""
-        process = self.smwcentral_webview_process
-        if process is not None and process.poll() is None:
-            return
-        self._open_smwcentral_webview(
-            urljoin(
-                SMW_CENTRAL_WEBSITE_URL,
-                "?p=section&s=smwmusic",
-            ),
-            mode="radio",
-            payload={"preload": True},
-        )
-
     def _open_smwcentral_radio(self) -> None:
         """Open SMW Central's continuously playing music view in the app."""
         radio_url = urljoin(
@@ -116833,7 +117985,7 @@ class TrackerApp:
 
     def _ensure_smwcentral_home_image_cache(
         self,
-    ) -> tuple[dict[str, bytes], dict[str, threading.Event], threading.Lock]:
+    ) -> tuple[dict[str, tuple[bytes, float]], dict[str, threading.Event], threading.Lock]:
         cache = getattr(self, "_smwc_home_asset_byte_cache", None)
         in_flight = getattr(self, "_smwc_home_asset_in_flight", None)
         cache_lock = getattr(self, "_smwc_home_asset_cache_lock", None)
@@ -116849,15 +118001,16 @@ class TrackerApp:
         return cache, in_flight, cache_lock
 
     def _load_smwcentral_home_image_bytes(self, safe_url: str) -> bytes:
-        """Download one preview once and share it across carousel renders."""
+        """Share public previews between the carousel, library and details window."""
         cache, in_flight, cache_lock = (
             self._ensure_smwcentral_home_image_cache()
         )
         fetch_event: threading.Event | None = None
         should_fetch = False
         with cache_lock:
-            if safe_url in cache:
-                return cache[safe_url]
+            cached, expires = cache.get(safe_url, (b"", 0))
+            if time.time() < expires:
+                return cached
             fetch_event = in_flight.get(safe_url)
             if fetch_event is None:
                 fetch_event = threading.Event()
@@ -116866,30 +118019,25 @@ class TrackerApp:
 
         if not should_fetch:
             fetch_event.wait(timeout=24)
-            with cache_lock:
-                return cache.get(safe_url, b"")
+            return getattr(fetch_event, "result", b"")
 
         image_bytes = b""
+        expires = 0
         try:
-            request = Request(
-                safe_url,
-                headers={"User-Agent": "SMW-Stream-Tracker/1.1"},
-            )
-            with urlopen(request, timeout=20) as response:
-                image_bytes = response.read(8 * 1024 * 1024 + 1)
-            if len(image_bytes) > 8 * 1024 * 1024:
-                image_bytes = b""
+            image_bytes, expires = smwc_public.fetch_preview(safe_url, APP_DATA_DIR, urlopen)
         except (OSError, HTTPError, URLError, ValueError):
             image_bytes = b""
         finally:
             with cache_lock:
-                if image_bytes:
-                    cache[safe_url] = image_bytes
-                    while len(cache) > 24:
+                cache.pop(safe_url, None)
+                if not image_bytes:
+                    expires = time.time() + 30  # don't loop on missing carousel previews
+                if expires:
+                    cache[safe_url] = image_bytes, expires
+                    while len(cache) > 24 or sum(len(item[0]) for item in cache.values()) > smwc_public.CACHE_LIMIT:
                         cache.pop(next(iter(cache)))
-                else:
-                    cache.pop(safe_url, None)
                 completed_event = in_flight.pop(safe_url, fetch_event)
+                completed_event.result = image_bytes
                 completed_event.set()
         return image_bytes
 
@@ -116897,7 +118045,7 @@ class TrackerApp:
         self,
         items: Iterable[dict[str, Any]],
     ) -> None:
-        """Warm carousel preview downloads before their rows rotate in."""
+        """Fetch only the next image shortly before the visible card rotates."""
         urls: list[str] = []
         for item in items:
             safe_url = _validated_smwcentral_asset_url(
@@ -117813,8 +118961,6 @@ class TrackerApp:
 
         latest_items = list(feed.get("latest_content", []))
         daily_items = list(feed.get("content_of_day", []))
-        self._prefetch_smwcentral_home_images(latest_items)
-        self._prefetch_smwcentral_home_images(daily_items)
 
         section(
             "Events",
@@ -117988,6 +119134,14 @@ class TrackerApp:
                     cancel_rotation()
                     if state["paused"] or len(items) <= 1 or not is_visible():
                         return
+                    generation = state["generation"]
+                    def warm_next():
+                        if (generation == state["generation"] and not state["paused"]
+                                and is_visible() and panel.winfo_viewable()):
+                            self._prefetch_smwcentral_home_images(
+                                [items[(state["index"] + 1) % len(items)]]
+                            )
+                    panel.after(max(1, SMWC_HOME_CAROUSEL_INTERVAL_MS - 1000), warm_next)
                     state["after"] = self.root.after(
                         SMWC_HOME_CAROUSEL_INTERVAL_MS,
                         lambda: show_item(int(state["index"]) + 1),
@@ -118231,8 +119385,6 @@ class TrackerApp:
 
         latest_items = list(feed.get("latest_content", []))
         daily_items = list(feed.get("content_of_day", []))
-        self._prefetch_smwcentral_home_images(latest_items)
-        self._prefetch_smwcentral_home_images(daily_items)
         section(
             "Events",
             list(feed.get("events", [])),
@@ -118303,6 +119455,9 @@ class TrackerApp:
         host: tk.Frame,
         status_var: tk.StringVar,
     ) -> None:
+        current = self.smwcentral_home_feed_process
+        if current is not None and current.poll() is None:
+            return
         self._stop_smwcentral_home_feed_process()
         status_var.set(
             self._translate_ui_text(
@@ -118523,6 +119678,10 @@ class TrackerApp:
                 content_host,
                 cached_feed,
             )
+            fresh = _recent_smwcentral_home_feed_time(cached_feed)
+            if fresh:
+                status_var.set(self._translate_ui_text("Updated {time}").format(time=fresh))
+                return  # The Refresh button still requests a new snapshot.
         else:
             tk.Label(
                 content_host,
@@ -120006,7 +121165,8 @@ class TrackerApp:
             STREAM_DESK["surface_alt"],
             STREAM_DESK["selected"],
             width=18,
-        ).pack(side="left")
+        ).grid(row=0, column=0, sticky="w")
+        actions.columnconfigure(0, weight=1)
         self._make_action_button(
             actions,
             "Save",
@@ -120014,7 +121174,7 @@ class TrackerApp:
             STREAM_DESK["green"],
             STREAM_DESK["green_dark"],
             width=10,
-        ).pack(side="right", padx=(8, 0))
+        ).grid(row=0, column=2, sticky="e", padx=(8, 0))
         self._make_action_button(
             actions,
             "Cancel",
@@ -120022,7 +121182,13 @@ class TrackerApp:
             STREAM_DESK["surface_alt"],
             STREAM_DESK["selected"],
             width=10,
-        ).pack(side="right")
+        ).grid(row=0, column=1, sticky="e")
+
+        self._stack_settings_rows(body, 740)
+        self._stack_settings_rows(actions, 460)
+        for panel in (body, capture_panel, preview):
+            for child in panel.winfo_children():
+                self._wrap_settings_text(child)
 
         dialog.protocol("WM_DELETE_WINDOW", close_dialog)
         author_entry.focus_set()
@@ -121151,29 +122317,7 @@ class TrackerApp:
                             0,
                             int(available),
                         )
-                    self.catalog_new_hacks_var.set(
-                        self._catalog_freshness_status_text()
-                    )
-                    try:
-                        has_new_hacks = (
-                            (
-                                waiting_available is not None
-                                and waiting_available > 0
-                            )
-                            or (
-                                available is not None
-                                and int(available) > 0
-                            )
-                        )
-                        self.catalog_new_hacks_label.configure(
-                            fg=(
-                                THEME["bad"]
-                                if has_new_hacks
-                                else THEME["good"]
-                            )
-                        )
-                    except tk.TclError:
-                        pass
+                    self._refresh_catalog_freshness_label()
                     self._refresh_catalog_notification_badges()
                     self.catalog_freshness_thread = None
 
@@ -122139,6 +123283,11 @@ class TrackerApp:
         if getattr(self, "shutdown_in_progress", False):
             return
         self.shutdown_in_progress = True
+        if getattr(self, "live_music", None) is not None:
+            self.live_music.close()
+        screenshot_pool = getattr(self, "_hack_screenshot_pool", None)
+        if screenshot_pool is not None:
+            screenshot_pool.shutdown(wait=False, cancel_futures=True)
         self._dismiss_main_hack_selector_popup()
         self.catalog_freshness_cancel_event.set()
         self.automatic_catalog_refresh_cancel_event.set()
@@ -122148,6 +123297,8 @@ class TrackerApp:
             "mister_sram_save_after_id",
             "mister_sram_periodic_after_id",
             "music_index_countdown_after_id",
+            "music_index_poll_after_id",
+            "music_index_next_check_after_id",
         ):
             after_id = getattr(self, after_attribute, None)
             if after_id is None:
@@ -122424,6 +123575,18 @@ def _smwcentral_home_item_is_music(value: object) -> bool:
         if link_url and "s=smwmusic" in link_url.casefold():
             return True
     return False
+
+
+def _recent_smwcentral_home_feed_time(feed: dict[str, Any]) -> str:
+    if not any(feed.get(key) for key in ("news", "events", "latest_content", "content_of_day")):
+        return ""
+    try:
+        stamp = datetime.fromisoformat(str(feed.get("fetched_at", "")).replace("Z", "+00:00"))
+        if 0 <= time.time() - stamp.timestamp() < 300:
+            return stamp.astimezone().strftime("%b %d, %Y %I:%M %p")
+    except (ValueError, OverflowError, OSError):
+        pass
+    return ""
 
 
 def _read_smwcentral_home_feed_cache() -> dict[str, Any]:
@@ -122741,19 +123904,27 @@ def _smwcentral_login_state_javascript() -> str:
 
 
 def _smwcentral_radio_javascript() -> str:
-    """Switch the SMW music section to its official Radio view once ready."""
+    """Request Radio once per page, retrying only unacknowledged clicks."""
     return r"""
 (() => {
-    const activeRadioPlayer = () => Boolean(
-        document.body?.classList?.contains('spc-radio-enabled') &&
-        document.querySelector(
+    // The WebView watchdog runs this repeatedly. Keep the budget on the page
+    // so reinjection cannot start a new timer or interrupt a track change.
+    if (window.__smwTrackerRadioActivated) return true;
+    const now = performance.now();
+    const request = window.__smwTrackerRadioRequest ??= {
+        deadline: now + 30000, nextClick: now, clicks: 0
+    };
+    // Radio can be enabled several seconds before the player is shown.
+    if (document.body?.classList?.contains('spc-radio-enabled') ||
+        (request.clicks && document.querySelector(
             '#spc-player-interface.shown, .spc-player.shown'
-        )
-    );
-    if (window.__smwTrackerRadioActivated && activeRadioPlayer()) return true;
-    window.__smwTrackerRadioActivated = false;
-    if (window.__smwTrackerRadioTimer) return true;
-    let attempts = 0;
+        ))) {
+        window.__smwTrackerRadioActivated = true;
+        return true;
+    }
+    if (now >= request.deadline || request.clicks >= 3 || now < request.nextClick) {
+        return false;
+    }
     const isVisible = (element) => {
         if (!element) return false;
         const rect = element.getBoundingClientRect();
@@ -122761,18 +123932,11 @@ def _smwcentral_radio_javascript() -> str:
         return rect.width > 0 && rect.height > 0 &&
             style.display !== 'none' && style.visibility !== 'hidden';
     };
-    const activate = () => {
-        attempts += 1;
-        if (activeRadioPlayer()) {
-            window.__smwTrackerRadioActivated = true;
-            window.clearInterval(window.__smwTrackerRadioTimer);
-            window.__smwTrackerRadioTimer = null;
-            return true;
-        }
-        const officialButtons = Array.from(
-            document.querySelectorAll('[data-spc-radio="enable-button"]')
-        );
-        const fallbackButtons = Array.from(
+    let candidates = Array.from(
+        document.querySelectorAll('[data-spc-radio="enable-button"]')
+    );
+    if (!candidates.length) {
+        candidates = Array.from(
             document.querySelectorAll(
                 'a, button, input[type="button"], [role="button"]'
             )
@@ -122781,32 +123945,26 @@ def _smwcentral_radio_javascript() -> str:
                 element.textContent || element.value ||
                 element.getAttribute('aria-label') || element.title || ''
             ).trim();
-            return /(^|\s)radio(\s|$)/i.test(label);
+            return /(^|\s)radio(\s|$)/i.test(label) &&
+                !/\b(stop|disable|close|turn off)\b/i.test(label);
         });
-        const candidates = [...officialButtons, ...fallbackButtons];
-        const radio = candidates.find(isVisible) || candidates[0];
-        if (!radio) {
-            if (attempts >= 120) {
-                window.clearInterval(window.__smwTrackerRadioTimer);
-                window.__smwTrackerRadioTimer = null;
-            }
-            return false;
-        }
-        try {
-            radio.click();
-        } catch (_error) {
-            radio.dispatchEvent(new MouseEvent('click', {
-                bubbles: true,
-                cancelable: true,
-                view: window
-            }));
-        }
-        return false;
-    };
-    if (!activate()) {
-        window.__smwTrackerRadioTimer = window.setInterval(activate, 250);
     }
-    return true;
+    const radio = candidates.find(isVisible) || candidates[0];
+    if (!radio || radio.disabled || radio.getAttribute?.('aria-disabled') === 'true') {
+        return false;
+    }
+    // An early click can precede the site's event handler. Leave time for a
+    // slow first load before trying again, then back off for the last retry.
+    request.clicks += 1;
+    request.nextClick = now + (request.clicks === 1 ? 6000 : 14000);
+    if (typeof radio.click === 'function') {
+        radio.click();
+    } else {
+        radio.dispatchEvent(new MouseEvent('click', {
+            bubbles: true, cancelable: true, view: window
+        }));
+    }
+    return false;
 })()
 """
 
@@ -123084,6 +124242,33 @@ def _smwcentral_prefill_javascript(
 """
 
 
+# The two UI implementations can be polling the same page concurrently.
+# Do not relaunch a pending preview when the fallback installs or the
+# currently playing song temporarily loses its metadata.
+_SPC_PREVIEW_REQUEST = r"""
+    const requestPreview = (preview, loaded) => {
+        if (!launchPreview) return;
+        const state = window.__smwTrackerPreview ??= {
+            clicks: 0, next: 0, previewLaunched: false
+        };
+        if (loaded) state.previewLaunched = true;
+        if (state.previewLaunched || !preview || preview.disabled ||
+            preview.getAttribute?.('aria-disabled') === 'true' ||
+            preview.getAttribute?.('aria-busy') === 'true') return;
+        const now = performance.now();
+        if (state.clicks >= 3 || now < state.next) return;
+        state.clicks += 1;
+        state.next = now + (state.clicks === 1 ? 6000 : 14000);
+        try {
+            if (typeof preview.click === 'function') preview.click();
+            else preview.dispatchEvent(new window.MouseEvent('click', {
+                bubbles: true, cancelable: true, view: window,
+            }));
+        } catch (_ignored) {}
+    };
+"""
+
+
 def _smwcentral_spc_player_javascript(
     language: object = "en",
     background_color: object = "#0F1B2D",
@@ -123314,9 +124499,7 @@ def _smwcentral_spc_player_javascript(
     document.body.appendChild(status);
 
     let attempts = 0;
-    let previewLaunched = false;
-    let previewAttempts = 0;
-    let lastPreviewAttempt = 0;
+""" + _SPC_PREVIEW_REQUEST + r"""
     const prepare = () => {
         attempts += 1;
         const playerContainer = document.getElementById('spc-player-container');
@@ -123333,24 +124516,7 @@ def _smwcentral_spc_player_javascript(
             trackTitle && trackTitle !== 'Song Title' &&
             trackDuration && trackDuration !== '0:00'
         );
-        if (previewLoaded) previewLaunched = true;
-        const now = Date.now();
-        if (
-            launchPreview && preview && !previewLoaded &&
-            previewAttempts < 30 && now - lastPreviewAttempt >= 900
-        ) {
-            previewAttempts += 1;
-            lastPreviewAttempt = now;
-            try {
-                preview.dispatchEvent(new window.MouseEvent('click', {
-                    bubbles: true,
-                    cancelable: true,
-                    view: window,
-                }));
-            } catch (_error) {
-                try { preview.click(); } catch (_ignored) {}
-            }
-        }
+        requestPreview(preview, previewLoaded);
         const radioReady = launchPreview || (
             document.body.classList.contains('spc-radio-enabled') &&
             playerInterface && playerInterface.classList.contains('shown')
@@ -124204,9 +125370,7 @@ def _smwcentral_custom_spc_player_javascript(
         return pieces.reduce((total, part) => total * 60 + part, 0);
     };
     let draggingSeek = false;
-    let launched = false;
-    let launchAttempts = 0;
-    let lastLaunchAttempt = 0;
+""" + _SPC_PREVIEW_REQUEST + r"""
     let attempts = 0;
     let lastGoodTitle = '';
 
@@ -124228,34 +125392,11 @@ def _smwcentral_custom_spc_player_javascript(
         const elapsedValue = engineElement('.track-time-elapsed')?.textContent?.trim() || '0:00';
         const durationValue = engineElement('.track-duration')?.textContent?.trim() || '0:00';
         const trackLoaded = Boolean(currentTitle) && timeSeconds(durationValue) > 0;
-        if (trackLoaded) launched = true;
-        // SMW Central can draw the detail page before its SPC click handler
-        // has attached. A one-shot click at that moment is lost and leaves
-        // the player at 0:00. Retry until real metadata proves it loaded.
-        const now = Date.now();
-        if (
-            launchPreview && !trackLoaded && launchAttempts < 30 &&
-            now - lastLaunchAttempt >= 900
-        ) {
-            const preview = document.querySelector(
+        if (launchPreview) {
+            requestPreview(document.querySelector(
                 '#file-preview-button[data-spc], '
                 + '[data-spc="section"][data-spc-file]'
-            );
-            if (preview) {
-                launchAttempts += 1;
-                lastLaunchAttempt = now;
-                try {
-                    preview.click();
-                } catch (_error) {
-                    try {
-                        preview.dispatchEvent(new MouseEvent('click', {
-                            bubbles: true,
-                            cancelable: true,
-                            view: window,
-                        }));
-                    } catch (_dispatchError) {}
-                }
-            }
+            ), trackLoaded);
         }
         if (currentTitle && currentTitle !== text.loading) {
             lastGoodTitle = currentTitle;
@@ -125895,6 +127036,21 @@ def _embed_windows_webview_window(
         return False
 
 
+def _smwcentral_verification_javascript() -> str:
+    """Detect the official verification page without reading or answering its question."""
+    return r"""
+(() => {
+    if (location.protocol !== 'https:' ||
+        !['smwcentral.net', 'www.smwcentral.net'].includes(location.hostname)) return false;
+    if (document.querySelector('#spc-player-interface, [data-spc-radio="enable-button"]')) return false;
+    const heading = document.querySelector('h1, h2')?.textContent || document.title;
+    return /security verification|human verification/i.test(heading) ||
+        (document.forms.length > 0 && /verify (?:you are|you're) human/i.test(
+            document.body?.innerText?.slice(0, 900) || ''));
+})()
+"""
+
+
 def _run_smwcentral_webview(
     target_url: str,
     language: str = "en",
@@ -126055,15 +127211,22 @@ def _run_smwcentral_webview(
             # can continue using pywebview's native transparency support.
             if not IS_WINDOWS:
                 window_options["transparent"] = True
+            if native_panel_requested:
+                # Tk draws playback. The same WebView and its cookies are
+                # needed for a site verification, so give it a normal window
+                # with a Close button for the rare time it must be visible.
+                window_options.update(width=720, height=530, min_size=(380, 280),
+                                      x=None, y=None, resizable=True, frameless=False,
+                                      on_top=False, shadow=True, focus=True)
         window = webview.create_window(
-            _smwcentral_window_title(language, normalized_mode),
+            "SMW Central — Verification" if native_panel_requested else _smwcentral_window_title(language, normalized_mode),
             safe_url,
             **window_options,
         )
         if spc_api is not None:
             spc_api._window = window
 
-        if normalized_mode in {"spc_player", "radio"} and IS_WINDOWS:
+        if normalized_mode in {"spc_player", "radio"} and IS_WINDOWS and not native_panel_requested:
             if spc_api is not None and spc_api.is_embedded:
                 # The tracker-owned loading placeholder stays visible until
                 # the official controls report ready. reveal_player then
@@ -126085,6 +127248,7 @@ def _run_smwcentral_webview(
                 window.events.shown += configure_native_spc_player
 
         player_watchdog_stop = threading.Event()
+        player_page_loaded = threading.Event()
         player_watchdog_started = False
         player_revealed = False
 
@@ -126163,15 +127327,15 @@ def _run_smwcentral_webview(
             normalized_mode == "radio" and not preload_requested
         )
 
-        def sync_native_player_bridge() -> None:
-            """Exchange playback state and controls with the parent Tk UI."""
+        def read_native_command(verifying: bool) -> str:
+            """Accept Play on a preloaded page, including while the site awaits verification."""
             nonlocal last_native_command_id, radio_activation_requested
             if (
                 not native_panel_requested
                 or player_state_path is None
                 or player_command_path is None
             ):
-                return
+                return ""
             if player_command_path.is_file():
                 try:
                     command = json.loads(
@@ -126182,19 +127346,22 @@ def _run_smwcentral_webview(
                 if isinstance(command, dict):
                     command_id = str(command.get("id", "") or "")
                     if command_id and command_id != last_native_command_id:
-                        if command.get("action") == "start_radio":
+                        action = command.get("action")
+                        if action == "start_radio":
                             radio_activation_requested = True
-                            window.evaluate_js(
-                                _smwcentral_radio_javascript()
-                            )
-                        else:
+                        elif not verifying:
                             window.evaluate_js(
                                 _smwcentral_native_spc_command_javascript(command)
                             )
                         last_native_command_id = command_id
-            state = window.evaluate_js(
-                _smwcentral_native_spc_state_javascript()
-            )
+                        return action
+            return ""
+
+        def sync_native_player_bridge(*, verifying: bool = False) -> None:
+            if not native_panel_requested:
+                return
+            state = ({"verification_required": True, "ready": False} if verifying else
+                     window.evaluate_js(_smwcentral_native_spc_state_javascript()))
             if isinstance(state, str):
                 try:
                     state = json.loads(state)
@@ -126242,6 +127409,7 @@ def _run_smwcentral_webview(
         ) -> None:
             """Restore the custom shell after site navigation or DOM rebuilds."""
             nonlocal player_watchdog_started
+            player_page_loaded.set()
             if player_watchdog_started:
                 return
             player_watchdog_started = True
@@ -126249,11 +127417,46 @@ def _run_smwcentral_webview(
             def worker() -> None:
                 readiness_attempts = 0
                 fallback_active = False
+                verification_visible = False
+                verifying = False
+                check_page = True
+                bridge_errors = 0
                 while not player_watchdog_stop.wait(0.18):
                     try:
+                        if player_page_loaded.is_set():
+                            player_page_loaded.clear()
+                            readiness_attempts = 0
+                            fallback_active = False
+                            verification_visible = False
+                            check_page = True
+                        if native_panel_requested and (check_page or verifying):
+                            gate = window.evaluate_js(_smwcentral_verification_javascript())
+                            if not isinstance(gate, bool):
+                                continue
+                            verifying = gate
+                            check_page = False
+                        action = read_native_command(verifying)
                         activate_now = bool(
                             activate_radio or radio_activation_requested
                         )
+                        if verifying:
+                            # Never inject a player into the site's form. A
+                            # background preload must not interrupt gameplay.
+                            if normalized_mode != "radio" or activate_now:
+                                if not verification_visible or action in ("start_radio", "play", "toggle"):
+                                    if verification_visible:
+                                        window.restore()
+                                    window.show()
+                                    verification_visible = True
+                            sync_native_player_bridge(verifying=True)
+                            continue
+                        if verification_visible:
+                            conceal_player_page()
+                            verification_visible = False
+                        if normalized_mode == "radio" and not activate_now:
+                            # No track is expected before the user presses Play.
+                            sync_native_player_bridge()
+                            continue
                         if fallback_active and fallback_script:
                             if activate_now:
                                 window.evaluate_js(
@@ -126280,8 +127483,10 @@ def _run_smwcentral_webview(
                         if readiness_attempts == 16:
                             append_error_log(
                                 "SMW Central SPC controls did not become ready",
-                                f"{type(error).__name__}: {error}",
+                                type(error).__name__,
                             )
+                        if verifying or (native_panel_requested and check_page):
+                            continue
                     # SMW Central occasionally changes the structure around
                     # its official player controls. After a short grace
                     # period, keep the same site audio engine but render the
@@ -126291,10 +127496,11 @@ def _run_smwcentral_webview(
                         fallback_active = True
                     try:
                         sync_native_player_bridge()
-                    except Exception:
-                        # The page can be between navigations for a few ticks.
-                        # The next watchdog pass will refresh the native panel.
-                        pass
+                        bridge_errors = 0
+                    except Exception as error:
+                        bridge_errors += 1
+                        if bridge_errors == 16:
+                            append_error_log("SMW Central SPC state unavailable", type(error).__name__)
 
             threading.Thread(
                 target=worker,
@@ -126323,8 +127529,6 @@ def _run_smwcentral_webview(
                             False,
                         )
                     )
-                    if install_player_layer(player_script):
-                        reveal_player()
                     start_player_watchdog(
                         player_script,
                         fallback_script=fallback_script,
@@ -126345,11 +127549,6 @@ def _run_smwcentral_webview(
                             True,
                         )
                     )
-                    if install_player_layer(
-                        player_script,
-                        activate_radio=not preload_requested,
-                    ):
-                        reveal_player()
                     start_player_watchdog(
                         player_script,
                         activate_radio=not preload_requested,

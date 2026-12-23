@@ -1,3 +1,6 @@
+import { handleLive, pruneLive } from "./live.js";
+import { attachGameReceipt, handleGameSongs, pruneGameReceipts } from "./game-songs.js";
+
 import { refreshStatus, requestRefresh, updateRefresh } from "./music-refresh.js";
 
 const API_SCHEMA_VERSION = 1;
@@ -794,9 +797,13 @@ async function handleMusicMatch(request, env) {
     row.fingerprint = fingerprint;
   }
   const scored = scoreReferenceTracks(query, trackRows, candidateOffsets);
+  const matches = responseMatches(scored, requestedLimit);
+  if (document.want_game_receipt === true && matches.length) {
+    await attachGameReceipt(env.DB, matches[0]);
+  }
   return jsonResponse({
     ok: true,
-    matches: responseMatches(scored, requestedLimit),
+    matches,
     strategy: "time-aligned-landmarks",
     raw_audio_collected: false,
   });
@@ -1054,12 +1061,22 @@ async function handleAdminRevoke(request, env) {
 }
 
 export default {
+  async scheduled(_event, env) {
+    if (env.TWITCH_CLIENT_ID) await pruneLive(env.DB);
+    await pruneGameReceipts(env.DB);
+  },
   async fetch(request, env) {
     if (request.method === "OPTIONS") {
       return new Response(null, { status: 204, headers: jsonHeaders });
     }
     const url = new URL(request.url);
     try {
+      if (url.pathname.startsWith("/v1/game-music/")) {
+        return await handleGameSongs(request, url, env, jsonResponse);
+      }
+      if (url.pathname.startsWith("/v1/live/")) {
+        return await handleLive(request, url, env, jsonResponse);
+      }
       if (request.method === "GET" && url.pathname === "/v1/health") {
         return jsonResponse({ ok: true, schema_version: API_SCHEMA_VERSION });
       }

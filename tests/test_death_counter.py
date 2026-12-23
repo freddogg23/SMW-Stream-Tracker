@@ -534,6 +534,24 @@ class DeathCounterTests(unittest.TestCase):
         self.assertEqual(worker.level_death_count, 2)
         self.assertEqual(worker.death_count, 2)
 
+    def test_reconciled_rapid_retry_preserves_one_clean_gameplay_sample(self):
+        worker = self.make_worker()
+        worker.select_save_slot(0)
+        play = self.make_state(self.tracker.LEVEL_MODE) | {
+            "player_lives": 5,
+            "sprite_lock": 0,
+        }
+        death = dict(play, player_state=0x09, sprite_lock=1)
+        loading = dict(play, mode=0x0F)
+        frames = (play, play, death, death, loading, death, death, play, death, death)
+        expected_deaths = (0, 0, 0, 1, 1, 1, 1, 1, 1, 2)
+
+        for index, (frame, expected) in enumerate(zip(frames, expected_deaths)):
+            state = worker.stabilize_live_state(frame)
+            if state is not None:
+                worker.update_timers_from_state(state, delta=0.1, now=10 + index / 10)
+            self.assertEqual(worker.death_count, expected, f"frame {index}")
+
     def test_lives_change_on_death_to_overworld_is_counted(self):
         worker = self.make_worker()
         worker.select_save_slot(0)
@@ -769,6 +787,36 @@ class DeathCounterTests(unittest.TestCase):
                 intentional_transition_pending=False,
             )
         )
+
+    def test_confirmed_retry_without_animation_reuses_music_and_preserves_death_count(self):
+        for lives in (4, 5):
+            with self.subTest(lives=lives):
+                w = self.make_worker()
+                w.select_save_slot(0)
+                w.amk_tracking_enabled = True
+                w.original_music_map = bytes([1])
+                w.amk_song_slots = frozenset({1, 2})
+                w.streamerbot_level_session_id = "active"
+                level = self.tracker.LEVEL_MODE
+
+                def sample(mode, song, remaining):
+                    state = self.make_state(mode) | {"music_track": song, "player_lives": remaining}
+                    w._poll_amk_slot(state, "Test")
+                    w.update_timers_from_state(state, delta=0.1, now=30.0)
+
+                for _ in range(4):
+                    sample(level, 1, 5)
+                self.assertEqual(w.current_amk_identity, (1, 1, 1))
+                deaths = w.death_count
+                if lives == 4:
+                    sample(level, 2, 4)
+                sample(0x10, 2, lives)
+                for _ in range(4):
+                    sample(level, 2, lives)
+                    self.assertNotEqual(w.current_amk_slot, 2)
+                self.assertEqual(w.current_amk_identity, (1, 1, 1))
+                self.assertEqual(w.death_count, deaths + 1)
+                self.assertFalse(w.amk_respawning)
 
     def test_instant_retry_loading_cycle_counts_without_life_drop(self):
         worker = self.make_worker()

@@ -5111,6 +5111,85 @@ static void setup_wheels()
 	}
 }
 
+struct smw_sram_pending_save
+{
+	char request[33];
+	char session[33];
+	uint32_t last_write;
+	unsigned long pulse_end;
+	unsigned long write_end;
+	unsigned long quiet_end;
+};
+
+static smw_sram_pending_save smw_sram_pending = {};
+
+static void smw_sram_reply(const char *request, const char *session, const char *result)
+{
+	char path[96], staged[100];
+	snprintf(path, sizeof(path), "/tmp/smw_sram_save_ack_%s", request);
+	snprintf(staged, sizeof(staged), "%s.tmp", path);
+	FILE *ack = fopen(staged, "w");
+	if (!ack) return;
+	const int written = fprintf(ack, "%s %s %s\n", request, session, result);
+	const int closed = fclose(ack);
+	if (written < 0 || closed || rename(staged, path)) unlink(staged);
+}
+
+static void smw_sram_begin_save(const char *args)
+{
+	const char *hex = "0123456789abcdef";
+	if (strlen(args) != 65 || args[32] != ' ' ||
+		strspn(args, hex) != 32 || strspn(args + 33, hex) != 32) return;
+	char request[33] = {};
+	memcpy(request, args, 32);
+	const char *session = args + 33;
+	if (strcmp(session, user_io_smw_sram_session()))
+		smw_sram_reply(request, session, "rom-changed");
+	else if (smw_sram_pending.request[0])
+		smw_sram_reply(request, session, "busy");
+	else
+	{
+		strcpy(smw_sram_pending.request, request);
+		strcpy(smw_sram_pending.session, session);
+		smw_sram_pending.last_write = user_io_smw_sram_write_generation();
+		smw_sram_pending.pulse_end = GetTimer(20);
+		smw_sram_pending.write_end = GetTimer(4000);
+		smw_sram_pending.quiet_end = 0;
+		user_io_status_set("[13]", 1);
+	}
+}
+
+static void smw_sram_poll_save()
+{
+	if (!smw_sram_pending.request[0]) return;
+	const char *result = nullptr;
+	if (strcmp(smw_sram_pending.session, user_io_smw_sram_session()))
+		result = "rom-changed";
+	else
+	{
+		if (smw_sram_pending.pulse_end && CheckTimer(smw_sram_pending.pulse_end))
+		{
+			user_io_status_set("[13]", 0);
+			smw_sram_pending.pulse_end = 0;
+		}
+		uint32_t written = user_io_smw_sram_write_generation();
+		if (written != smw_sram_pending.last_write)
+		{
+			smw_sram_pending.last_write = written;
+			smw_sram_pending.quiet_end = GetTimer(200);
+		}
+		if (smw_sram_pending.quiet_end && CheckTimer(smw_sram_pending.quiet_end))
+			result = "saved";
+		else if (CheckTimer(smw_sram_pending.write_end))
+			result = "no-write";
+	}
+	if (result)
+	{
+		smw_sram_reply(smw_sram_pending.request, smw_sram_pending.session, result);
+		smw_sram_pending = {};
+	}
+}
+
 int input_test(int getchar)
 {
 	PROFILE_FUNCTION();
@@ -6264,66 +6343,8 @@ int input_test(int getchar)
 						else if (!strcmp(cmd + 7, "unmute")) set_volume(0x80);
 						else if (cmd[7] >= '0' && cmd[7] <= '7') set_volume(0x40 - 0x30 + cmd[7]);
 					}
-					else if (!strcmp(cmd, "smw_sram_save"))
-					{
-						const char *result = "not-snes\n";
-						// The stock SNES core already exposes its safe Backup RAM
-						// writer on status bit 13.  Pulse that same command for the
-						// tracker without opening the OSD; the core keeps ownership of
-						// the mounted save image and its normal block-transfer logic.
-						if (is_snes())
-						{
-							uint32_t generation = user_io_smw_sram_write_generation();
-							uint32_t observed_generation = generation;
-							int stable_polls = 0;
-							int write_seen = 0;
-							user_io_status_set("[13]", 1);
-							usleep(20000);
-							user_io_status_set("[13]", 0);
-
-							// The core sends the mounted save image back one block at a time.
-							// Wait for real disk writes and for the stream to settle before
-							// acknowledging the tracker. This turns the old fire-and-forget
-							// response into a verified background save.
-							for (int poll = 0; poll < 200; poll++)
-							{
-								usleep(20000);
-								uint32_t current_generation = user_io_smw_sram_write_generation();
-								if (current_generation != observed_generation)
-								{
-									write_seen = 1;
-									stable_polls = 0;
-									observed_generation = current_generation;
-								}
-								else if (write_seen && ++stable_polls >= 10)
-								{
-									break;
-								}
-							}
-
-							if (write_seen && observed_generation != generation)
-							{
-								sync();
-								printf("SMW SRAM save: Backup RAM flush verified\n");
-								result = "saved\n";
-							}
-							else
-							{
-								printf("SMW SRAM save: core produced no save writes\n");
-								result = "no-write\n";
-							}
-						}
-						else
-						{
-							printf("SMW SRAM save: ignored outside the SNES core\n");
-						}
-						FILE *ack = fopen("/tmp/smw_sram_save_ack", "w");
-						if (ack)
-						{
-							fputs(result, ack);
-							fclose(ack);
-						}
-					}
+					else if (!strncmp(cmd, "smw_sram_save_v2 ", 17))
+						smw_sram_begin_save(cmd + 17);
 				}
 			}
 
@@ -6392,6 +6413,7 @@ int input_poll(int getchar)
 	add_frame_callback(key_update_frames_held_cb);
 
 
+	smw_sram_poll_save();
 	int ret = input_test(getchar);
 	if (getchar) return ret;
 

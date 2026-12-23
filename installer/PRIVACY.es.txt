@@ -42,3 +42,44 @@ recuperación y registros de errores se guardan localmente. Copiar diagnósticos
 oculta nombres de usuario, nombres de ROM y rutas personales.
 
 SMW Stream Tracker nunca incluye, descarga ni sube una ROM base comercial.
+
+La aplicación descarga un índice de huellas musicales y lo compara con la
+ROM en tu equipo.
+
+La opción de compartir en Twitch está desactivada por defecto. Si la
+activas e inicias sesión, la aplicación recuerda tu elección. Al cerrar
+la aplicación, dejas de compartir. Al volver a abrirla, se reanuda el uso
+compartido automáticamente si el inicio de sesión guardado sigue vigente.
+Desmarca la casilla para dejar de compartir y mantener la opción desactivada
+sin perder los datos de inicio de sesión guardados.
+
+Para recordar tu inicio de sesión en Twitch, la aplicación guarda un token
+de actualización en el Administrador de credenciales de Windows para tu
+cuenta de usuario en este equipo. Cada vez que empiezas a compartir,
+la aplicación envía un token de acceso temporal al servicio para que lo
+valide con Twitch. Nunca guarda ese token en el archivo de configuración.
+«Forget Twitch Login» desactiva la opción de compartir, impide que se
+reanude automáticamente y elimina de este equipo los datos de inicio de
+sesión guardados.
+
+Mientras compartes, quien conozca tu canal podrá ver el hack, la huella
+corta de la ROM, el nivel, la sala, el número de pista y la canción aunque
+no estés en directo. Al consultar un canal se envían su nombre
+y el retraso elegido. El historial breve se borra al dejar de compartir. Si se
+pierde la conexión, los datos dejan de mostrarse a los 55 segundos.
+
+Si el tracker no reconoce una canción del juego, consulta en línea el hash
+de la secuencia musical en el servicio de la comunidad, incluso cuando no
+compartes resultados.
+
+«Share new game matches» está activado por defecto. Se conserva tu elección
+guardada. Puedes desactivarlo en «Game Music & Twitch» sin cambiar los
+aportes manuales a Resultados de canciones de la comunidad ni el uso
+compartido en Twitch. Si está activo, el servicio recibe una prueba de la
+coincidencia verificada, el hash de la canción, el ID de la pista en el
+catálogo y un identificador seudónimo por canción. Ni la consulta ni el
+envío de resultados incluyen tu ROM, grabaciones o datos del canal.
+
+Si la escucha automática no identifica una muestra, hace una breve pausa
+y vuelve a intentarlo mientras siga sonando la misma música del juego.
+«Dejar de escuchar» cancela los reintentos para la canción actual.

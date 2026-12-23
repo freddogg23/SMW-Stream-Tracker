@@ -1,0 +1,256 @@
+SMW STREAM TRACKER
+Game music and Twitch sharing | Windows v2.3.0 | Community game matches
+================================================================
+
+GETTING STARTED
+
+Install SMWStreamTracker_Setup_2.3.0.exe or use the updater if you already
+have SMW Stream Tracker installed. You can also run SMWStreamTracker.exe
+directly. Close other copies first because they share the same settings.
+
+Open Music Identifier & Radio > Game Music & Twitch. You can also open
+the same window in Settings > Streamer.bot. Both entry points work
+independently of Streamer.bot.
+
+PLAY SMW CENTRAL RADIO
+
+Opening Music Identifier does not load the radio website. Click Play SMW
+Central Radio to start it. The first track may take a moment. If the
+site asks for verification, complete the check in the SMW Central window.
+The tracker will return to the player automatically. If you minimize the
+verification window, press Play on the player to bring the window back.
+Twitch authorization is separate and is optional for radio playback.
+
+SET YOUR GAME AUDIO ONCE
+
+In Music Identifier & Radio, select the emulator under Application audio,
+or your MiSTer capture device under Capture card / audio input. Pick a
+source that carries game audio only. Click Use for Game Audio. This also
+sets the source for song rewards. If you previously set one, it carries
+over. Your usual browser selection can still be used for manual searches.
+
+Leave Listen automatically for unknown songs checked under Game Music &
+Twitch. When the tracker sees an unknown music slot in a supported ROM,
+it samples the saved game source. If the result is inconclusive, it pauses
+briefly and tries again while the same game music plays. Stop Listening
+cancels retries for the current song. To stop all automatic listening,
+uncheck Listen automatically for unknown songs. You can return to the
+dashboard while the tracker listens.
+
+Audio searches use a compact fingerprint. The app removes the temporary
+recording and saves strong matches on this PC by exact ROM
+revision and slot. A later ROM match takes priority. Changing games,
+rooms or sources while listening discards the unfinished association.
+
+Use Forget Match under My game to remove an incorrect saved result, or
+Wrong Match on the identifier page. To sample again in the same level,
+choose your game source and click Identify What's Playing. A recording
+from another application cannot teach the tracker a game song.
+
+SHARE NEW GAME MATCHES
+
+Share new game matches is on by default. The tracker keeps your saved
+choice, including a previous decision to turn it off. To stop sending new
+matches, open Music Identifier & Radio > Game Music & Twitch and uncheck
+Share new game matches under My game. This leaves automatic listening,
+manual Community Song Results and Twitch sharing unchanged. You can still
+receive community results. No Twitch account is required.
+
+For unidentified AddmusicK music on the title screen, map or in a level,
+the tracker checks a fingerprint of the full song sequence before listening.
+Everyone can receive a Community match, even without a game audio source.
+Two installations must independently match the same track, with at least
+two thirds agreement. One PC counts once per song, even across hacks.
+The number assigned to the song in a level is never used on its own.
+
+When sharing is enabled, new strong game matches send the sequence
+fingerprint, catalog track ID, a one-time confirmation and a per-song tag.
+The service receives no ROM file, recording, game title, path or Twitch
+account for this feature. Old saved matches are not submitted retroactively.
+My game shows the latest sharing status. If delivery fails after retries,
+your match stays on this PC. Forget Match withdraws your contribution.
+Ignore Match hides a community answer on your PC. Neither action changes
+someone else's vote. A verified ROM match always has priority.
+
+The tracker loads the online sequence index automatically. You need an
+internet connection. The shared catalog checks SMW Central daily. A manual
+request can trigger an earlier shared check after a six-hour cooldown.
+If a song is missing, you can still use Identify What's Playing.
+
+The Twitch app is already registered. Sign in with your own Twitch account
+to share. Viewing a channel does not require a Twitch sign-in.
+
+
+USING GAME MUSIC AND TWITCH
+
+1. Play a hack
+   Select the matching local ROM in Game Library. Use the same revision and
+   filename on your PC and console. Connect the tracker and enter a level.
+   My game shows the title and a link for matched SMW Central submissions.
+   Original SMW tracks show the title and composer without a download link.
+   Level, room and music numbers are hexadecimal game IDs, not exit counts.
+
+   The tracker checks the music after a pipe, door or area load, even if
+   the room number stays the same. It waits for gameplay to resume and
+   confirms the music slot twice. You can keep playing during the check.
+   When Mario dies, automatic listening pauses through the death jingle.
+   Respawning in the same room or at a known checkpoint reuses that
+   room's song. If the song is still unknown, listening can resume once
+   gameplay settles. The goal tape or orb clears the level song.
+
+   Look for Title screen during the title demo and file selection, and
+   Overworld on the map. Unknown tracks show a music number in My game.
+   The map has its own music. A death retry can restore the room's song
+   from the same level session. A new area still gets a fresh check.
+
+   For AddmusicK, the tracker compares the full song first. It can also
+   recognize volume changes, one-time cues and some arrangements with
+   different loop settings or mixing. A long multi-channel melody can
+   still match after octave changes if every channel's pitch classes
+   agree in order. Ambiguous submissions are left unidentified.
+   Compare the music number in My game with the report for your own ROM.
+   Each hack can assign completely different songs to the same number.
+
+   Some older hacks still use the original US music engine. When the
+   original music data and loading routines pass verification, the tracker
+   reads the level's music number or looks up the current player's map
+   theme in that game's submap table. Brief effects and special events
+   can still play over the theme.
+
+   The dashboard and Music Identifier page show the current match.
+   In the OBS tracker widget, use the settings gear and enable Game music.
+   This field is independent of the SMW Central Radio player. Existing
+   Streamer.bot song rewards can use a match immediately on the allowed
+   OBS scene. Keep your usual audio source configured for unknown songs.
+
+2. Let viewers see your game
+   Open Game Music & Twitch. Check Share Current Game and Music With Viewers.
+   Even if you saved your login in an earlier build, check this box once.
+   If prompted, click Open Twitch, confirm your channel and approve the
+   connection. If Twitch asks for a code, enter the private code shown in
+   the tracker. Keep it out of display capture and chat. Look for your
+   @channel in the tracker. If it says it is waiting, load a supported game.
+
+   This is public while enabled, including when you are off stream. Anyone
+   who knows the Twitch login can see the game, short ROM fingerprint, level,
+   room, music slot, and identified title and link. The app sends no ROM,
+   save, audio recording or file path. The service validates a temporary
+   access token with Twitch. The tracker saves a separate refresh token
+   in Windows Credential Manager for your Windows account on this PC.
+
+   After you sign in, the tracker remembers your choice. Closing the
+   Game Music & Twitch window keeps sharing active. Quitting the tracker
+   stops sharing. Reopening it resumes sharing automatically if you left
+   the box checked and your saved login is valid. If access expires or you
+   disconnect the app, Twitch may ask you to approve the connection again.
+
+   Uncheck the box to stop sharing now and on future launches. Your login
+   stays saved. Forget Twitch Login turns sharing off and removes the
+   saved login from this PC.
+   After a dropped connection, the server hides stale data within 55 seconds.
+   Connected viewers see changes after their next refresh.
+
+3. Watch a streamer or verify your own channel
+   Under Watch a streamer, enter the Twitch channel name, then click Watch.
+   No Twitch login is needed to view. A broadcaster must opt in first.
+   Leave delay at zero for the newest data. If video is 15 seconds behind,
+   enter 15 and click Watch again. The range is 0 to 120 seconds.
+   Delayed viewing needs enough new history after the streamer connects.
+   When available, click SMW Central to open the matched submission.
+   Stop or close the window to stop checking the channel.
+
+4. If a song is missing
+   Supported layouts include standard AddmusicK LoROM, compatible SA-1
+   games and verified original US music banks. AddmusicK needs the usual
+   current-song register and a bridge that can read it. Detecting the music
+   table in an SA-1 ROM does not guarantee live memory access. Older custom
+   engines, remixes, global jingles and unpublished ports may have no match.
+   Automatic listening needs a stable, readable song slot in the ROM.
+   Manual listening stays available for games without a supported slot.
+   A local filename cannot prove that a cartridge has the exact same bytes.
+   Use Identify What's Playing for audio recognition when needed. The
+   public feed only posts verified game music. It will not broadcast a
+   manual search from another browser or an unrelated audio source.
+
+
+MAINTAINER NOTES
+================================================================
+
+These instructions are for the maintainer. Viewers do not need developer
+accounts, a separate server or any additional software. The production
+service already has community game matching and Twitch sharing enabled.
+Sections B and C are for setting up a new service or maintaining the
+deployment. Skip them to use the tracker.
+
+A. Publish the sequence index for standard builds and automatic updates
+
+   In freddogg23/SMW-Stream-Tracker on GitHub, open the release tagged
+   music-index-latest. If the file is missing, add the prepared asset
+   SMWCentralSequences.json.gz without renaming it or unpacking it.
+   It contains fingerprints and metadata only. Keep the existing audio
+   indexes. Check this URL from a signed-out browser.
+
+   https://github.com/freddogg23/SMW-Stream-Tracker/releases/download/music-index-latest/SMWCentralSequences.json.gz
+
+   The scheduled workflow checks the shared request queue. It contacts
+   SMW Central when the daily check or a shared manual check is due.
+   Check the workflow logs for missing ZIPs.
+   If the repository is private, the catalog must be hosted at a public
+   HTTPS address and the app configured for that URL before distribution.
+   The desktop reloads the catalog after an hour while tracking a supported
+   game. Restarting the tracker also clears its in-memory copy.
+
+B. Register an application for a new deployment only
+
+   Open https://dev.twitch.tv/console/apps and register a new application.
+   Choose a unique name for SMW Stream Tracker, set the client type to
+   Public, and select the appropriate category. Twitch documents the
+   redirect URI http://localhost:3000 for registration. Click Add and
+   create the app. Open Manage and copy only the public Client ID.
+   Never send a client secret, access token, password or activation code.
+
+   Twitch registration and device flow
+   https://dev.twitch.tv/docs/authentication/register-app/
+   https://dev.twitch.tv/docs/authentication/getting-tokens-oauth/#device-code-grant-flow
+
+C. Enable the sharing service
+
+   Use the existing Cloudflare Worker and its D1 database. The project
+   source folder community_learning_service contains the service and tests.
+   The public Twitch ID is set in wrangler.jsonc under vars.TWITCH_CLIENT_ID.
+   Keep this value, the existing bindings, and the deployment secrets.
+   For a separate service, replace the public ID with your own.
+
+   The tracker uses this service address
+   https://smw-stream-tracker-community-learning.smw-stream-tracker-community-learning.workers.dev
+
+   From the community_learning_service folder use Node 24, pnpm and Wrangler
+   to test first. Check the Cloudflare account, database and Worker names
+   before applying the additive schema and deploying the service.
+
+   pnpm install --frozen-lockfile
+   node --test
+   pnpm exec wrangler whoami
+   pnpm exec wrangler d1 execute smw-stream-tracker-community-learning --remote --file=./schema.sql
+   pnpm exec wrangler deploy --keep-vars
+
+   Keep the rate limits and scheduled cleanup in wrangler.jsonc. Verify
+   /v1/live/config on the service returns the public client_id. A 404
+   means the route is missing. A 503 can mean the ID is unconfigured.
+   More detail is in community_learning_service/README.md.
+   https://developers.cloudflare.com/d1/cli-commands/
+   https://developers.cloudflare.com/workers/configuration/environment-variables/
+
+D. Check before release
+
+   Use a test channel, a supported ROM and a second Windows PC. Confirm
+   the title updates on area changes, stays through same-room respawns,
+   and clears at a goal. Check the overworld, then enter a new level.
+   Test a delayed viewer. Restart the tracker with sharing on and verify
+   it reconnects to the same channel. Uncheck sharing and verify the
+   channel disappears and stays hidden after another restart. Confirm
+   ordinary tracking and audio recognition still work with sharing off.
+
+   Live checks covered sign-in through the Twitch approval prompt and
+   viewer reads on inactive channels. Publishing was tested with simulated
+   channel updates. Verify a live session with the channel owner's approval.

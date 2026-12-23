@@ -41,3 +41,42 @@ recuperação e registros de erros ficam armazenados localmente. Copiar
 diagnósticos oculta nomes de usuário, nomes de ROM e caminhos pessoais.
 
 O SMW Stream Tracker nunca inclui, baixa ou envia uma ROM base comercial.
+
+O aplicativo baixa um índice de músicas e o compara com a ROM no seu PC.
+
+O compartilhamento na Twitch vem desativado por padrão. Se você ativá-lo
+e fizer login, o aplicativo vai lembrar sua escolha. O compartilhamento
+para quando você fecha o aplicativo e recomeça automaticamente ao abri-lo
+se o login salvo ainda for válido. Desmarque a opção para interromper o
+compartilhamento e mantê-lo desativado sem perder o login salvo.
+
+Para lembrar seu login na Twitch, o aplicativo salva um token de
+atualização no Gerenciador de Credenciais do Windows da sua conta de
+usuário neste PC. Sempre que o compartilhamento começa, o aplicativo
+envia um token de acesso temporário ao serviço para validação na Twitch.
+O aplicativo nunca salva esse token no arquivo de configuração.
+“Forget Twitch Login” interrompe o compartilhamento, impede que ele
+recomece automaticamente e remove o login salvo neste PC.
+
+Enquanto você compartilha, quem souber o nome do canal poderá ver
+o hack, a identificação curta da ROM, a fase, a sala, o número da faixa e a
+música mesmo fora da transmissão. Ao consultar um canal, o nome e o atraso
+escolhido são enviados ao serviço. Parar de compartilhar apaga o histórico
+recente. Os dados deixam de aparecer após 55 segundos sem conexão.
+
+Quando o aplicativo não reconhece uma música do jogo, ele consulta o hash
+da sequência musical no serviço online da comunidade, mesmo com o
+compartilhamento desativado.
+
+A opção “Share new game matches” vem ativada por padrão. O aplicativo
+mantém sua escolha salva. Você pode desativá-la em “Game Music & Twitch”
+sem alterar os envios manuais para os Resultados de músicas da comunidade
+nem o compartilhamento na Twitch. Quando a opção está ativa, o serviço
+recebe uma prova da identificação verificada, o hash da música, o ID da
+faixa no catálogo e um identificador pseudônimo por música. Nem a consulta
+nem o compartilhamento de resultados enviam sua ROM, gravações ou dados
+do canal.
+
+Se a escuta automática não identificar uma amostra, o aplicativo faz uma
+breve pausa e tenta de novo enquanto a mesma música do jogo estiver tocando.
+“Parar de ouvir” cancela as novas tentativas para a música atual.

@@ -44,3 +44,45 @@ diagnostics masque les noms d’utilisateur, noms de ROM et chemins personnels.
 
 SMW Stream Tracker n’inclut, ne télécharge et ne téléverse jamais de ROM de base
 commerciale.
+
+L’application télécharge un index musical et le compare à la ROM sur votre
+ordinateur.
+
+Le partage Twitch est désactivé par défaut. Si vous l’activez et vous
+connectez, l’application mémorise votre choix. Le partage cesse quand
+vous quittez l’application. Il reprend automatiquement au prochain démarrage
+si votre connexion enregistrée est toujours valide. Décochez la case pour
+arrêter le partage et empêcher sa reprise sans effacer vos données de
+connexion.
+
+Pour mémoriser votre connexion à Twitch, l’application enregistre un jeton
+d’actualisation dans le Gestionnaire d’informations d’identification
+Windows de votre compte utilisateur sur ce PC. À chaque démarrage du
+partage, l’application envoie au service un jeton d’accès temporaire
+pour validation auprès de Twitch. Elle n’enregistre jamais ce jeton dans
+son fichier de configuration. « Forget Twitch Login » arrête le partage,
+empêche sa reprise et supprime les données de connexion enregistrées sur
+ce PC.
+
+Tant que le partage est actif, toute personne connaissant
+votre chaîne peut voir le hack, l’empreinte courte de la ROM, le niveau, la
+salle, le numéro de piste et le morceau, même hors diffusion. Consulter une
+chaîne transmet son nom et le décalage choisi. L’arrêt du partage efface le
+bref historique. Les données disparaissent après 55 secondes sans connexion.
+
+Si l’application ne reconnaît pas un morceau du jeu, elle envoie au service
+communautaire en ligne l’empreinte de la séquence musicale pour la vérifier,
+même quand le partage est désactivé.
+
+L’option « Share new game matches » est activée par défaut. Votre choix
+enregistré reste valable. Vous pouvez la désactiver dans « Game Music &
+Twitch » indépendamment des envois manuels aux Résultats musicaux de la
+communauté et du partage Twitch. Quand elle est active, le service reçoit
+une preuve de la correspondance vérifiée, l’empreinte du morceau, son
+identifiant dans le catalogue et un identifiant pseudonyme par morceau.
+Ni la recherche ni le partage des résultats ne transmettent votre ROM,
+vos enregistrements ou les données de votre chaîne.
+
+Si l’écoute automatique ne reconnaît pas un extrait, elle réessaie après
+une courte pause tant que le même morceau continue de jouer. « Arrêter
+l’écoute » annule les nouvelles tentatives pour le morceau en cours.

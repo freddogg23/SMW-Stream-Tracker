@@ -100,21 +100,36 @@ class CatalogStatusHelperTests(unittest.TestCase):
             "Aug 29, 2026 at 9:26 PM UTC",
         )
 
-    def test_cloud_update_countdown_reaches_next_top_of_hour(self):
+    def test_cloud_countdown_uses_shared_schedule_and_manual_cooldown(self):
         self.assertEqual(
             self.tracker.format_smwcentral_cloud_update_countdown(
-                datetime(2026, 8, 31, 12, 34, 45, tzinfo=timezone.utc)
+                datetime(2026, 8, 31, 12, 34, 45, tzinfo=timezone.utc),
+                details={"refresh_state": "cooldown",
+                         "next_check_at": "2026-09-01T12:34:45Z",
+                         "manual_available_at": "2026-08-31T18:34:45Z"},
             ),
-            "Next cloud update in 25m 15s",
+            "Automatic check in 24h 00m 00s   ·   Manual check for everyone in 6h 00m 00s",
         )
 
-    def test_cloud_update_countdown_resets_at_top_of_hour(self):
+    def test_manual_availability_and_automatic_due_are_independent(self):
         self.assertEqual(
             self.tracker.format_smwcentral_cloud_update_countdown(
-                datetime(2026, 8, 31, 12, 0, 0, tzinfo=timezone.utc)
+                datetime(2026, 8, 31, 12, 0, 0, tzinfo=timezone.utc),
+                details={"refresh_state": "cooldown",
+                         "next_check_at": "2026-08-31T12:00:01Z",
+                         "manual_available_at": "2026-08-31T14:00:00+02:00"},
             ),
-            "Next cloud update in 60m 00s",
+            "Automatic check in 0m 01s   ·   Manual check available",
         )
+
+    def test_overdue_or_legacy_schedule_does_not_invent_an_hourly_refresh(self):
+        countdown = self.tracker.format_smwcentral_cloud_update_countdown
+        self.assertEqual(countdown(details={"cloud_only": True}), "Shared check schedule unavailable")
+        self.assertIn("Automatic check due", countdown(
+            datetime(2026, 8, 31, 13, 0, tzinfo=timezone.utc),
+            details={"refresh_state": "idle", "next_check_at": "2026-08-31T12:00:00Z"},
+        ))
+        self.assertIn("pending", countdown(details={"refresh_state": "failed", "next_check_at": "bad"}))
 
     def test_music_catalog_shows_cloud_update_time_on_its_own_line(self):
         fake_app = type("FakeApp", (), {"music_index_details": {}})()

@@ -300,7 +300,7 @@ class ConnectionServiceTests(unittest.TestCase):
         recovered = worker.stabilize_live_state(state)
         self.assertEqual(recovered, state)
 
-    def test_live_state_never_allows_running_exit_progress_to_jump(self):
+    def test_live_state_rejects_decreases_and_transient_jumps(self):
         worker = self.tracker.TrackerWorker(
             dict(self.tracker.DEFAULT_CONFIG),
             queue.Queue(),
@@ -316,6 +316,40 @@ class ConnectionServiceTests(unittest.TestCase):
                 self.make_live_state(exits=invalid_exits)
             )
             self.assertEqual(filtered["exits"], 9)
+
+    def test_live_state_accepts_sustained_multi_exit_progress(self):
+        worker = self.tracker.TrackerWorker(
+            dict(self.tracker.DEFAULT_CONFIG),
+            queue.Queue(),
+        )
+        state = self.make_live_state()
+        worker.stabilize_live_state(state)
+        worker.stabilize_live_state(state)
+        worker.game_started = True
+        worker.active_save_slot = 0
+        worker.current_total = "20"
+
+        for _ in range(8):
+            self.assertEqual(
+                worker.stabilize_live_state(dict(state, exits=153))["exits"],
+                9,
+            )
+            self.assertEqual(
+                worker.stabilize_live_state(
+                    dict(state, exits=11, save_slot=2)
+                )["exits"],
+                9,
+            )
+
+        for _ in range(5):
+            self.assertEqual(
+                worker.stabilize_live_state(dict(state, exits=11))["exits"],
+                9,
+            )
+        self.assertEqual(
+            worker.stabilize_live_state(dict(state, exits=11))["exits"],
+            11,
+        )
 
     def test_live_state_confirms_a_real_lives_decrease(self):
         worker = self.tracker.TrackerWorker(
