@@ -12,6 +12,7 @@ from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import closing
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+import gzip
 import hashlib
 import io
 import json
@@ -81,11 +82,15 @@ def _retry_delay(error: HTTPError, default: float) -> float:
     return default
 
 
-def _request_bytes(url: str, *, attempts: int = 6) -> bytes:
+def _request_bytes(
+    url: str, *, attempts: int = 6,
+    request_headers: dict[str, str] | None = None,
+    response_headers: dict[str, str] | None = None,
+) -> bytes:
     last_error: Exception | None = None
     for attempt in range(attempts):
         try:
-            request = Request(url, headers={"User-Agent": USER_AGENT})
+            request = Request(url, headers={"User-Agent": USER_AGENT, **(request_headers or {})})
             host = request.host.lower().split(":")[0]
             if host == "smwcentral.net" or host.endswith(".smwcentral.net"):
                 print(f"SMW Central request: {host} (attempt {attempt + 1})")
@@ -103,6 +108,9 @@ def _request_bytes(url: str, *, attempts: int = 6) -> bytes:
                     if total > MAX_DOWNLOAD_BYTES:
                         raise RuntimeError(f"Download exceeded the safe limit: {url}")
                     chunks.append(chunk)
+                if response_headers is not None:
+                    for name in ("Content-Encoding", "ETag", "Last-Modified", "Cache-Control", "Vary"):
+                        response_headers[name] = response.headers.get(name, "")
                 return b"".join(chunks)
         except HTTPError as error:
             last_error = error
@@ -120,10 +128,51 @@ def _request_bytes(url: str, *, attempts: int = 6) -> bytes:
     raise RuntimeError(f"Unable to download {url}: {last_error}")
 
 
-def _request_json(url: str) -> dict[str, Any]:
-    document = json.loads(_request_bytes(url).decode("utf-8"))
-    if not isinstance(document, dict):
+def _request_json(url: str, *, page_cache: Path | None = None) -> dict[str, Any]:
+    """Revalidate the exact list URL when the origin supplies a validator."""
+    headers = {"Accept-Encoding": "gzip"}
+    previous = None
+    if page_cache and page_cache.is_file():
+        try:
+            saved = json.loads(page_cache.read_bytes())
+            if (isinstance(saved, dict) and saved.get("url") == url
+                    and isinstance(saved.get("page"), dict)
+                    and isinstance(saved["page"].get("data"), list)):
+                for name in ("If-None-Match", "If-Modified-Since"):
+                    value = saved.get(name)
+                    if isinstance(value, str) and value and "\r" not in value and "\n" not in value:
+                        headers[name] = value
+                        previous = saved["page"]
+        except (OSError, ValueError):
+            pass
+
+    response: dict[str, str] = {}
+    try:
+        payload = _request_bytes(url, request_headers=headers, response_headers=response)
+    except HTTPError as error:
+        if error.code != 304 or previous is None:
+            raise
+        error.close()
+        print("SMW Central confirmed this catalog page is unchanged (304).")
+        return previous
+    if response.get("Content-Encoding", "").strip().lower() == "gzip":
+        with gzip.GzipFile(fileobj=io.BytesIO(payload), mode="rb") as compressed:
+            payload = compressed.read(MAX_DOWNLOAD_BYTES + 1)
+        if len(payload) > MAX_DOWNLOAD_BYTES:
+            raise RuntimeError("SMW Central catalog page exceeded the safe size limit.")
+    document = json.loads(payload.decode("utf-8"))
+    if not isinstance(document, dict) or not isinstance(document.get("data"), list):
         raise RuntimeError("SMW Central returned an invalid catalog document.")
+    if page_cache:
+        etag = response.get("ETag")
+        modified = response.get("Last-Modified")
+        if ((etag or modified) and document["data"]
+                and "no-store" not in response.get("Cache-Control", "").lower()
+                and "*" not in response.get("Vary", "")):
+            record = {"url": url, "If-None-Match": etag, "If-Modified-Since": modified, "page": document}
+            _atomic_bytes(page_cache, json.dumps(record).encode())
+        else:
+            page_cache.unlink(missing_ok=True)
     return document
 
 
@@ -176,7 +225,11 @@ def fetch_catalog(
     full: bool = False,
     maximum_submissions: int = 0,
 ) -> tuple[list[dict[str, Any]], bool]:
-    """Refresh newest-first pages and stop after two unchanged pages."""
+    """Check the newest page. Only follow changes past it on a complete cache.
+
+    New approvals lead the listing. After a change, retain two overlapping
+    unchanged pages so a batch of approvals can span a page boundary.
+    """
     cached, cached_complete = _load_catalog(cache_path)
     merged = dict(cached)
     page = 1
@@ -189,26 +242,28 @@ def fetch_catalog(
             {"a": "getsectionlist", "s": "smwmusic", "u": "0", "n": page}
         )
         print(f"Reading SMW Central music page {page} of {last_page}...")
-        payload = _request_json(f"{SMWC_API_URL}?{query}")
+        payload = _request_json(
+            f"{SMWC_API_URL}?{query}",
+            page_cache=cache_path.with_suffix(f".page-{page}.json") if page <= 2 else None,
+        )
         try:
             last_page = max(page, int(payload.get("last_page", page) or page))
         except (TypeError, ValueError):
             last_page = page
-        raw_submissions = payload.get("data", [])
-        if not isinstance(raw_submissions, list):
-            raise RuntimeError("SMW Central returned an invalid music list.")
-        if not raw_submissions:
-            complete = True
-            break
+        raw_submissions = payload.get("data")
+        if not isinstance(raw_submissions, list) or not raw_submissions:
+            raise RuntimeError("Empty or invalid music list. Keeping the saved catalog.")
         page_unchanged = True
         for raw in raw_submissions:
             if not isinstance(raw, dict) or not raw.get("id"):
-                continue
+                raise RuntimeError("Invalid music submission. Keeping the saved catalog.")
             submission_id = str(raw["id"])
             old = cached.get(submission_id)
-            old_time = str(old.get("time", "")) if old else ""
-            new_time = str(raw.get("time", ""))
-            if old_time != new_time:
+            # Download totals and ratings often change between runs and are
+            # not new music. A repaired ZIP link can change without a new ID.
+            if (old is None or not raw.get("time")
+                    or str(old.get("time")) != str(raw["time"])
+                    or old.get("download_url") != raw.get("download_url")):
                 page_unchanged = False
             merged[submission_id] = raw
             collected += 1
@@ -218,7 +273,11 @@ def fetch_catalog(
                     merged.values(), key=lambda item: int(item.get("time", 0) or 0), reverse=True
                 )[:maximum_submissions]
                 return selected, False
-        if cached and cached_complete and page_unchanged and not full:
+        if cached and cached_complete and page_unchanged and not full and not maximum_submissions:
+            if page == 1:
+                print("No new or revised submissions on the newest page. Skipping older pages.")
+                complete = True
+                break
             unchanged_page_streak += 1
         else:
             unchanged_page_streak = 0
