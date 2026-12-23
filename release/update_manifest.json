@@ -1,17 +1,16 @@
 {
   "schema": 1,
-  "version": "2.3.0",
+  "version": "2.4.0",
   "release_date": "2026-12-23",
   "notes": [
-    "Keeps buttons, forms and tables accessible in smaller windows and at higher display scales.",
-    "Identifies music in supported games and checks for a new song when you enter a different area.",
-    "Adds optional Twitch sharing for your current game, level and music. Sharing is off by default.",
-    "Shares strong new game matches by default. You can turn this off in Game Music & Twitch.",
-    "Combines music catalog checks across users, with a daily automatic check and shared manual requests.",
-    "Improves MiSTer SRAM verification, exit tracking and rapid death counting."
+    "Customize the dashboard directly. Add, hide, move and resize widgets on a snapping grid.",
+    "Split Current run into separate timers, counters and controls, or keep them together.",
+    "Save and switch layouts. Save as lets you pick a layout to overwrite or type a new name.",
+    "Press Ctrl+M for Compact Mode or set it to open automatically at startup.",
+    "Search Settings with Ctrl+F and adjust the interface size under Dashboard."
   ],
-  "updater_url": "https://github.com/freddogg23/SMW-Stream-Tracker/releases/download/v2.3.0/SMWStreamTracker_Update_2.3.0.exe",
+  "updater_url": "https://github.com/freddogg23/SMW-Stream-Tracker/releases/download/v2.4.0/SMWStreamTracker_Update_2.4.0.exe",
   "verification": "sha256",
-  "sha256": "e608999926372bcce42675b609425f49054dcf158cd49cd12f0dc5b7a3a3601b",
-  "size": 111701347
+  "sha256": "afc4841b1bd1dfcaeab252428530f2ce6f85667d989311eb980969cd628f1aa5",
+  "size": 111783269
 }
