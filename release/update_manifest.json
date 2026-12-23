@@ -1,20 +1,17 @@
 {
   "schema": 1,
-  "version": "2.2.3",
-  "release_date": "2026-08-31",
+  "version": "2.3.0",
+  "release_date": "2026-12-23",
   "notes": [
-    "Keeps every saved MiSTer profile tied to the correct console, even when multiple MiSTer systems are online.",
-    "Sends only missing ROMs to MiSTer SD cards and FXPAK Pro cards instead of retransferring files already present.",
-    "Expands automatic MiSTer SRAM protection with five-minute saves and saves at level clears, checkpoints, and overworld returns.",
-    "Makes the MiSTer core flush its own complete Backup RAM image, verifies the core-owned save file, and refuses to report success or replace newer valid progress without proof.",
-    "Keeps newer MiSTer Main versions in place instead of overwriting or downgrading them during setup.",
-    "Keeps Current exit visible on the dashboard and shows Room number with the live Lunar Magic room ID for room-based hacks.",
-    "Improves rapid consecutive death counting and SMW Central classification for same-named ROMs on different platforms.",
-    "Shows the online SMW Central catalog's last cloud update and a live countdown to its next hourly, on-the-hour refresh.",
-    "Publishes Windows application, installer, updater, source, and checksums only. macOS remains untested and is not included."
+    "Keeps buttons, forms and tables accessible in smaller windows and at higher display scales.",
+    "Identifies music in supported games and checks for a new song when you enter a different area.",
+    "Adds optional Twitch sharing for your current game, level and music. Sharing is off by default.",
+    "Shares strong new game matches by default. You can turn this off in Game Music & Twitch.",
+    "Combines music catalog checks across users, with a daily automatic check and shared manual requests.",
+    "Improves MiSTer SRAM verification, exit tracking and rapid death counting."
   ],
-  "updater_url": "https://github.com/freddogg23/SMW-Stream-Tracker/releases/download/v2.2.3/SMWStreamTracker_Update_2.2.3.exe",
+  "updater_url": "https://github.com/freddogg23/SMW-Stream-Tracker/releases/download/v2.3.0/SMWStreamTracker_Update_2.3.0.exe",
   "verification": "sha256",
-  "sha256": "62b66b980de5fcde46ee94ef53e44816b2fcf750277d13c37d48a9e8500bed67",
-  "size": 111332009
+  "sha256": "e608999926372bcce42675b609425f49054dcf158cd49cd12f0dc5b7a3a3601b",
+  "size": 111701347
 }
