@@ -1,16 +1,17 @@
 {
   "schema": 1,
-  "version": "2.4.0",
-  "release_date": "2026-12-23",
+  "version": "3.0.0",
+  "release_date": "2026-12-27",
   "notes": [
-    "Customize the dashboard directly. Add, hide, move and resize widgets on a snapping grid.",
-    "Split Current run into separate timers, counters and controls, or keep them together.",
-    "Save and switch layouts. Save as lets you pick a layout to overwrite or type a new name.",
-    "Press Ctrl+M for Compact Mode or set it to open automatically at startup.",
-    "Search Settings with Ctrl+F and adjust the interface size under Dashboard."
+    "Explore the Star Road dashboard, illustrated menus and updated light and dark themes.",
+    "Snap widgets to a finer grid, undo layout changes and share saved layouts. Add individual game modes, Up next and Recently Played.",
+    "Play an identified track from Game Music. More games now support direct music recognition, with optional listening for unknown tracks.",
+    "Filter the Game Library by type, expand Hack Details and browse locally cached screenshots.",
+    "Detect the installed MiSTer SNES core, check pending saves before switching games and keep backup history separate for each console.",
+    "Improve game identification on FXPAK Pro and RetroArch and capture more rapid level deaths."
   ],
-  "updater_url": "https://github.com/freddogg23/SMW-Stream-Tracker/releases/download/v2.4.0/SMWStreamTracker_Update_2.4.0.exe",
+  "updater_url": "https://github.com/freddogg23/SMW-Stream-Tracker/releases/download/v3.0.0/SMWStreamTracker_Update_3.0.0.exe",
   "verification": "sha256",
-  "sha256": "afc4841b1bd1dfcaeab252428530f2ce6f85667d989311eb980969cd628f1aa5",
-  "size": 111783269
+  "sha256": "cbc2e92794d3d010179eb949c804986af12ce02accceab7e1ca0666e0b98f05d",
+  "size": 139702096
 }
