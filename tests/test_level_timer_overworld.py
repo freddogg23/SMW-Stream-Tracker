@@ -30,6 +30,10 @@ class LevelTimerOverworldTests(unittest.TestCase):
 
     def setUp(self):
         self.temporary_directory = tempfile.TemporaryDirectory()
+        self.original_timer_save_file = self.tracker.TIMER_SAVE_FILE
+        self.tracker.TIMER_SAVE_FILE = (
+            Path(self.temporary_directory.name) / "SMWStreamTrackerTimes.json"
+        )
         self.original_death_save_file = self.tracker.DEATH_SAVE_FILE
         self.original_level_progress_save_file = (
             self.tracker.LEVEL_PROGRESS_SAVE_FILE
@@ -49,6 +53,7 @@ class LevelTimerOverworldTests(unittest.TestCase):
         self.config["overworld_idle_seconds"] = 30
 
     def tearDown(self):
+        self.tracker.TIMER_SAVE_FILE = self.original_timer_save_file
         self.tracker.DEATH_SAVE_FILE = self.original_death_save_file
         self.tracker.LEVEL_PROGRESS_SAVE_FILE = (
             self.original_level_progress_save_file
@@ -908,6 +913,95 @@ class LevelTimerOverworldTests(unittest.TestCase):
         self.assertEqual(worker.level_elapsed, 0.2)
         self.assertFalse(worker.level_waiting_for_start)
         self.assertIn(("level", "starttimer"), worker.commands)
+
+    def press_start_l(self, worker, state, now):
+        worker.update_timers_from_state(
+            dict(state, joypad=0x10, joypad_axlr=0x20), 0.1, now
+        )
+        worker.update_timers_from_state(state, 0.1, now + 0.1)
+
+    def test_start_l_pause_survives_clear_overworld_and_next_level(self):
+        worker = self.make_worker()
+        worker.update_timers_from_state(
+            self.make_state(self.tracker.LEVEL_MODE, level_end_timer=1, exits=1),
+            0.1, 10.0,
+        )
+        world = self.make_state(self.tracker.OVERWORLD_MODE, exits=1)
+        worker.update_timers_from_state(world, 0.1, 10.1)
+        self.press_start_l(worker, world, 10.2)
+        paused_at = worker.game_elapsed
+        self.assertTrue(worker.timers_paused)
+        worker.commands.clear()
+        worker.update_timers_from_state(
+            self.make_state(0x12, translevel=2, exits=1), 0.1, 10.4,
+        )
+        next_level = self.make_state(self.tracker.LEVEL_MODE, translevel=2, exits=1)
+        worker.update_timers_from_state(next_level, 0.1, 10.5)
+        worker.update_timers_from_state(next_level, 0.1, 10.6)
+        self.assertEqual(worker.level_id, 2)
+        self.assertTrue(worker.timers_paused)
+        self.assertEqual(worker.game_elapsed, paused_at)
+        self.assertEqual(worker.level_elapsed, 0.0)
+        self.assertFalse(worker.level_livesplit_running)
+        self.assertNotIn(("game", "resume"), worker.commands)
+        self.assertEqual(worker.commands[-1], ("level", "pause"))
+
+        worker.commands.clear()
+        self.press_start_l(worker, next_level, 10.7)
+        self.assertFalse(worker.timers_paused)
+        self.assertTrue(worker.level_livesplit_running)
+        self.assertAlmostEqual(worker.game_elapsed, paused_at + 0.2)
+        self.assertAlmostEqual(worker.level_elapsed, 0.2)
+        self.assertEqual(worker.commands, [("game", "resume"), ("level", "resume")])
+
+    def test_held_start_l_preserves_pause_on_direct_level_change(self):
+        worker = self.make_worker()
+        worker.level_auto_tracking_armed = True
+        state = self.make_state(self.tracker.LEVEL_MODE)
+        state.update(joypad=0x10, joypad_axlr=0x20)
+        worker.update_timers_from_state(state, 0.1, 10.0)
+        worker.update_timers_from_state(dict(state, translevel=2), 0.1, 10.1)
+        worker.update_timers_from_state(dict(state, translevel=2), 0.1, 10.2)
+        self.assertEqual(worker.level_id, 2)
+        self.assertTrue(worker.timers_paused)
+        self.assertEqual(worker.commands[-1], ("level", "pause"))
+        self.assertNotIn(("game", "resume"), worker.commands)
+
+    def test_start_l_resume_respects_individual_level_pause(self):
+        worker = self.make_worker()
+        worker.command_queue.put("toggle_level")
+        worker.process_commands()
+        state = self.make_state(self.tracker.LEVEL_MODE)
+        self.press_start_l(worker, state, 10.0)
+        self.press_start_l(worker, state, 10.2)
+        self.assertTrue(worker.level_manual_paused)
+        self.assertIn(("game", "resume"), worker.commands)
+        self.assertNotIn(("level", "resume"), worker.commands)
+        self.assertFalse(worker.level_livesplit_running)
+        self.assertEqual(worker.level_elapsed, 10.0)
+
+    def test_start_l_resume_during_initial_loading_resumes_both_clocks(self):
+        worker = self.make_worker()
+        worker.game_started = False
+        worker.level_id = None
+        worker.previous_mode = self.tracker.PLAYER_SELECT_MODE
+        loading = self.make_state(0x0B)
+        worker.update_timers_from_state(loading, 0.1, 10.0)
+        self.assertTrue(worker.level_prestart_tracking)
+        self.press_start_l(worker, loading, 10.1)
+        self.press_start_l(worker, loading, 10.3)
+        self.assertIn(("game", "resume"), worker.commands)
+        self.assertIn(("level", "resume"), worker.commands)
+        self.assertTrue(worker.level_livesplit_running)
+
+    def test_clock_override_preserves_the_games_individual_pause(self):
+        worker = self.make_worker()
+        worker.command_queue.put("toggle_game")
+        worker.command_queue.put('override_timers:{"game_seconds":120}')
+        worker.process_commands()
+        self.assertEqual(worker.game_elapsed, 120.0)
+        self.assertTrue(worker.game_manual_paused)
+        self.assertEqual(worker.commands[-1], ("game", "pause"))
 
     def test_reentering_level_restores_its_timer_and_deaths(self):
         worker = self.make_worker()

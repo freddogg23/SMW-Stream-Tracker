@@ -43,6 +43,7 @@ import wave
 import unicodedata
 import xml.etree.ElementTree as ET
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 from string import Formatter
 from typing import Any, Callable, Iterable, Sequence
@@ -54,7 +55,8 @@ import tkinter as tk
 
 import smwc_music_index
 import smwc_public
-from smw_game_music import AMK_OVERWORLD_CONTEXT, AMK_TITLE_CONTEXT
+from smw_game_music import AMK_OVERWORLD_CONTEXT, AMK_TITLE_CONTEXT, AUDIO_ONLY_SLOT
+from smw_music_preindex import preindex
 from smw_game_audio import GameAudio, strong_match
 from smw_shared_music import SharedSongs
 from smw_music_live_ui import LiveMusicUI
@@ -62,8 +64,16 @@ from smw_dashboard import (DashboardGrid, DashboardSettings, PANEL_TITLES, RUN_S
                            panel_positions, widget_boxes)
 from smw_dashboard_editor import DashboardEditor, bind_title_hold
 import smw_dashboard_layouts as dashboard_layouts
+import smw_star_theme as star_theme
+import smw_star_launch as star_launch
+import smw_star_dialogs as star_dialogs
+import smw_star_menu as star_menu
+from smw_star_shell import MENU_SCENES, MenuBanner, top_bar_wordmark
 from smw_dashboard_widgets import build_widgets
-from smw_stock_music import is_stock_song
+from smw_stock_music import OriginalMusic, is_stock_song
+from smw_live_rom import platform_mapping_key, platform_mapping
+from smw_rom_identity import RomProbe, SAMPLE_LENGTH, SAMPLE_OFFSETS, retroarch_content
+from smw_mister_core import detect_snes_core, mister_rom_search_roots, mister_storage_root
 
 try:
     import paramiko
@@ -85,10 +95,10 @@ class HackSelectorYellowScrollbar(tk.Canvas):
         super().__init__(
             master,
             width=width,
-            bg="#6A5300",
+            bg=STREAM_DESK["surface_deep"],
             bd=0,
             highlightthickness=1,
-            highlightbackground="#FFD43B",
+            highlightbackground=STREAM_DESK["scroll"],
             cursor="hand2",
             **kwargs,
         )
@@ -114,14 +124,14 @@ class HackSelectorYellowScrollbar(tk.Canvas):
             end = max(start + 18, int(self.last * width))
             self.create_rectangle(
                 start + 2, 2, min(width - 2, end - 2), height - 2,
-                fill="#FFD43B", outline="#FFE66D", width=1, tags="thumb",
+                fill=STREAM_DESK["scroll"], outline=STREAM_DESK["scroll"], width=1, tags="thumb",
             )
         else:
             start = int(self.first * height)
             end = max(start + 18, int(self.last * height))
             self.create_rectangle(
                 2, start + 2, width - 2, min(height - 2, end - 2),
-                fill="#FFD43B", outline="#FFE66D", width=1, tags="thumb",
+                fill=STREAM_DESK["scroll"], outline=STREAM_DESK["scroll"], width=1, tags="thumb",
             )
 
     def _move_to_pointer(self, event):
@@ -162,7 +172,7 @@ class ReliableYellowScrollbar(tk.Canvas):
         super().__init__(
             master,
             width=width,
-            bg="#6A5300",
+            bg=STREAM_DESK["surface_deep"],
             bd=0,
             highlightthickness=0,
             takefocus=False,
@@ -207,8 +217,8 @@ class ReliableYellowScrollbar(tk.Canvas):
                 0,
                 min(extent, start + thumb_length),
                 max(1, self.winfo_height()),
-                fill="#FFD43B",
-                outline="#FFE66D",
+                fill=STREAM_DESK["scroll"],
+                outline=STREAM_DESK["scroll"],
                 width=1,
                 tags="thumb",
             )
@@ -218,8 +228,8 @@ class ReliableYellowScrollbar(tk.Canvas):
                 start,
                 max(1, self.winfo_width()),
                 min(extent, start + thumb_length),
-                fill="#FFD43B",
-                outline="#FFE66D",
+                fill=STREAM_DESK["scroll"],
+                outline=STREAM_DESK["scroll"],
                 width=1,
                 tags="thumb",
             )
@@ -256,16 +266,14 @@ class YellowCanvasScrollbar(tk.Canvas):
         self._first = 0.0
         self._last = 1.0
         thickness = int(kwargs.pop("width", 14))
-        # Every scrollbar in the application uses this same Mario-yellow
-        # treatment.  Ignore page-specific legacy color overrides so a dark
-        # or native Windows scrollbar cannot leak back into a rebuilt page.
+        # Resolve the active palette here even for legacy dialog builders.
         kwargs.pop("troughcolor", None)
         kwargs.pop("bg", None)
         kwargs.pop("activebackground", None)
         kwargs.pop("style", None)
-        self._trough_color = "#6A5300"
-        self._thumb_color = "#FFD43B"
-        self._active_thumb_color = "#FFE66D"
+        self._trough_color = STREAM_DESK["surface_deep"]
+        self._thumb_color = STREAM_DESK["scroll"]
+        self._active_thumb_color = STREAM_DESK["purple"]
         for ignored in (
             "relief",
             "bd",
@@ -280,9 +288,7 @@ class YellowCanvasScrollbar(tk.Canvas):
             width=(1 if self._orient == str(tk.HORIZONTAL) else thickness),
             height=(thickness if self._orient == str(tk.HORIZONTAL) else 1),
             bg=self._trough_color,
-            highlightbackground=self._thumb_color,
-            highlightcolor=self._thumb_color,
-            highlightthickness=1,
+            highlightthickness=0,
             bd=0,
             relief="flat",
             takefocus=0,
@@ -336,6 +342,13 @@ class YellowCanvasScrollbar(tk.Canvas):
             self._first, self._last = 0.0, 1.0
         self._redraw_thumb()
 
+    def apply_palette(self):
+        self._trough_color = STREAM_DESK["surface_deep"]
+        self._thumb_color = STREAM_DESK["scroll"]
+        self._active_thumb_color = STREAM_DESK["purple"]
+        super().configure(bg=self._trough_color)
+        self.itemconfigure(self._thumb, fill=self._thumb_color, outline=self._thumb_color)
+
     def _redraw_thumb(self, _event=None):
         vertical = self._orient == str(tk.VERTICAL)
         length = max(1, self.winfo_height() if vertical else self.winfo_width())
@@ -348,10 +361,11 @@ class YellowCanvasScrollbar(tk.Canvas):
         if end > length - 1:
             start = max(1, length - 1 - (end - start))
             end = length - 1
+        pad = max(1, cross // 4)
         if vertical:
-            self.coords(self._thumb, 1, start, cross - 1, end)
+            self.coords(self._thumb, pad, start, cross - pad, end)
         else:
-            self.coords(self._thumb, start, 1, end, cross - 1)
+            self.coords(self._thumb, start, pad, end, cross - pad)
 
     def _move_to_pointer(self, event):
         if not callable(self._command):
@@ -793,9 +807,9 @@ class MarioCheckbutton(tk.Checkbutton):
     """Large, smooth, theme-aware checkbox used throughout the application."""
 
     BASE_INDICATOR_SIZE = 24
-    CHECKED_FILL = "#2FAF73"
-    CHECKED_OUTLINE = "#72D7A3"
-    UNCHECKED_OUTLINE = "#718696"
+    CHECKED_FILL = "#6950B3"
+    CHECKED_OUTLINE = "#BCA4F8"
+    UNCHECKED_OUTLINE = "#9489B8"
 
     def __init__(self, master=None, **kwargs):
         background = str(kwargs.get("bg", kwargs.get("background", "#121B24")))
@@ -913,8 +927,8 @@ except ImportError:
 
 
 APP_NAME = "SMW Stream Tracker"
-APP_VERSION = "2.4.0"
-APP_BUILD_DATE = "2026-11-16"
+APP_VERSION = "3.0.0"
+APP_BUILD_DATE = "2026-12-27"
 
 GAME_MODE_STAGE_IMAGE_FILES = {
     "play_random_hack": "stage_scene_yoshis_island_2.png",
@@ -1837,6 +1851,7 @@ def enumerate_windows_music_application_sources(
         "brave.exe": "Brave",
         "vivaldi.exe": "Vivaldi",
         "obs64.exe": "OBS Studio",
+        "4kcaptureutility.exe": "4K Capture Utility",
     }
     browser_process_names = {
         "brave.exe",
@@ -1881,10 +1896,8 @@ def enumerate_windows_music_application_sources(
         if previous is None or candidate[:2] > previous[:2]:
             candidates_by_name[process_key] = candidate
 
-    # A capture card's embedded audio can exist only inside OBS and therefore
-    # never create its own Windows Volume Mixer session. Keep OBS selectable
-    # while it is open; process-loopback can hear the card once that OBS source
-    # uses Monitor and Output in Advanced Audio Properties.
+    # Capture utilities may not open a mixer session until preview or
+    # monitoring starts. Allow the user to select the visible app first.
     for process in running_processes:
         process_id, process_name, window_title, visible = (
             _music_audio_process_fields(process)
@@ -1893,7 +1906,7 @@ def enumerate_windows_music_application_sources(
         if (
             visible
             and process_id > 0
-            and process_key in {"obs64.exe", "obs32.exe"}
+            and process_key in {"obs64.exe", "obs32.exe", "4kcaptureutility.exe"}
             and process_key not in candidates_by_name
         ):
             candidates_by_name[process_key] = (
@@ -4690,6 +4703,28 @@ def catalog_screenshot_urls(value: object) -> list[str]:
     return urls
 
 
+LIBRARY_HACK_TYPES = ("Standard", "Kaizo", "Puzzle", "Tool-Assisted", "Pit")
+
+
+def catalog_hack_types(game: dict[str, Any]) -> set[str]:
+    """Keep all of a hack's catalog types, including both halves of a hybrid."""
+    return {
+        token.strip().casefold()
+        for token in str(game.get("hack_type") or "").split(",")
+        if token.strip()
+    }
+
+
+def library_type_group(game: dict[str, Any]) -> int:
+    # Group hybrids once under the more specific type. In particular, Pit
+    # entries are also marked Tool-Assisted. Unclassified games go last.
+    types = catalog_hack_types(game)
+    for index in reversed(range(len(LIBRARY_HACK_TYPES))):
+        if LIBRARY_HACK_TYPES[index].casefold() in types:
+            return index
+    return len(LIBRARY_HACK_TYPES)
+
+
 def catalog_search_text(record: dict[str, Any]) -> str:
     """Build the shared ROM-search index, including SMW Central tags."""
     return " ".join(
@@ -5134,12 +5169,6 @@ def fetch_smwcentral_hack_feature_metadata(
         if raw_id == smwc_id:
             exact_title_match = raw_game
             break
-        if (
-            exact_title_match is None
-            and normalize_title(raw_game.get("name", ""))
-            == normalize_title(title)
-        ):
-            exact_title_match = raw_game
 
     if exact_title_match is None:
         return None
@@ -6917,7 +6946,7 @@ class OutlinedButton(tk.Canvas):
 
     def _current_background(self) -> str:
         if not self._is_enabled():
-            return self._bg
+            return STREAM_DESK["surface_alt"] if self._stream_style else self._bg
 
         if self._pressed or self._hovered:
             return self._active_bg
@@ -6926,7 +6955,9 @@ class OutlinedButton(tk.Canvas):
 
     def _current_foreground(self) -> str:
         if not self._is_enabled():
-            return self._disabled_fg
+            return STREAM_DESK["muted_dim"] if self._stream_style else self._disabled_fg
+        if self._stream_style:
+            return star_theme.button_ink(self._current_background(), self._fg)
 
         if self._pressed or self._hovered:
             return self._active_fg
@@ -7042,6 +7073,7 @@ class OutlinedButton(tk.Canvas):
             neutral_colors = {
                 STREAM_DESK["surface"].casefold(),
                 STREAM_DESK["surface_alt"].casefold(),
+                STREAM_DESK["action"].casefold(),
                 STREAM_DESK["selected"].casefold(),
             }
             border_color = (
@@ -7110,7 +7142,8 @@ class OutlinedButton(tk.Canvas):
                 self.create_image(
                     image_x,
                     y,
-                    image=self._image,
+                    image=(self._action_icon(foreground)
+                           if getattr(self, "_action_icon", None) else self._image),
                     anchor="center",
                 )
             except (tk.TclError, AttributeError):
@@ -7402,9 +7435,9 @@ class RoundedMenuButton(OutlinedButton):
         if self._menu is None:
             return
         try:
-            self._menu.tk_popup(
-                self.winfo_rootx(),
-                self.winfo_rooty() + self.winfo_height(),
+            star_menu.popup(
+                self._menu, self.winfo_rootx(),
+                self.winfo_rooty() + self.winfo_height(), STREAM_DESK,
             )
         finally:
             try:
@@ -7524,7 +7557,7 @@ class _FormViewport(tk.Frame):
             else:
                 self.bar.pack_forget()
                 self.canvas.yview_moveto(0)
-        extent = max(required, h)
+        extent = required if getattr(self, "fit_contents", False) else max(required, h)
         size = (w, h, width, extent, overflow)
         if size != self._size:
             self._size = size
@@ -7598,7 +7631,7 @@ class _SettingsSearch(tk.Frame):
     """Search captions without constructing hidden pages or reading field values."""
 
     def __init__(self, header, area, app, navigate):
-        super().__init__(header, bg=STREAM_DESK["window"], bd=0)
+        super().__init__(header, bg=STREAM_DESK["surface"], bd=0)
         self.app = app
         self.navigate = navigate
         self.translations = UI_TRANSLATIONS.get(app._active_language_code(), {})
@@ -7608,28 +7641,25 @@ class _SettingsSearch(tk.Frame):
         self.selected = 0
         self.query = tk.StringVar(self)
         self.columnconfigure(0, weight=1)
-        tk.Label(
-            self, text="Search Settings", anchor="w", font=("Segoe UI", 9, "bold"),
-            bg=STREAM_DESK["window"], fg=STREAM_DESK["text_strong"],
-        ).grid(row=0, column=0, sticky="ew")
-        tk.Label(
-            self, text="Ctrl+F", font=("Segoe UI", 9),
-            bg=STREAM_DESK["window"], fg=STREAM_DESK["muted"],
-        ).grid(row=0, column=1, sticky="e")
         self.entry = tk.Entry(
-            self, textvariable=self.query, width=28, font=("Segoe UI", 11),
+            self, textvariable=self.query, width=32, font=("Segoe UI", 11),
             bg=STREAM_DESK["surface_deep"], fg=STREAM_DESK["text_strong"],
+            selectbackground=STREAM_DESK["selected"], selectforeground=STREAM_DESK["text_strong"],
             insertbackground=STREAM_DESK["text_strong"], relief="flat", bd=0,
             highlightthickness=1, highlightbackground=STREAM_DESK["border"],
             highlightcolor=STREAM_DESK["green"],
         )
-        self.entry.grid(row=1, column=0, sticky="ew", ipady=app._ui_px(4))
+        self.entry.grid(row=0, column=0, sticky="ew", ipady=app._ui_px(6))
+        tk.Label(
+            self, text=app._translate_ui_text("Ctrl+F"), font=("Segoe UI", 9),
+            bg=STREAM_DESK["surface_alt"], fg=STREAM_DESK["text"], padx=app._ui_px(8),
+        ).grid(row=0, column=1, sticky="nsew")
         tk.Button(
             self, text="×", command=self.clear, cursor="hand2", takefocus=False,
             bg=STREAM_DESK["surface_alt"], fg=STREAM_DESK["text_strong"],
             activebackground=STREAM_DESK["selected"], activeforeground=STREAM_DESK["text_strong"],
-            font=("Segoe UI", 12, "bold"), relief="flat", bd=0, padx=0, pady=0,
-        ).grid(row=1, column=1, sticky="nsew")
+            font=("Segoe UI", 12, "bold"), relief="flat", bd=0, padx=app._ui_px(6), pady=0,
+        ).grid(row=0, column=2, sticky="nsew")
         self.results = _FormViewport(area, bg=STREAM_DESK["surface"], step=app._ui_px(22))
         self.results.attach(tk.Frame(self.results.canvas, bg=STREAM_DESK["surface"]))
         self.query.trace_add("write", self._refresh)
@@ -7654,7 +7684,10 @@ class _SettingsSearch(tk.Frame):
 
     def add_pages(self, pages):
         for page in pages:
-            self.add(page, page)
+            extra = ""
+            if page == "Music":
+                extra = "Music Identifier & Radio " + self.translations.get("Music Identifier & Radio", "")
+            self.add(page, page, extra)
         # Keep the search index independent of lazy page builders. Do not
         # include live values (passwords, paths, channel names or addresses).
         for page, items in {
@@ -7674,6 +7707,16 @@ class _SettingsSearch(tk.Frame):
                      title + " " + self.translations.get(title, "")
                      for title in (*PANEL_TITLES.values(), "Show dashboard banner", "Reset layout")
                  )),
+            ),
+            "Music": (
+                ("Audio source", "application capture card input source type"),
+                ("Refresh Sources", "windows volume mixer apps"),
+                ("Use for Game Audio", "emulator capture device"),
+                ("Identify What's Playing", "music identifier song detection listen"),
+                ("Play SMW Central Radio", "SPC player listen"),
+                ("Check Cloud Catalog", "online song index refresh"),
+                ("Game Music & Twitch", "share current song viewers"),
+                ("Use & Contribute to Community Song Results", "shared matches"),
             ),
             "File Locations": (
                 ("Clean SMW Base ROM", "patch original"), ("ROM Game-Library Folder", "patched"),
@@ -7752,21 +7795,25 @@ class _SettingsSearch(tk.Frame):
             row = tk.Label(
                 self.results.form, text=self.index[key][0], anchor="w", justify="left",
                 cursor="hand2", padx=self.app._ui_px(14), pady=self.app._ui_px(10),
-                font=("Segoe UI", 11), fg=STREAM_DESK["text_strong"],
+                font=("Segoe UI", 11), fg=STREAM_DESK["text" if i else "text_strong"],
                 bg=STREAM_DESK["surface" if i else "selected"],
             )
             row.pack(fill="x")
             self.app._wrap_to_label_width(row)
             row.bind("<Button-1>", lambda _, index=i: self._choose(index))
+            row.bind("<Motion>", lambda _, index=i: self._select(index))
             self.rows.append(row)
+
+    def _select(self, index):
+        if index != self.selected and self.rows:
+            self.rows[self.selected].configure(bg=STREAM_DESK["surface"], fg=STREAM_DESK["text"])
+            self.selected = index
+            self.rows[index].configure(bg=STREAM_DESK["selected"], fg=STREAM_DESK["text_strong"])
 
     def _move(self, step):
         if self.rows:
-            self.rows[self.selected].configure(bg=STREAM_DESK["surface"])
-            self.selected = (self.selected + step) % len(self.rows)
-            row = self.rows[self.selected]
-            row.configure(bg=STREAM_DESK["selected"])
-            self.results.reveal(row)
+            self._select((self.selected + step) % len(self.rows))
+            self.results.reveal(self.rows[self.selected])
         return "break"
 
     def _choose(self, index):
@@ -7927,9 +7974,9 @@ class InAppOverlayDialog(tk.Frame):
         self._destroying = False
         super().__init__(
             parent,
-            bg="#172235",
+            bg=STREAM_DESK["surface"],
             bd=0,
-            highlightbackground="#355A7C",
+            highlightbackground=STREAM_DESK["border_strong"],
             highlightthickness=1,
         )
         self.place(relx=0.5, rely=0.5, anchor="center")
@@ -8504,64 +8551,66 @@ THEME = {
     "warning": "#F39A21",
 }
 
-# Shared dark application shell approved for the post-1.1.2 redesign.  Keep
-# this separate from THEME: the older Mario palette still supplies semantic
-# accent colors, while every app-wide surface comes from one restrained set of
-# values.  Centralizing these colors also keeps embedded pages, dialogs, menus,
-# tables, and the dashboard visually identical.
+# Star Road colors are shared by the shell, in-app pages and native dialogs.
+# Update the live dictionary in place so existing widgets retain their palette.
 STREAM_DESK = {
-    "window": "#0D1216",
-    "rail": "#11171C",
-    "topbar": "#11171C",
-    "surface": "#12191F",
-    "surface_alt": "#182128",
-    "surface_deep": "#10171C",
-    "selected": "#253039",
-    "border": "#29343C",
-    "border_strong": "#34434D",
-    "text": "#E8EEF1",
-    "text_strong": "#F2F6F8",
-    "muted": "#83909A",
-    "muted_dim": "#71808A",
-    "green": "#6CDB93",
-    "green_dark": "#3A9F61",
-    "yellow": "#EFC75D",
-    "purple": "#8E77CE",
-    "red": "#DF6A71",
-    "orange": "#D99254",
-    "blue": "#2C8CE8",
-    "blue_dark": "#1F6DB5",
-    "shadow": "#070A0D",
+    "window": "#100F20",
+    "rail": "#151428",
+    "topbar": "#18162B",
+    "surface": "#1B192E",
+    "surface_alt": "#28243F",
+    "surface_deep": "#141226",
+    "selected": "#403561",
+    "border": "#3A3654",
+    "border_strong": "#5A507C",
+    "text": "#EAE5FA",
+    "text_strong": "#FBFAFF",
+    "muted": "#C4BFDC",
+    "muted_dim": "#AAA3C6",
+    "green": "#71EDD0",
+    "green_dark": "#4BCEB3",
+    "yellow": "#FFD576",
+    "purple": "#D3BDFF",
+    "red": "#FF909F",
+    "orange": "#FFB18E",
+    "blue": "#7050BF",
+    "blue_dark": "#573A9E",
+    "shadow": "#090814",
+    "scroll": "#9281C4",
+    "action": "#372E56",
+    "alert": "#AE3657",
+    "alert_hover": "#942947",
+    "link": "#ACCBFF",
 }
-
-# Preserve the approved dark colors and pair them with one restrained light
-# palette. STREAM_DESK remains the lookup used by the existing UI builders;
-# it is updated in place when the appearance changes so canvas artwork,
-# responsive redraws, popups, and pages all read the same active colors.
 STREAM_DESK_DARK = dict(STREAM_DESK)
 STREAM_DESK_LIGHT = {
-    "window": "#F2F5F8",
-    "rail": "#FFFFFF",
-    "topbar": "#FFFFFF",
+    "window": "#F2F0FB",
+    "rail": "#F9F8FF",
+    "topbar": "#FDFCFF",
     "surface": "#FFFFFF",
-    "surface_alt": "#E9EFF5",
-    "surface_deep": "#F7F9FB",
-    "selected": "#DCEAF7",
-    "border": "#D5DEE7",
-    "border_strong": "#B8C6D3",
-    "text": "#293B49",
-    "text_strong": "#142633",
-    "muted": "#607382",
-    "muted_dim": "#7A8C99",
-    "green": "#2E9C63",
-    "green_dark": "#22764A",
-    "yellow": "#C58A16",
-    "purple": "#7158B5",
-    "red": "#C84E59",
-    "orange": "#B76527",
-    "blue": "#2878BE",
-    "blue_dark": "#1F6098",
-    "shadow": "#DDE4EA",
+    "surface_alt": "#EDE9FA",
+    "surface_deep": "#F8F6FF",
+    "selected": "#DED5FB",
+    "border": "#D7D0EA",
+    "border_strong": "#ACA1CE",
+    "text": "#373152",
+    "text_strong": "#211C39",
+    "muted": "#5F577A",
+    "muted_dim": "#6A6183",
+    "green": "#08695F",
+    "green_dark": "#06564F",
+    "yellow": "#895900",
+    "purple": "#6337A7",
+    "red": "#B23354",
+    "orange": "#9F461C",
+    "blue": "#6747B7",
+    "blue_dark": "#54369C",
+    "shadow": "#E4DFF2",
+    "scroll": "#8875B5",
+    "action": "#E5DEFA",
+    "alert": "#AA3054",
+    "alert_hover": "#902443",
+    "link": "#394FA5",
 }
 
 # One source of truth for the Stream Desk navigation and Game Modes symbols.
@@ -8575,7 +8624,6 @@ STREAM_DESK_NAVIGATION_ITEMS = (
     ("modes", "super_famicom_controller", "Game Modes"),
     ("smwcentral", "smw_central", "SMW Central"),
     ("language", "language", "Language"),
-    ("music_identifier", "music_note", "Music Identifier & Radio"),
     ("settings", "settings", "Settings"),
 )
 
@@ -14763,23 +14811,35 @@ def rom_builder_fxpak_safe_title(
     return f"SMWC {safe_id}" if safe_id else "SMW Hack"
 
 
+def rom_builder_fxpak_filename(game: dict[str, Any]) -> str:
+    """The original card name, before checking for other cartridges sharing its SRAM."""
+    if game.get("_non_smw_rom"):
+        filename = game.get("filename") or game.get("local_rom_path") or game.get("rom_path")
+        if filename:
+            name = PurePosixPath(str(filename).replace("\\", "/")).name
+            return re.sub(r"[^A-Za-z0-9._ -]+", "_", name).strip(" .") or ("Imported ROM" + Path(name).suffix)
+    return rom_builder_fxpak_safe_title(
+        game.get("title", ""),
+        game.get("smwc_id", ""),
+    ) + ".sfc"
+
+
 def rom_builder_fxpak_relative_rom_path(
     game: dict[str, Any],
 ) -> PurePosixPath:
-    """Build the SD-card-only path while leaving the catalog title intact."""
-    safe_title = rom_builder_fxpak_safe_title(
-        game.get("title", ""),
-        game.get("smwc_id", ""),
-    )
-    return PurePosixPath(
-        rom_builder_alpha_folder(safe_title)
-    ) / (safe_title + ".sfc")
+    """Use the same cartridge stem for mounted copies, USB transfers and launches."""
+    filename = PurePosixPath(rom_builder_fxpak_filename(game))
+    stem = game.get("_fxpak_rom_stem") or game.get("_distinct_rom_stem") or filename.stem
+    folder = "Non-SMW" if game.get("_non_smw_rom") else rom_builder_alpha_folder(stem)
+    return PurePosixPath(folder) / (stem + filename.suffix)
 
 
 def rom_builder_fxpak_title_requires_alias(
     game: dict[str, Any],
 ) -> bool:
-    """Return whether the FXPAK-only filename must replace emoji text."""
+    """Use the built-in launcher whenever title-only lookup would be unsafe."""
+    if game.get("_fxpak_rom_stem"):
+        return True
     original_title = rom_builder_sanitize_filename(
         unicodedata.normalize(
             "NFC",
@@ -14821,14 +14881,6 @@ def rom_builder_alpha_folder(
         return "0-9"
 
     return "#"
-
-
-def rom_builder_normalized_name(
-    name: object,
-) -> str:
-    return normalize_title(
-        rom_builder_sanitize_filename(name)
-    )
 
 
 def rom_builder_exact_filename_key(
@@ -15212,6 +15264,12 @@ def rom_builder_source_variants(
     return variants
 
 
+# The IPS in SMW Central submission 5551 uses offsets that include a
+# copier header. Identify this exact revision by content, even if renamed.
+_TREASURE_HUNT_IPS_SHA256 = "88c3b7c99a315b91467f2f60bb40df8b8677bc324727322623c9c3e5c3cd06df"
+_TREASURE_HUNT_ROM_SHA256 = "d006ac9c01660127e5a618cabc4264abeae4ab3c987469fd6ef7a0210d0fba7d"
+
+
 def rom_builder_apply_patch_with_variants(
     base_rom: bytes,
     patch_path: Path,
@@ -15220,11 +15278,20 @@ def rom_builder_apply_patch_with_variants(
     suffix = patch_path.suffix.casefold()
     errors: list[str] = []
 
-    for variant_name, source in (
-        rom_builder_source_variants(
-            base_rom
-        )
-    ):
+    variants = rom_builder_source_variants(base_rom)
+    if suffix == ".ips" and hashlib.sha256(patch_data).hexdigest() == _TREASURE_HUNT_IPS_SHA256:
+        # IPS has no source checksum. Applying this revision to a bare
+        # base succeeds syntactically but shifts the game by 512 bytes.
+        # The first variant always excludes an existing copier header.
+        source = variants[0][1]
+        result = rom_builder_apply_ips_patch(bytes(512) + source, patch_data)[512:]
+        if hashlib.sha256(result).hexdigest() != _TREASURE_HUNT_ROM_SHA256:
+            raise RomBuilderPatchError(
+                "Could not verify Mario's Treasure Hunt. Check that the base ROM is a clean US copy."
+            )
+        return result, "headered_ips"
+
+    for variant_name, source in variants:
         try:
             if suffix == ".bps":
                 return (
@@ -15581,28 +15648,41 @@ def rom_builder_load_json(
         return None
 
 
+ROM_BUILDER_AMBIGUOUS = "Multiple ROMs match. Select a specific ROM or keep one copy."
+
+
+def rom_builder_inventory_paths(by_name: dict[str, set[Path]]) -> frozenset[str]:
+    """Keep all copies for ID lookup, even when they have identical filenames."""
+    return frozenset(
+        os.path.normcase(os.path.abspath(os.path.expanduser(str(path))))
+        for copies in by_name.values()
+        for path in copies
+    )
+
+
+LOCAL_PLAY_ROM_SUFFIXES = (".sfc", ".smc", ".fig", ".bin")
+
+
 def rom_builder_scan_existing_roms(
     library_root: Path,
-) -> dict[str, Path]:
-    found: dict[str, Path] = {}
+    *,
+    suffixes: tuple[str, ...] = (".sfc", ".smc"),
+) -> dict[str, set[Path]]:
+    found: dict[str, set[Path]] = {}
 
     if not library_root.exists():
         return found
 
     # Walk the library once.  Two separate recursive glob passes were
     # noticeably slow for large libraries stored in OneDrive.
-    for rom_path in library_root.rglob("*"):
-        if rom_path.suffix.casefold() not in {".sfc", ".smc"}:
-            continue
-        key = rom_builder_normalized_name(
-            rom_path.stem
-        )
-
-        if key and key not in found:
-            found[key] = rom_path
-        exact_key = rom_builder_exact_filename_key(rom_path.stem)
-        if exact_key != "exact:" and exact_key not in found:
-            found[exact_key] = rom_path
+    for folder, _, files in os.walk(library_root):
+        for name in files:
+            if not name.casefold().endswith(suffixes):
+                continue
+            rom_path = Path(folder) / name
+            exact_key = rom_builder_exact_filename_key(rom_path.stem)
+            if exact_key != "exact:":
+                found.setdefault(exact_key, set()).add(rom_path)
 
     return found
 
@@ -15611,6 +15691,7 @@ def rom_builder_load_existing_index(
     library_root: Path,
     *,
     existing_paths: set[str] | frozenset[str] | None = None,
+    only_id: str = "",
 ) -> dict[str, Path]:
     by_id: dict[str, Path] = {}
     candidate_indexes = (
@@ -15636,6 +15717,8 @@ def rom_builder_load_existing_index(
             continue
 
         for smwc_id, information in entries.items():
+            if only_id and str(smwc_id) != only_id:
+                continue
             if isinstance(information, dict):
                 path_text = (
                     information.get(
@@ -15677,7 +15760,7 @@ def rom_builder_load_existing_index(
 
 def rom_builder_load_index_inventory_fast(
     library_root: Path,
-) -> tuple[dict[str, Path], dict[str, Path], frozenset[str]]:
+) -> tuple[dict[str, set[Path]], dict[str, Path], frozenset[str]]:
     """Load downloader inventory from its index without walking the library.
 
     The patcher writes ``_library_index.json`` as ROMs are built. Reading
@@ -15686,7 +15769,7 @@ def rom_builder_load_index_inventory_fast(
     Refresh Preview action still performs the authoritative directory scan;
     this fast path is for the initial page paint.
     """
-    by_name: dict[str, Path] = {}
+    by_name: dict[str, set[Path]] = {}
     by_id: dict[str, Path] = {}
     paths: set[str] = set()
     candidate_indexes = (
@@ -15721,12 +15804,9 @@ def rom_builder_load_index_inventory_fast(
                 os.path.abspath(os.path.expanduser(str(rom_path)))
             )
             paths.add(normalized_path)
-            normalized_name = rom_builder_normalized_name(rom_path.stem)
-            if normalized_name and normalized_name not in by_name:
-                by_name[normalized_name] = rom_path
             exact_name = rom_builder_exact_filename_key(rom_path.stem)
-            if exact_name != "exact:" and exact_name not in by_name:
-                by_name[exact_name] = rom_path
+            if exact_name != "exact:":
+                by_name.setdefault(exact_name, set()).add(rom_path)
 
     return by_name, by_id, frozenset(paths)
 
@@ -15743,9 +15823,7 @@ def rom_builder_expected_rom_path(
         library_root
         / rom_builder_alpha_folder(title)
         / (
-            rom_builder_sanitize_filename(
-                title
-            )
+            (game.get("_distinct_rom_stem") or rom_builder_sanitize_filename(title))
             + ".sfc"
         )
     )
@@ -15806,10 +15884,25 @@ def rom_builder_copy_rom_to_sd(
     return destination, "copied"
 
 
+def rom_builder_local_filename_keys(game: dict[str, Any]) -> tuple[str, ...]:
+    """Share exact title and ID variants between Play, Random and bulk transfers."""
+    if game.get("_non_smw_rom") and game.get("filename"):
+        stems = [Path(game["filename"]).stem]
+    else:
+        title = str(game.get("title") or "").strip()
+        tagged = game.get("_distinct_rom_stem") or mister_distinct_rom_stem(game)
+        stems = [tagged, tagged.replace("[SMWC ", "[SMWC #")]
+        if title and not game.get("_distinct_rom_stem"):
+            # Search text can ignore punctuation. A transfer must preserve it,
+            # or a different game can be copied under the requested save name.
+            stems.extend((title, rom_builder_sanitize_filename(title), mister_safe_rom_filename(game)[:-4]))
+    return tuple(dict.fromkeys(rom_builder_exact_filename_key(stem) for stem in stems if stem))
+
+
 def rom_builder_existing_game(
     game: dict[str, Any],
     library_root: Path,
-    existing_by_name: dict[str, Path],
+    existing_by_name: dict[str, set[Path]],
     existing_by_id: dict[str, Path],
     *,
     existing_paths: set[str] | frozenset[str] | None = None,
@@ -15882,54 +15975,22 @@ def rom_builder_existing_game(
             existing_paths is not None
             and normalized_path(expected_path) in existing_paths
         )
-        or (probe_filesystem and expected_path.exists())
+        or (probe_filesystem and expected_path.is_file())
     )
 
-    if expected_path_exists:
-        return (
-            True,
-            "Already in local library",
-            str(expected_path),
-        )
-
-    title_key = rom_builder_normalized_name(
-        game.get("title", "")
-    )
-
-    possible_keys = {
-        title_key,
-        rom_builder_exact_filename_key(game.get("title", "")),
+    # Match direct Play. A catalog path or ID can resolve duplicate copies
+    # above. Neither the default folder nor traversal order proves ownership.
+    candidates = {
+        normalized_path(path): path
+        for key in rom_builder_local_filename_keys(game)
+        for path in existing_by_name.get(key, ())
     }
-
-    if smwc_id:
-        possible_keys.add(
-            rom_builder_normalized_name(
-                str(
-                    game.get("title", "")
-                )
-                + " [SMWC "
-                + smwc_id
-                + "]"
-            )
-        )
-        possible_keys.add(
-            rom_builder_normalized_name(
-                str(
-                    game.get("title", "")
-                )
-                + " [SMWC #"
-                + smwc_id
-                + "]"
-            )
-        )
-
-    for key in possible_keys:
-        if key and key in existing_by_name:
-            return (
-                True,
-                "Already in local library",
-                str(existing_by_name[key]),
-            )
+    if expected_path_exists:
+        candidates[normalized_path(expected_path)] = expected_path
+    if len(candidates) > 1:
+        return False, ROM_BUILDER_AMBIGUOUS, ""
+    if candidates:
+        return True, "Already in local library", str(next(iter(candidates.values())))
 
     return (
         False,
@@ -17394,38 +17455,53 @@ def mister_retroachievements_config_text(
     )
 
 
+def _mister_ra_ini_indexes(lines: list[str]) -> tuple[int | None, list[int]]:
+    """Locate only active main assignments under [RA_*], including commented headers."""
+    first_section = None
+    in_ra = False
+    main_indexes = []
+    for index, line in enumerate(lines):
+        # MiSTer ignores text after ';' and ends section names at ']'.
+        key = line.lstrip("\ufeff").partition(";")[0].strip()
+        if key.startswith(("[", "+")):
+            in_ra = bool(re.match(r"^\[\s*ra_\*\s*]", key, re.IGNORECASE))
+            if in_ra and first_section is None:
+                first_section = index
+        elif in_ra and re.match(r"^main\s*=", key, flags=re.IGNORECASE):
+            main_indexes.append(index)
+    return first_section, main_indexes
+
+
 def mister_retroachievements_ini_text(existing_text: str) -> str:
     """Enable the RetroAchievements MiSTer Main without changing other INI sections."""
-    lines = str(existing_text or "").splitlines()
-    section_start: int | None = None
-    section_end = len(lines)
-    for index, line in enumerate(lines):
-        match = re.match(r"^\s*\[\s*([^]]+?)\s*]\s*$", line)
-        if not match:
-            continue
-        if section_start is not None:
-            section_end = index
-            break
-        if match.group(1).strip().casefold() == "ra_*":
-            section_start = index
-
+    text = str(existing_text or "")
+    newline = "\r\n" if "\r\n" in text else "\n"
+    lines = text.splitlines(keepends=True)
+    section_start, main_indexes = _mister_ra_ini_indexes(lines)
     if section_start is None:
-        if lines and lines[-1].strip():
-            lines.append("")
-        lines.extend(("[RA_*]", "main=MiSTer_RA"))
+        if text and not text.endswith("\n"):
+            text += newline
+        return text + "[RA_*]" + newline + "main=MiSTer_RA" + newline
+    if main_indexes:
+        first = main_indexes[0]
+        for index in reversed(main_indexes):
+            _, marker, comment = lines[index].rstrip("\r\n").partition(";")
+            entry = "main=MiSTer_RA" if index == first else ""
+            if marker:
+                entry += (" " if entry else "") + marker + comment
+            lines[index] = entry + newline if entry else ""
     else:
-        main_indexes = [
-            index
-            for index in range(section_start + 1, section_end)
-            if re.match(r"^\s*main\s*=", lines[index], flags=re.IGNORECASE)
-        ]
-        if main_indexes:
-            lines[main_indexes[0]] = "main=MiSTer_RA"
-            for index in reversed(main_indexes[1:]):
-                del lines[index]
-        else:
-            lines.insert(section_end, "main=MiSTer_RA")
-    return "\n".join(lines).rstrip() + "\n"
+        if not lines[section_start].endswith("\n"):
+            lines[section_start] += newline
+        lines.insert(section_start + 1, "main=MiSTer_RA" + newline)
+    return "".join(lines)
+
+
+def _mister_ra_ini_ready(text: str) -> bool:
+    lines = text.splitlines()
+    _, assignments = _mister_ra_ini_indexes(lines)
+    return (len(assignments) == 1
+            and lines[assignments[0]].partition("=")[2].partition(";")[0].strip() == "MiSTer_RA")
 
 
 def parse_retroachievements_hash_library(payload: bytes | str) -> dict[str, int]:
@@ -22490,8 +22566,8 @@ TRACKER_RATING_GRADIENT_END = "#F07E20"
 TRACKER_SMWC_RATING_GRADIENT_START = "#16A8F5"
 TRACKER_SMWC_RATING_GRADIENT_END = "#F7C928"
 TRACKER_PERCENT_BORDER_COLOR = "#000000"
-TABLE_GRID_LINE_DARK = "#4B7CA3"
-TABLE_GRID_LINE_LIGHT = "#86C5EB"
+TABLE_GRID_LINE_DARK = STREAM_DESK_DARK["border"]
+TABLE_GRID_LINE_LIGHT = STREAM_DESK_LIGHT["border"]
 TABLE_GRID_BORDER_WIDTH = 1
 TRACKER_GRID_BORDER_WIDTH = TABLE_GRID_BORDER_WIDTH
 # Subtle Mario-palette column fills for the full My Tracker data grid.
@@ -23807,6 +23883,30 @@ _TRACKER_CONTROL_LOCALIZATION_ROWS = (
     # English, Australian, Spanish, French, German, Portuguese (Brazil)
     ("Ctrl+F", "Ctrl+F", "Ctrl+F", "Ctrl+F", "Strg+F", "Ctrl+F"),
     (
+        "Choose the language for menus and messages",
+        "Choose the language for menus and messages",
+        "Elige el idioma de los menús y mensajes",
+        "Choisissez la langue des menus et des messages",
+        "Wähle die Sprache für Menüs und Meldungen",
+        "Escolha o idioma dos menus e avisos",
+    ),
+    (
+        "Identify songs or listen to SMW Central Radio",
+        "Identify songs or listen to SMW Central Radio",
+        "Identifica canciones o escucha SMW Central Radio",
+        "Identifiez des morceaux ou écoutez SMW Central Radio",
+        "Erkenne Songs oder höre SMW Central Radio",
+        "Identifique músicas ou ouça a SMW Central Radio",
+    ),
+    (
+        "Search settings or browse by section",
+        "Search settings or browse by section",
+        "Busca ajustes o explora las secciones",
+        "Recherchez un réglage ou parcourez les sections",
+        "Suche nach Einstellungen oder wähle einen Bereich",
+        "Pesquise configurações ou navegue pelas seções",
+    ),
+    (
         "Search Settings", "Search Settings", "Buscar ajustes",
         "Rechercher un réglage", "Einstellungen durchsuchen", "Pesquisar configurações",
     ),
@@ -24156,6 +24256,12 @@ _LOCALIZATION_COMPLETION_ROWS = (
     ("Started", "Iniciado", "Commencé", "Begonnen", "Iniciado"),
     ("SMW Central Rating", "Puntuación de SMW Central", "Note SMW Central", "SMW-Central-Bewertung", "Avaliação do SMW Central"),
     ("Download & Patch Missing Hacks", "Descargar y parchear hacks faltantes", "Télécharger et patcher les hacks manquants", "Fehlende Hacks herunterladen und patchen", "Baixar e aplicar patches aos hacks ausentes"),
+    ("Your Super Mario World history", "Tu historial de Super Mario World", "Votre historique Super Mario World", "Dein Super-Mario-World-Verlauf", "Seu histórico de Super Mario World"),
+    ("Add hack", "Añadir hack", "Ajouter un hack", "Hack hinzufügen", "Adicionar hack"),
+    ("Remove hack", "Quitar hack", "Retirer un hack", "Hack entfernen", "Remover hack"),
+    ("{total} tracked   ·   {done} completed   ·   {active} in progress   ·   {planned} planned", "{total} en seguimiento   ·   {done} completados   ·   {active} en curso   ·   {planned} previstos", "{total} suivis   ·   {done} terminés   ·   {active} en cours   ·   {planned} prévus", "{total} erfasst   ·   {done} abgeschlossen   ·   {active} aktiv   ·   {planned} geplant", "{total} acompanhados   ·   {done} concluídos   ·   {active} em andamento   ·   {planned} planejados"),
+    ("Eight ways to play your hacks", "Ocho formas de jugar a tus hacks", "Huit façons de jouer à vos hacks", "Acht Spielmodi für deine Hacks", "Oito maneiras de jogar seus hacks"),
+    ("Check for updates, sign in, or visit SMW Central", "Busca novedades, inicia sesión o visita SMW Central", "Consultez les nouveautés, connectez-vous ou visitez SMW Central", "Updates suchen, anmelden oder SMW Central besuchen", "Veja atualizações, entre ou visite o SMW Central"),
     ("Minimum rating", "Puntuación mínima", "Note minimale", "Mindestbewertung", "Avaliação mínima"),
     ("Maximum rating", "Puntuación máxima", "Note maximale", "Höchstbewertung", "Avaliação máxima"),
     ("SMW Central Page", "Página de SMW Central", "Page SMW Central", "SMW-Central-Seite", "Página do SMW Central"),
@@ -24863,12 +24969,12 @@ for (
 
 _FULL_UI_LOCALIZATION_ROWS = (
     (
-        "Ready for FXPAK emoji-name repair",
-        "Ready to give that emoji filename an FXPAK-friendly makeover, mate",
-        "Listo para reparar el nombre con emojis en FXPAK",
-        "Prêt à corriger le nom avec emoji pour le FXPAK",
-        "Bereit zur Reparatur des Emoji-Namens für FXPAK",
-        "Pronto para corrigir o nome com emoji no FXPAK",
+        "Ready for FXPAK filename repair",
+        "Ready to fix the FXPAK filename, mate",
+        "Listo para reparar el nombre de archivo en FXPAK",
+        "Prêt à corriger le nom de fichier pour le FXPAK",
+        "Bereit zur Reparatur des FXPAK-Dateinamens",
+        "Pronto para corrigir o nome do arquivo no FXPAK",
     ),
     (
         "Local ROMs with emoji titles will also be uploaded using readable FXPAK-only filenames. Their titles inside the app stay unchanged.",
@@ -24887,12 +24993,12 @@ _FULL_UI_LOCALIZATION_ROWS = (
         "Baixar os hacks ausentes e corrigir os nomes de arquivo do FXPAK para {count} hack(s) correspondente(s)?",
     ),
     (
-        "Existing local ROMs with emoji titles are included for FXPAK upload. Other existing games are skipped.",
-        "Local ROMs with emoji titles are coming along for the FXPAK upload, mate. The other existing games stay put.",
-        "Las ROM locales existentes con emojis en el título se incluyen para subirlas a FXPAK. Los demás juegos existentes se omiten.",
-        "Les ROM locales existantes dont le titre contient des emojis sont incluses dans l’envoi vers le FXPAK. Les autres jeux existants sont ignorés.",
-        "Vorhandene lokale ROMs mit Emojis im Titel werden für den FXPAK-Upload einbezogen. Andere vorhandene Spiele werden übersprungen.",
-        "ROMs locais existentes com emojis no título são incluídas no envio para o FXPAK. Os outros jogos existentes são ignorados.",
+        "Existing local ROMs that need a different FXPAK filename are included. Other existing games are skipped.",
+        "We'll include local ROMs that need a different FXPAK filename, mate. Other existing games stay put.",
+        "Se incluyen las ROM locales que necesitan otro nombre de archivo en FXPAK. Se omiten los demás juegos existentes.",
+        "Les ROM locales qui nécessitent un autre nom de fichier sur le FXPAK sont incluses. Les autres jeux existants sont ignorés.",
+        "Lokale ROMs, die einen anderen FXPAK-Dateinamen benötigen, werden einbezogen. Andere vorhandene Spiele werden übersprungen.",
+        "As ROMs locais que precisam de outro nome de arquivo no FXPAK são incluídas. Os outros jogos existentes são ignorados.",
     ),
     (
         "Uploading existing ROM to FXPAK Pro: {title}",
@@ -24938,6 +25044,9 @@ _FULL_UI_LOCALIZATION_ROWS = (
     ("No catalog changes were applied because your local catalog sequence ({local_sequence}) is newer than the GitHub repository sequence ({sequence}). Your current catalog was preserved.", "No worries, mate — your local catalogue sequence ({local_sequence}) is newer than GitHub’s ({sequence}), so your current catalogue was kept safe.", "No se aplicaron cambios porque la secuencia de tu catálogo local ({local_sequence}) es más reciente que la del repositorio de GitHub ({sequence}). Se conservó tu catálogo actual.", "Aucune modification n’a été appliquée, car la séquence de votre catalogue local ({local_sequence}) est plus récente que celle du dépôt GitHub ({sequence}). Votre catalogue actuel a été conservé.", "Es wurden keine Katalogänderungen angewendet, da Ihre lokale Katalogsequenz ({local_sequence}) neuer als die Sequenz des GitHub-Repositorys ({sequence}) ist. Ihr aktueller Katalog wurde beibehalten.", "Nenhuma alteração foi aplicada porque a sequência do catálogo local ({local_sequence}) é mais recente que a do repositório do GitHub ({sequence}). O catálogo atual foi preservado."),
     ("A download job is already running.", "Hold your horses, mate — a download is already having a go.", "Ya hay una descarga en curso.", "Un téléchargement est déjà en cours.", "Ein Downloadauftrag wird bereits ausgeführt.", "Já há um download em andamento."),
     ("A game launch is already in progress.", "Easy there, mate — a game is already launching.", "Ya se está iniciando un juego.", "Un lancement de jeu est déjà en cours.", "Ein Spiel wird bereits gestartet.", "Um jogo já está sendo iniciado."),
+    ("A game launch or save import is already in progress.", "A game is launching or a save is being imported.", "Ya se está iniciando un juego o importando una partida.", "Un lancement de jeu ou un import de sauvegarde est déjà en cours.", "Ein Spiel wird bereits gestartet oder ein Spielstand importiert.", "Um jogo está sendo iniciado ou um arquivo de salvamento está sendo importado."),
+    ("Waiting for MiSTer to finish saving SRAM…", "Waiting for MiSTer to save SRAM…", "Esperando a que MiSTer termine de guardar la SRAM…", "En attente de la fin de la sauvegarde SRAM de MiSTer…", "Warten, bis MiSTer den SRAM gespeichert hat…", "Aguardando o MiSTer terminar de salvar a SRAM…"),
+    ("The console changed or is busy. Check the profile and try again.", "The console changed or is busy. Check the profile and try again.", "La consola cambió o está ocupada. Comprueba el perfil y vuelve a intentarlo.", "La console a changé ou est occupée. Vérifiez le profil et réessayez.", "Die Konsole wurde gewechselt oder ist belegt. Prüfe das Profil und versuche es erneut.", "O console mudou ou está ocupado. Confira o perfil e tente novamente."),
     ("App rollback is available in an installed release, not while running from source.", "Rollback only works from an installed release, mate — not while running the source code in the shed.", "La restauración de la aplicación está disponible en una versión instalada, no al ejecutarla desde el código fuente.", "La restauration de l’application est disponible dans une version installée, pas lors d’une exécution depuis les sources.", "Die App-Wiederherstellung ist nur in einer installierten Version verfügbar, nicht beim Ausführen aus dem Quellcode.", "A restauração do aplicativo está disponível em uma versão instalada, não durante a execução pelo código-fonte."),
     ("Checking securely for updates...", "Checking the update paddock securely, mate...", "Buscando actualizaciones de forma segura...", "Recherche sécurisée des mises à jour...", "Sichere Suche nach Updates...", "Verificando atualizações com segurança..."),
     ("Downloading and verifying the update package...", "Fetching and checking the update package, mate...", "Descargando y verificando el paquete de actualización...", "Téléchargement et vérification du paquet de mise à jour...", "Updatepaket wird heruntergeladen und überprüft...", "Baixando e verificando o pacote de atualização..."),
@@ -25247,6 +25356,8 @@ _WINDOW_LOCALIZATION_ROWS = (
     ("Added through", "Añadido hasta", "Ajouté jusqu’au", "Hinzugefügt bis", "Adicionado até"),
     ("Add Unmoderated Hack", "Añadir hack no moderado", "Ajouter un hack non modéré", "Nicht moderierten Hack hinzufügen", "Adicionar hack não moderado"),
     ("Expand All", "Expandir todo", "Tout développer", "Alle erweitern", "Expandir tudo"),
+    ("Expand", "Ampliar", "Agrandir", "Vergrößern", "Ampliar"),
+    ("Back to library", "Volver a la biblioteca", "Retour à la bibliothèque", "Zurück zur Bibliothek", "Voltar à biblioteca"),
     ("Jump to alphabetical segment:", "Ir al segmento alfabético:", "Aller à la section alphabétique :", "Zum alphabetischen Abschnitt springen:", "Ir para a seção alfabética:"),
     ("FXPAK Pro SD Card", "Tarjeta SD del FXPAK Pro", "Carte SD du FXPAK Pro", "FXPAK-Pro-SD-Karte", "Cartão SD do FXPAK Pro"),
     ("Refresh SD Card", "Actualizar tarjeta SD", "Actualiser la carte SD", "SD-Karte aktualisieren", "Atualizar cartão SD"),
@@ -25511,7 +25622,13 @@ _RUNTIME_LOCALIZATION_ROWS = (
     ("Save File Imported", "Save file brought in, mate", "Archivo de guardado importado", "Fichier de sauvegarde importé", "Spielstand importiert", "Arquivo de salvamento importado"),
     ('The save file was imported for "{title}".\n\nDestination:\n{destination}\n\nAutomatic backup:\n{backup}', 'The save file was brought in for "{title}", mate.\n\nDestination:\n{destination}\n\nAutomatic backup:\n{backup}', 'El archivo de guardado se importó para "{title}".\n\nDestino:\n{destination}\n\nCopia de seguridad automática:\n{backup}', 'Le fichier de sauvegarde a été importé pour « {title} ».\n\nDestination :\n{destination}\n\nCopie de sauvegarde automatique :\n{backup}', 'Der Spielstand für „{title}“ wurde importiert.\n\nZiel:\n{destination}\n\nAutomatische Sicherung:\n{backup}', 'O arquivo de salvamento foi importado para "{title}".\n\nDestino:\n{destination}\n\nBackup automático:\n{backup}'),
     ('The save file was imported for "{title}".\n\nDestination:\n{destination}', 'The save file was brought in for "{title}", mate.\n\nDestination:\n{destination}', 'El archivo de guardado se importó para "{title}".\n\nDestino:\n{destination}', 'Le fichier de sauvegarde a été importé pour « {title} ».\n\nDestination :\n{destination}', 'Der Spielstand für „{title}“ wurde importiert.\n\nZiel:\n{destination}', 'O arquivo de salvamento foi importado para "{title}".\n\nDestino:\n{destination}'),
-    ("A 512-byte copier header was removed so MiSTer can read the save.", "A 512-byte copier header was removed so MiSTer can read the save, mate.", "Se eliminó un encabezado de copiador de 512 bytes para que MiSTer pueda leer el guardado.", "Un en-tête de copieur de 512 octets a été supprimé afin que le MiSTer puisse lire la sauvegarde.", "Ein 512-Byte-Copier-Header wurde entfernt, damit MiSTer den Speicherstand lesen kann.", "Um cabeçalho de copiador de 512 bytes foi removido para que o MiSTer possa ler o save."),
+    ("A 512-byte copier header was removed from the imported save.", "A 512-byte copier header was removed from the imported save, mate.", "Se eliminó un encabezado de copiador de 512 bytes del archivo importado.", "Un en-tête de copieur de 512 octets a été supprimé de la sauvegarde importée.", "Ein 512-Byte-Copier-Header wurde aus dem importierten Speicherstand entfernt.", "Um cabeçalho de copiador de 512 bytes foi removido do save importado."),
+    ("The imported save contains {size} bytes. Check that it matches the game version. Without a previous save, the expected size may be unknown.",
+     "The imported save contains {size} bytes. Check it matches your game version, mate. Without a previous save, the expected size may be unknown.",
+     "El archivo contiene {size} bytes. Comprueba que coincida con la versión del juego. Sin un archivo anterior, es posible que no se conozca el tamaño esperado.",
+     "La sauvegarde contient {size} octets. Vérifiez qu’elle correspond à la version du jeu. Sans sauvegarde précédente, la taille attendue peut être inconnue.",
+     "Der Speicherstand enthält {size} Bytes. Prüfe, ob er zur Spielversion passt. Ohne vorherigen Speicherstand ist die erwartete Größe eventuell unbekannt.",
+     "O save importado contém {size} bytes. Confira se ele corresponde à versão do jogo. Sem um save anterior, o tamanho esperado pode ser desconhecido."),
     ("MiSTer was safely returned to its menu, the save was installed, and the hack was relaunched.", "MiSTer was safely returned to its menu, the save was installed, and the hack was relaunched, mate.", "MiSTer volvió de forma segura a su menú, se instaló el guardado y se reinició el hack.", "Le MiSTer est revenu en toute sécurité à son menu, la sauvegarde a été installée et le hack a été relancé.", "MiSTer wurde sicher zum Menü zurückgeführt, der Speicherstand wurde installiert und der Hack neu gestartet.", "O MiSTer voltou com segurança ao menu, o save foi instalado e o hack foi reiniciado."),
     ("The save was installed, but the hack could not be relaunched automatically: {error}", "The save was installed, but the hack couldn't be kicked off again automatically, mate: {error}", "El guardado se instaló, pero el hack no pudo reiniciarse automáticamente: {error}", "La sauvegarde a été installée, mais le hack n’a pas pu être relancé automatiquement : {error}", "Der Speicherstand wurde installiert, aber der Hack konnte nicht automatisch neu gestartet werden: {error}", "O save foi instalado, mas o hack não pôde ser reiniciado automaticamente: {error}"),
     ("Save File Import Failed", "Save file import came a cropper", "Error al importar el archivo de guardado", "Échec de l’importation du fichier de sauvegarde", "Spielstandimport fehlgeschlagen", "Falha ao importar arquivo de salvamento"),
@@ -27318,6 +27435,7 @@ _DASHBOARD_DISPLAY_TRANSLATIONS = {
     ),
     "Reset layout": ("Restablecer diseño", "Réinitialiser", "Zurücksetzen", "Restaurar layout"),
     "Add widget": ("Añadir widget", "Ajouter un widget", "Widget hinzufügen", "Adicionar widget"),
+    "All Game Modes": ("Todos los modos de juego", "Tous les modes de jeu", "Alle Spielmodi", "Todos os modos de jogo"),
     "Hide widget": ("Ocultar widget", "Masquer le widget", "Widget ausblenden", "Ocultar widget"),
     "Done": ("Listo", "Terminé", "Fertig", "Concluído"),
     "All widgets are visible.": ("Todos los widgets están visibles.", "Tous les widgets sont visibles.", "Alle Widgets sind sichtbar.", "Todos os widgets estão visíveis."),
@@ -27339,6 +27457,19 @@ _DASHBOARD_DISPLAY_TRANSLATIONS = {
         "Statistiken und Steuerelemente in Widgets aufteilen", "Separar estatísticas e controles em widgets",
     ),
     "Widgets": ("Widgets", "Widgets", "Widgets", "Widgets"),
+    "Stack widgets": ("Apilar widgets", "Empiler les widgets", "Widgets stapeln", "Empilhar widgets"),
+    "Swap columns": ("Intercambiar columnas", "Inverser les colonnes", "Spalten tauschen", "Trocar colunas"),
+    "Show album artwork": ("Mostrar portada", "Afficher la pochette", "Albumcover anzeigen", "Mostrar capa do álbum"),
+    "Choose widgets to show on your dashboard.": (
+        "Elige los widgets para tu panel.", "Choisis les widgets à afficher sur le tableau de bord.",
+        "Wähle die Widgets für dein Dashboard.", "Escolha os widgets para o painel.",
+    ),
+    "Drag widgets to swap places. Drag a corner to resize.": (
+        "Arrastra los widgets para intercambiarlos. Arrastra una esquina para ajustar el tamaño.",
+        "Fais glisser les widgets pour les intervertir. Tire un coin pour les redimensionner.",
+        "Ziehe Widgets zum Tauschen. Ziehe eine Ecke, um die Größe zu ändern.",
+        "Arraste os widgets para trocar de lugar. Arraste um canto para redimensionar.",
+    ),
     "Shortcuts": ("Accesos directos", "Raccourcis", "Schnellzugriffe", "Atalhos"),
     "Now playing": ("Sonando ahora", "En cours de lecture", "Aktueller Titel", "Tocando agora"),
     "Listen": ("Escuchar", "Écouter", "Anhören", "Ouvir"),
@@ -27573,6 +27704,7 @@ _MUSIC_IDENTIFIER_TRANSLATION_ROWS = (
         "Wähle den Emulator oder den Aufnahmeeingang für den Spielton aus.",
         "Selecione o emulador ou a entrada de captura que recebe o áudio do jogo.",
     ),
+    ("Music", "Music", "Música", "Musique", "Musik", "Música"),
     (
         "Music Identifier & Radio",
         "Music Identifier & Radio",
@@ -29135,6 +29267,14 @@ DEFAULT_CONFIG = {
     "ui_scale_percent": 100,
     "start_compact": False,
     "dashboard_show_banner": True,
+    # A built-in view kept separate from the editable, named widget layouts.
+    "dashboard_star_road": True,
+    "star_road_swap": False,
+    "star_road_sleeve": True,
+    "star_road_recent": False,
+    "star_road_layout": {},
+    "star_road_layouts": {},
+    "star_road_active_layout": "Star Road",
     "dashboard_panels": normalize_panels(),
     "dashboard_layouts": {},
     "dashboard_active_layout": "Default",
@@ -29238,12 +29378,14 @@ DEFAULT_CONFIG = {
     },
     "game_mode_filters": {},
     "platform_rom_mappings": {},
+    "mister_ambiguous_sram_stems": {},
     "fxpak_sd_root": "/All_Hacks",
     "fxpak_websocket_url": "ws://localhost:23074",
     "fxpak_device_name": "",
     "fxpak_python_path": "",
     "fxpak_launcher_script_path": "",
     "fxpak_rom_mappings": {},
+    "fxpak_ambiguous_sram_stems": [],
     "mister_host": "MiSTer",
     "mister_ssh_port": 22,
     "mister_ssh_user": "root",
@@ -29253,6 +29395,7 @@ DEFAULT_CONFIG = {
     "mister_profiles": [],
     "active_mister_profile": "",
     "mister_save_sram_after_level": True,
+    "mister_sram_history": [],
     "mister_last_sram_saved_at": "",
     "mister_last_sram_saved_profile": "",
     "mister_last_sram_saved_game": "",
@@ -29735,8 +29878,14 @@ def selected_platform_websocket_url(config: dict[str, Any]) -> str:
 
 def mister_safe_rom_filename(game: dict[str, Any], suffix: str = ".sfc") -> str:
     """Create a portable MiSTer filename while preserving the catalog title."""
+    title = game.get("title", "Unknown")
+    if game.get("_non_smw_rom"):
+        # Keep region and revision tags. Main uses this stem for the save.
+        original = game.get("filename") or game.get("local_rom_path") or game.get("rom_path")
+        if original:
+            title = PurePosixPath(str(original).replace("\\", "/")).stem or title
     safe_title = rom_builder_fxpak_safe_title(
-        str(game.get("title", "Unknown")),
+        str(title),
         str(game.get("smwc_id", "")),
     )
     safe_title = re.sub(r"[<>:\"/\\|?*\x00-\x1f]", "_", safe_title)
@@ -29747,13 +29896,29 @@ def mister_safe_rom_filename(game: dict[str, Any], suffix: str = ".sfc") -> str:
     return safe_title[:180].rstrip(" .") + selected_suffix
 
 
+def mister_distinct_rom_stem(game: dict[str, Any]) -> str:
+    """Give colliding titles separate cartridge and SRAM names, independent of catalog order."""
+    original = mister_safe_rom_filename(game)[:-4]
+    number = str(game.get("smwc_id") or "").strip()
+    if not game.get("_non_smw_rom") and re.fullmatch(r"[0-9]{1,16}", number):
+        tag = f" [SMWC {number}]"
+    else:
+        identity = str(game.get("id") or number or game.get("title") or "")
+        tag = " [ROM " + hashlib.sha256(identity.encode("utf-8")).hexdigest()[:12] + "]"
+    return original[:160 - len(tag)].rstrip(" .") + tag
+
+
 def mister_mgl_text(
     rom_path: str,
     *,
     retroachievements: bool = False,
+    slot: int = 1,
+    rbf: str = "",
 ) -> str:
+    if slot not in (0, 1):
+        raise ValueError("Unknown SNES cartridge slot.")
     root = ET.Element("mistergamedescription")
-    ET.SubElement(root, "rbf").text = (
+    ET.SubElement(root, "rbf").text = rbf or (
         "_RA_Cores/Cores/SNES"
         if retroachievements
         else "_Console/SNES"
@@ -29767,37 +29932,112 @@ def mister_mgl_text(
     file_node = ET.SubElement(
         root,
         "file",
-        # MiSTer's SNES MGL mapping uses file index 0.  Use the full SD-card
-        # path as well: a path relative to games/SNES is instead resolved from
-        # the MGL's own directory and can load the core without the cartridge.
-        {"delay": "2", "type": "f", "index": "0"},
+        # On legacy SNES cores index 1 selects the SPC player.
+        {"delay": "2", "type": "f", "index": str(slot)},
     )
     file_node.set("path", str(PurePosixPath(rom_path)))
     return ET.tostring(root, encoding="unicode") + "\n"
 
 SRAM_BASE_ADDRESS = 0xE00000
 MISTER_SRAM_SIZE = 0x0800
+# SNES_MiSTer maps at most 18 bits of BSRAM. An existing save can be
+# padded, so its file size alone never authorizes a larger live read.
+MISTER_LIVE_SRAM_LIMIT = 256 * 1024
+MISTER_SRAM_SSH_TIMEOUT = 30.0
+MISTER_TRANSFER_TIMEOUT = 60.0
 MISTER_SRAM_SAVE_MAX_BYTES = 16 * 1024 * 1024
+MISTER_SRAM_SNAPSHOT_LIMIT = 48
 SAVE_SLOT_SIZE = 0x8F
 SAVE_SLOT_OFFSETS = {0: 0x000, 1: 0x08F, 2: 0x11E}
 
 
-def mister_sram_save_destination_for_rom_path(rom_path: object) -> str:
-    """Return MiSTer Main's basename-only SNES save path for one ROM."""
+@contextmanager
+def _mister_transfer(client):
+    """Bound one private SSH session, including exec and SFTP channel setup."""
+    expired = threading.Event()
+
+    def disconnect():
+        expired.set()
+        client.close()
+
+    def arm():
+        timer = threading.Timer(MISTER_TRANSFER_TIMEOUT, disconnect)
+        timer.daemon = True
+        timer.start()
+        return timer
+
+    @contextmanager
+    def waiting_for_user():
+        nonlocal timer
+        timer.cancel()
+        try:
+            yield
+        finally:
+            if not expired.is_set():
+                timer = arm()
+
+    timer = None
+    try:
+        timer = arm()
+        yield waiting_for_user
+        if expired.is_set():
+            raise TimeoutError("MiSTer did not respond in time.")
+    except Exception as exc:
+        if expired.is_set():
+            # Preserve any recovery path recorded after a save was replaced.
+            raise TimeoutError(f"The MiSTer connection timed out. {exc}") from exc
+        raise
+    finally:
+        if timer is not None:
+            timer.cancel()
+        client.close()
+
+
+def _mister_command_status(stdout, timeout: float) -> int:
+    """Paramiko's recv_exit_status itself ignores the channel read timeout."""
+    channel = stdout.channel
+    ready = getattr(channel, "exit_status_ready", None)
+    if callable(ready):
+        deadline = time.monotonic() + timeout
+        while not ready():
+            if time.monotonic() >= deadline:
+                channel.close()
+                raise TimeoutError("MiSTer did not finish the command in time.")
+            time.sleep(0.05)
+    return channel.recv_exit_status()
+
+
+def mister_sram_save_destination_for_rom_path(
+    rom_path: object, *, storage_root: str = "/media/fat"
+) -> str:
+    """Main saves under its active storage drive even for ROMs opened from SD."""
     normalized = str(rom_path or "").strip().replace("\\", "/")
     remote_rom = PurePosixPath(normalized)
-    try:
-        relative_rom = remote_rom.relative_to("/media/fat/games/SNES")
-    except ValueError as error:
-        raise ValueError(
-            "The active MiSTer ROM path is not inside /media/fat/games/SNES."
-        ) from error
-    if relative_rom.suffix.casefold() not in {".sfc", ".smc", ".fig", ".bin"}:
+    roots = mister_rom_search_roots("/media/fat/games/SNES", storage_root)
+    if (".." in remote_rom.parts or not normalized.isprintable()
+            or not any(remote_rom.is_relative_to(root) for root in roots)):
+        raise ValueError("The active MiSTer ROM must be inside the SNES games folder on SD or active USB storage.")
+    if remote_rom.suffix.casefold() not in {".sfc", ".smc", ".fig", ".bin"}:
         raise ValueError("The active MiSTer file is not a supported SNES ROM.")
     return str(
-        PurePosixPath("/media/fat/saves/SNES")
+        PurePosixPath(storage_root) / "saves" / "SNES"
         / remote_rom.with_suffix(".sav").name
     )
+
+
+def mister_sram_snapshot_key(
+    rom_path: str, *, profile: str, host: str, port: int, fingerprint: str
+) -> str:
+    """Keep local backup retention separate for each MiSTer and ROM."""
+
+    # A host key follows DHCP changes, but cloned cards can share a key.
+    # Include the captured profile in either case, even after a profile switch.
+    console = ["key", fingerprint] if fingerprint else [
+        "host", normalize_mister_host(host).casefold(), port
+    ]
+    identity = json.dumps([profile.strip().casefold(), console, rom_path])
+    # The old ROM-only folders have 12 hex digits. Never prune those backups.
+    return hashlib.sha256(identity.encode("utf-8")).hexdigest()[:24]
 
 
 SMW_SRAM_BACKUP_SLOT_DELTA = 0x1AD
@@ -29811,25 +30051,88 @@ class MisterSramCoreSupportError(RuntimeError):
     """The selected MiSTer lacks the tracker's core-owned SRAM flush command."""
 
 
+class MisterSramGameChangedError(RuntimeError):
+    """The live cartridge or the console's mount changed during a save."""
+
+
+class MisterSramBlankError(RuntimeError):
+    """The live cartridge has no usable SRAM data to write yet."""
+
+
+def mister_live_sram_size(
+    sftp, rom_path: str | Path, *, unknown: int | None = MISTER_SRAM_SIZE,
+) -> int | None:
+    """Read just the candidate headers of a remote ROM or a local first import."""
+    # Main's support/snes/snes.cpp uses the SNES RAM size exponent at
+    # header + 0x18 for these boards. Special chips can override that field.
+    # Do not guess sizes from another file, or read a ROM into the tracker.
+    headers = (
+        (0x7FC0, (0x20, 0x23)),  # LoROM and SA-1
+        (0xFFC0, (0x21,)),       # HiROM
+        (0x40FFC0, (0x25,)),     # ExHiROM
+    )
+    try:
+        local = Path(rom_path) if sftp is None else None
+        size = (local.stat() if local is not None else sftp.stat(rom_path)).st_size
+        if not isinstance(size, int) or size < 0x8000 or size % 0x8000 not in (0, 512):
+            return unknown
+        copier = size % 0x8000
+        candidates = set()
+        with (local.open("rb") if local is not None else sftp.open(rom_path, "rb")) as rom:
+            for offset, allowed in headers:
+                if offset + copier + 64 > size:
+                    continue
+                rom.seek(offset + copier)
+                header = rom.read(64)
+                if len(header) != 64 or header[0x3D] < 0x80:
+                    continue
+                mapper = header[0x15] & ~0x10
+                types = (0x32, 0x33, 0x34, 0x35) if mapper == 0x23 else (0x01, 0x02)
+                if mapper not in allowed or header[0x16] not in types:
+                    continue
+                complement = int.from_bytes(header[0x1C:0x1E], "little")
+                checksum = int.from_bytes(header[0x1E:0x20], "little")
+                if checksum in (0, 0xFFFF) or checksum ^ complement != 0xFFFF:
+                    continue
+                exponent = header[0x18]
+                if not 1 <= exponent <= 8:
+                    return unknown
+                candidates.add(1024 << exponent)
+        if len(candidates) == 1:
+            return candidates.pop()
+    except (FileNotFoundError, PermissionError):
+        if sftp is None:
+            raise
+        # Some installations expose the mount and save but not the ROM.
+        pass
+    return unknown
+
+
 def mister_sram_core_flush_verification(
     acknowledgement: object,
     live_sram: bytes,
     saved_sram: bytes,
+    *,
+    previous_sram: bytes | None = None,
 ) -> str:
     """Verify the core saved the same SRAM bytes sampled on that ROM mount."""
     ack = str(acknowledgement or "").strip().casefold()
     if ack not in {"saved", "no-write"}:
         raise RuntimeError(f"MiSTer rejected the SRAM save request ({ack}).")
     if (
-        len(live_sram) != MISTER_SRAM_SIZE
-        or len(saved_sram) < MISTER_SRAM_SIZE
-        or saved_sram[:MISTER_SRAM_SIZE] != live_sram
-        or (ack == "no-write" and saved_sram != live_sram)
+        not MISTER_SRAM_SIZE <= len(live_sram) <= MISTER_LIVE_SRAM_LIMIT
+        or len(live_sram) & (len(live_sram) - 1)
+        or saved_sram[:len(live_sram)] != live_sram
+        # A padded no-write must match the entire pre-flush file as well
+        # as the live prefix. Never infer that unseen bytes were saved.
+        or (ack == "no-write" and saved_sram != live_sram and saved_sram != previous_sram)
     ):
         raise RuntimeError(
             "The on-disk SRAM does not match the current game's live SRAM. "
             "The previous save backup was kept."
         )
+    if len(saved_sram) != len(live_sram):
+        return f"partial SRAM match ({len(live_sram)} of {len(saved_sram)} bytes)"
     return "core write and SRAM match" if ack == "saved" else "already saved"
 
 
@@ -30197,6 +30500,40 @@ def remove_fxpak_timestamp(filename: str) -> str:
     ).strip()
 
 
+class FxpakCardInventory:
+    """What a completed recursive scan verified, limited to the selected folder."""
+
+    def __init__(self, root: str, paths: Iterable[str]):
+        self.prefix = root.rstrip("/").casefold() + "/"
+        self.by_stem: dict[str, dict[str, str]] = {}
+        self.update(paths)
+
+    @staticmethod
+    def _key(path: str) -> str:
+        return rom_builder_exact_filename_key(remove_fxpak_timestamp(PurePosixPath(path).stem))
+
+    def update(self, paths: Iterable[str], *, removed: bool = False) -> None:
+        for path in paths:
+            folded = path.casefold()
+            if not folded.startswith(self.prefix) or ".." in PurePosixPath(path).parts:
+                continue
+            key = self._key(path)
+            matches = dict(self.by_stem.get(key, {}))
+            if removed:
+                matches.pop(folded, None)
+            else:
+                matches[folded] = path
+            self.by_stem[key] = matches
+
+    def unique_path(self, name: str) -> str:
+        matches = self.by_stem.get(self._key(name))
+        return next(iter(matches.values())) if matches and len(matches) == 1 else ""
+
+    def excludes(self, path: str) -> bool:
+        folded = path.casefold()
+        return folded.startswith(self.prefix) and folded not in self.by_stem.get(self._key(path), {})
+
+
 def remove_trailing_version(filename: str) -> str:
     patterns = [
         r"\s+v(?:er(?:sion)?)?[\s._-]*\d+(?:[\s._-]*\d+)*$",
@@ -30229,7 +30566,10 @@ def remove_trailing_version(filename: str) -> str:
 
 
 def clean_rom_filename(rom_path: str) -> str:
-    filename = PurePosixPath(str(rom_path).replace("\\", "/")).stem
+    path = PurePosixPath(str(rom_path).replace("\\", "/"))
+    # RetroArch normally returns an extensionless basename, which can itself
+    # contain periods. Only remove a recognized file suffix.
+    filename = path.stem if path.suffix.casefold() in {".sfc", ".smc", ".fig", ".bin", ".zip", ".7z"} else path.name
     filename = remove_fxpak_timestamp(filename)
     filename = remove_trailing_version(filename)
     return filename.strip()
@@ -31007,13 +31347,22 @@ def load_config() -> dict[str, Any]:
             pass
 
     config["ui_scale_percent"] = normalize_ui_scale_percent(config["ui_scale_percent"])
+    if not isinstance(config["mister_sram_history"], list):
+        config["mister_sram_history"] = []
     config["dashboard_panels"] = normalize_panels(
         saved.get("dashboard_panels"), config.get("dashboard_show_banner", True)
     )
     config.update(dashboard_layouts.normalize_layouts(config))
-    for key in ("start_compact", "dashboard_show_banner"):
+    for key in ("start_compact", "dashboard_show_banner", "dashboard_star_road",
+                "star_road_swap", "star_road_sleeve", "star_road_recent"):
         if not isinstance(config[key], bool):
             config[key] = DEFAULT_CONFIG[key]
+
+    # The first Star Road preview persisted False even when the user only
+    # clicked Done in Customize. Recover once, keeping every classic grid.
+    if saved.get("dashboard_star_road") is False and "star_road_layouts" not in saved:
+        config["dashboard_star_road"] = True
+    config.update(dashboard_layouts.normalize_star_layouts(config))
 
     # Do not surprise established users with the new welcome page after an
     # update.  A completed legacy first-run health check is treated as an
@@ -31457,30 +31806,34 @@ def livesplit_server_is_running(
 
 
 class _LiveMusicSlotReader:
-    """Keep optional AddmusicK reads off the timer/death polling socket.
+    """Keep optional song reads off the timer/death polling socket.
 
     A late reply to a timed-out GetAddress is indistinguishable from the
     next WRAM reply. Only this reader's own socket may see such a reply.
     """
 
-    def __init__(self, url: str, device: str, send_request: Callable):
+    def __init__(self, url: str, device: str, send_request: Callable, address=AMK_SLOT_ADDRESS):
         self.url = url
         self.device = device
         self.send_request = send_request
+        self.address = address
         self.socket = None
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="AMK")
         self.pending: Future[int] | None = None
         self.context: tuple[int, int] | None = None
 
-    def _read(self) -> int:
+    def _attach(self) -> None:
         if self.socket is None:
             self.socket = websocket.create_connection(self.url, timeout=0.5)
             self.send_request(self.socket, "Name", ["SMW Stream Tracker Music"])
             self.send_request(self.socket, "Attach", [self.device])
-        self.send_request(self.socket, "GetAddress", [AMK_SLOT_ADDRESS, "1"])
+
+    def _read(self) -> int:
+        self._attach()
+        self.send_request(self.socket, "GetAddress", [self.address, "1"])
         data = self.socket.recv()
         if not isinstance(data, bytes) or len(data) != 1:
-            raise ValueError("Missing AddmusicK slot byte")
+            raise ValueError("Missing music slot byte")
         return data[0]
 
     def poll(self, context: tuple[int, int], confirm: int | None = None) -> int | None:
@@ -31514,6 +31867,147 @@ class _LiveMusicSlotReader:
         self.pool.shutdown(wait=False)
 
 
+class _SA1MusicContextReader(_LiveMusicSlotReader):
+    """Read only the music context from SA-1 Pack BW-RAM on its own socket.
+
+    $40:0100-$40:1FFF are the relocated game state on the supported builds.
+    The direct page (including $71) is in a different memory region. Never
+    mix those addresses from the normal WRAM snapshot with this context.
+    """
+
+    def __init__(self, url: str, device: str, send_request: Callable):
+        super().__init__(url, device, send_request)
+        self.sample: Future[dict[str, int]] | None = None
+        self.started = 0.0
+        self.next_read = 0.0
+        self.closed = threading.Event()
+
+    def close(self) -> None:
+        self.closed.set()
+        super().close()
+
+    def _check_active(self) -> None:
+        if self.closed.is_set() or time.monotonic() - self.started > 1.0:
+            raise TimeoutError("SA-1 music sample expired")
+
+    def _window(self, offset: int, size: int) -> bytes:
+        # The SNES bridge places cartridge RAM at E00000. Unsupported
+        # bridges must fail closed instead of reusing a previous track.
+        self._check_active()
+        self.send_request(self.socket, "GetAddress", [f"{0xe00000+offset:X}", f"{size:X}"])
+        data = bytearray()
+        while len(data) < size:
+            part = self.socket.recv()
+            self._check_active()
+            if not isinstance(part, bytes) or not part or len(part) > size - len(data):
+                raise ValueError("Incomplete SA-1 music context")
+            data.extend(part)
+        return bytes(data)
+
+    def _snapshot(self) -> dict[str, int]:
+        self._check_active()
+        self._attach()
+        before = self._window(0x100, 13)
+        mode = before[0]
+        if mode > 0x29:
+            raise ValueError("Invalid SA-1 game mode")
+        if mode not in (LEVEL_MODE, OVERWORLD_MODE):
+            return {"mode": mode}
+        music = self._window(0xdb3, 0x28)
+        result = {"mode": mode, "music_track": music[-1]}
+        if mode == OVERWORLD_MODE:
+            players = self._window(0x1f11, 2)
+            if music[0] > 1 or players[music[0]] > 6:
+                return {}
+            result["music_submap"] = players[music[0]]
+        else:
+            room = int.from_bytes(before[11:13], "little")
+            state = self._window(0x13bf, 0x1493 - 0x13bf + 1)
+            if room > 0x1ff or state[0] == 0xff or state[0x13d4 - 0x13bf] > 1:
+                return {}
+            result.update(level_number=room, translevel=state[0],
+                          paused=state[0x13d4 - 0x13bf], level_end_timer=state[-1])
+        # Use stable mode, save slot and room boundaries. Ignore unrelated
+        # fields such as the entrance timer that can change on every frame.
+        after = self._window(0x100, 13)
+        if before[0] != after[0] or (mode == LEVEL_MODE and before[10:] != after[10:]):
+            return {}
+        return result
+
+    def poll_context(self) -> dict[str, int] | None:
+        now = time.monotonic()
+        if self.sample is not None:
+            self._check_active()
+            if not self.sample.done():
+                return None
+            sample, self.sample = self.sample, None
+            return sample.result()
+        if now >= self.next_read:
+            self.started = now
+            self.next_read = now + 0.15
+            self.sample = self.pool.submit(self._snapshot)
+        return None
+
+
+class _MisterLaunch:
+    """One confirmed launch or live mount, valid only on its original console."""
+
+    def __init__(self, console: str, path: str, game: dict[str, Any], launched_at: float):
+        self.console = console
+        self.path = path
+        self.titles = {normalize_title(game.get("title")), normalize_title(clean_rom_filename(path))}
+        if not game.get("_non_smw_rom"):
+            self.titles.add("supermarioworld")
+        self.launched_at = launched_at
+        self.observed = False
+        self.header = b""
+        self.from_mount = False
+
+    def observe(self, reported: str, title: str, header: bytes, wram_only: bool) -> str | None:
+        """Return None to discard the launch, or an empty path while the core loads."""
+        if not self.observed and time.monotonic() - self.launched_at > 45.0:
+            return None
+        if reported:
+            # A real path takes precedence, including a different directory
+            # containing the same filename. Some bridges only expose the name.
+            name = reported.replace("\\", "/")
+            if name != self.path and name != PurePosixPath(self.path).name:
+                return None
+        elif title:
+            # Many hacks retain the stock title. Bind the complete header,
+            # including the ROM checksum, so a later change invalidates it.
+            if normalize_title(title) not in self.titles:
+                return None
+            if self.header and self.header != header:
+                return None
+            self.header = header
+        elif wram_only and self.header:
+            # Do not carry an old cartridge over to a different bridge mode.
+            return None
+        elif not wram_only:
+            return None if self.observed else ""
+        self.observed = True
+        return self.path
+
+
+class _MisterMountProbe:
+    """Read the mounted filename once, without blocking the tracking thread."""
+
+    def __init__(self, key: tuple, reader: Callable, settings: dict, header: bytes):
+        self.key = key
+        self.deadline = time.monotonic() + 4.0
+        self.result: Future[str] = Future()
+        self.consumed = False
+
+        def read():
+            try:
+                self.result.set_result(reader(settings, header))
+            except Exception as error:
+                self.result.set_exception(error)
+
+        threading.Thread(target=read, name="MiSTer mounted game", daemon=True).start()
+
+
 class TrackerWorker:
     def __init__(
         self,
@@ -31526,7 +32020,7 @@ class TrackerWorker:
         self.thread: threading.Thread | None = None
 
         self.command_queue: queue.Queue[
-            str | tuple[str, str, Future[bytes]]
+            str | tuple[str, str, Future[bytes], int]
         ] = queue.Queue()
 
         self.game_started = False
@@ -31641,6 +32135,7 @@ class TrackerWorker:
         # as the death cycle is complete instead of waiting for three perfect
         # gameplay samples (which loses rapid or unusual hack deaths).
         self.death_latch_saw_lives_drop = False
+        self.death_latch_from_retry = False
         # Some retry systems reload the current level/checkpoint without
         # showing a retry prompt, decrementing the vanilla lives byte, or
         # leaving $71 = $09 visible long enough for a USB sample.  Preserve
@@ -31657,6 +32152,9 @@ class TrackerWorker:
         # retry identity used by the no-death-byte fallback.
         self.last_gameplay_level_number: int | None = None
         self.death_retry_origin_level_number: int | None = None
+        # A short animation can precede a return to a different checkpoint
+        # room. It cannot confirm a death by itself without a matching lock.
+        self.death_retry_animation_until = 0.0
         self.intentional_level_transition_pending = False
         # File selection/loading can expose a stale $71 = 09 or a lives-byte
         # handoff. Require one normal playable sample before accepting either
@@ -31692,12 +32190,36 @@ class TrackerWorker:
         self.pending_catalog_launch_game: dict[str, Any] = {}
         self.pending_catalog_launch_path = ""
         self.pending_catalog_launch_at = 0.0
+        self._mister_launch: _MisterLaunch | None = None
+        self.mister_game_reader: Callable[[dict, bytes], str] | None = None
+        self._mister_probe: _MisterMountProbe | None = None
+        self._loaded_rom_header = b""
+        self._loaded_header_address = 0
+        self._rom_probe: RomProbe | None = None
+        self.verified_live_rom: tuple[str, str, str, str] | None = None
+        self.live_rom_music_blocked = False
+        self._verified_smwc_id = ""
+        self._retroarch_empty = False
+        self._retroarch_crc = None
+        self._retroarch_seen_at = 0.0
+        self._wram_launch: tuple[str, str, float] | None = None
+        self._active_revision = None
         self.current_mode: int | None = None
         self.current_translevel: int | None = None
         self.current_music_track: int | None = None
         self.amk_tracking_enabled = False
+        self.audio_only_music = False
+        self.legacy_music = None
+        self._active_legacy_music = None
+        self.music_sa1 = False
+        self._sa1_music_key = None
+        self._sa1_music_reader: _SA1MusicContextReader | None = None
         self.amk_song_slots: frozenset[int] = frozenset()
         self.original_music_map: bytes | None = None
+        self.original_music_map_slots = OriginalMusic.map_slots
+        self.music_submap_offset = 0x1F11
+        self.music_audio_title = False
+        self._music_video_frame = 0
         self.original_music_title = 0
         self._amk_held_level: int | None = None
         self._amk_finished_level: int | None = None
@@ -31715,6 +32237,7 @@ class TrackerWorker:
         self._amk_candidate: tuple[int, int, int] | None = None
         self._amk_reader: _LiveMusicSlotReader | None = None
         self._amk_unavailable = False
+        self._amk_retry_at = 0.0
 
         # Legacy workbook writes are retained only for optional export/import compatibility.
         self.spreadsheet_update_lock = threading.Lock()
@@ -31907,7 +32430,11 @@ class TrackerWorker:
         """Release the SNES bridge while an exclusive SD-file job runs."""
         with self.connection_gate_lock:
             self.connection_pause_event.set()
-        return self.connection_released_event.wait(max(0.1, timeout))
+        if self.connection_released_event.wait(max(0.1, timeout)):
+            return True
+        # A failed pause has no owner to resume tracking in the caller.
+        self.resume_connection()
+        return False
 
     def resume_connection(self) -> None:
         with self.connection_gate_lock:
@@ -31999,6 +32526,9 @@ class TrackerWorker:
             {
                 "game": dict(game or {}),
                 "rom_path": str(rom_path or ""),
+                "launched_at": time.monotonic(),
+                "console": (platform_mapping_key(self.config, "MiSTer")
+                            if self.config.get("selected_platform") == "MiSTer" else ""),
             },
             ensure_ascii=False,
             separators=(",", ":"),
@@ -32155,27 +32685,35 @@ class TrackerWorker:
         )
         self.command_queue.put("mister_sram_snapshot:" + payload)
 
-    def confirm_mister_sram_snapshot(self, host: str, rom_path: str) -> bytes:
+    def confirm_mister_sram_snapshot(
+        self, host: str, rom_path: str, size: int = MISTER_SRAM_SIZE,
+    ) -> bytes:
         """Sample on the existing tracking connection from a save worker."""
         result: Future[bytes] = Future()
-        self.command_queue.put((host, rom_path, result))
+        self.command_queue.put((host, rom_path, result, size))
         try:
             return result.result(timeout=5)
         finally:
             result.cancel()
 
-    def _read_mister_sram_snapshot(self, ws: websocket.WebSocket) -> bytes:
-        sram_payload = self.read_memory(
-            ws, f"{SRAM_BASE_ADDRESS:X}", MISTER_SRAM_SIZE
-        )
-        if len(sram_payload) != MISTER_SRAM_SIZE:
-            raise RuntimeError(
-                f"expected {MISTER_SRAM_SIZE} bytes, received "
-                f"{len(sram_payload)}"
-            )
-        if not any(value not in {0x00, 0xFF} for value in sram_payload):
-            raise RuntimeError("the live SRAM buffer is blank")
-        return sram_payload
+    def _read_mister_sram_snapshot(
+        self, ws: websocket.WebSocket, size: int = MISTER_SRAM_SIZE,
+    ) -> bytes:
+        if not MISTER_SRAM_SIZE <= size <= MISTER_LIVE_SRAM_LIMIT or size & (size - 1):
+            raise ValueError("Unsupported MiSTer live SRAM size.")
+        # Keep each request within the bridge's existing 2 KiB transfer size.
+        payload = bytearray()
+        deadline = time.monotonic() + 4.5
+        for offset in range(0, size, MISTER_SRAM_SIZE):
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Timed out while reading live MiSTer SRAM.")
+            chunk = self.read_memory(ws, f"{SRAM_BASE_ADDRESS + offset:X}", MISTER_SRAM_SIZE)
+            if len(chunk) != MISTER_SRAM_SIZE:
+                raise RuntimeError("The live MiSTer SRAM sample was incomplete.")
+            payload.extend(chunk)
+        # This may only be the first block of a larger cartridge. Reject
+        # blank data after the save worker knows the full probe size.
+        return bytes(payload)
 
     def send_mister_sram_save_event(
         self,
@@ -32197,9 +32735,15 @@ class TrackerWorker:
                 show_status=False,
             )
             return
+        # Publish before reading so a simultaneous Play click can see the
+        # checkpoint even before the UI has scheduled its delayed flush.
+        receipt = Future()
+        self.mister_sram_receipt = receipt
+        connection = self.config.copy()
         try:
             sram_payload = self._read_mister_sram_snapshot(websocket_connection)
         except Exception as error:
+            receipt.set_result(False)
             self.log(
                 f"Could not capture live MiSTer SRAM: {error}",
                 show_status=False,
@@ -32208,22 +32752,32 @@ class TrackerWorker:
                 "mister_sram_save_failed",
                 reason=str(reason or "safe gameplay boundary"),
                 error=str(error),
+                source_worker=id(self),
+                target=dict(
+                    profile=connection.get("active_mister_profile"),
+                    host=connection.get("mister_host"),
+                    port=connection.get("mister_ssh_port"),
+                    fingerprint=connection.get("mister_ssh_fingerprint"),
+                    rom_path=rom_path,
+                ),
             )
             return
         self.send_event(
             "mister_sram_save",
+            receipt=receipt,
             reason=str(reason or "safe gameplay boundary"),
             rom_path=rom_path,
             sram_payload=sram_payload,
             mister_host=normalize_mister_host(
-                self.config.get("mister_host", "MiSTer")
+                connection.get("mister_host", "MiSTer")
             ),
             mister_ssh_user=(
-                str(self.config.get("mister_ssh_user", "root")).strip() or "root"
+                str(connection.get("mister_ssh_user", "root")).strip() or "root"
             ),
-            mister_ssh_port=self.config.get("mister_ssh_port", 22),
+            mister_ssh_port=connection.get("mister_ssh_port", 22),
+            mister_ssh_fingerprint=connection.get("mister_ssh_fingerprint", ""),
             mister_profile=str(
-                self.config.get("active_mister_profile", "MiSTer") or "MiSTer"
+                connection.get("active_mister_profile", "MiSTer") or "MiSTer"
             ),
         )
     def log(self, message: str, show_status: bool = True) -> None:
@@ -32473,14 +33027,6 @@ class TrackerWorker:
                 self.level_death_count,
             ) = self.get_saved_level_progress(self.level_id)
             self.load_level_time_into_livesplit()
-            if (
-                self.level_finished
-                or self.timers_paused
-                or self.level_manual_paused
-                or self.level_livesplit_overworld_paused
-            ):
-                self.send_livesplit_command("level", "pause")
-                self.level_livesplit_running = False
         else:
             self.level_death_count = 0
         self.previous_player_state = None
@@ -32496,6 +33042,7 @@ class TrackerWorker:
         self.death_retry_origin_level = None
         self.last_gameplay_level_number = None
         self.death_retry_origin_level_number = None
+        self.death_retry_animation_until = 0.0
         self.intentional_level_transition_pending = False
         # File selection/loading can expose a stale $71 = 09 or a lives-byte
         # handoff. Require one normal playable sample before accepting either
@@ -32587,6 +33134,28 @@ class TrackerWorker:
         secs, millis = divmod(remainder, 1000)
         return f"{hours}:{minutes:02d}:{secs:02d}.{millis:03d}"
 
+    def _game_timer_can_run(self) -> bool:
+        return (
+            self.game_started
+            and not self.game_finished
+            and not self.timers_paused
+            and not self.game_manual_paused
+            and not self.game_livesplit_overworld_paused
+            and not self.retroarch_focus_paused
+        )
+
+    def _level_timer_can_run(self) -> bool:
+        # During the opening transition the clock already exists, even
+        # though the game has not yet reported the first playable level.
+        return (
+            (self.level_id is not None or self.level_prestart_tracking)
+            and not self.level_finished
+            and not self.timers_paused
+            and not self.level_manual_paused
+            and not self.level_livesplit_overworld_paused
+            and not self.retroarch_focus_paused
+        )
+
     def load_game_time_into_livesplit(self) -> None:
         saved_time = self.format_livesplit_time(self.game_elapsed)
 
@@ -32602,8 +33171,10 @@ class TrackerWorker:
         )
         self.send_livesplit_command("game", "switchto gametime")
         self.send_livesplit_command("game", "unpausegametime")
+        if not self._game_timer_can_run():
+            self.send_livesplit_command("game", "pause")
 
-    def load_level_time_into_livesplit(self) -> None:
+    def load_level_time_into_livesplit(self, *, keep_stopped: bool = False) -> None:
         override_time = self.format_livesplit_time(
             self.level_elapsed
         )
@@ -32632,6 +33203,11 @@ class TrackerWorker:
             "level",
             "unpausegametime",
         )
+        # Restoring a time requires starting LiveSplit. Reapply any pause
+        # immediately so a new level or an edit cannot restart a stopped run.
+        self.level_livesplit_running = not keep_stopped and self._level_timer_can_run()
+        if not self.level_livesplit_running:
+            self.send_livesplit_command("level", "pause")
 
     def send_livesplit_command(
         self,
@@ -32822,23 +33398,6 @@ class TrackerWorker:
             level_text,
         )
 
-        game_running = (
-            self.game_started
-            and not self.game_finished
-            and not self.timers_paused
-            and not self.game_manual_paused
-            and not self.game_livesplit_overworld_paused
-            and not self.retroarch_focus_paused
-        )
-        level_running = (
-            (self.level_id is not None or self.level_prestart_tracking)
-            and not self.level_finished
-            and not self.timers_paused
-            and not self.level_manual_paused
-            and self.level_livesplit_running
-            and not self.retroarch_focus_paused
-        )
-
         self.send_event(
             "timers",
             game=game_text,
@@ -32847,8 +33406,8 @@ class TrackerWorker:
             game_finished=self.game_finished,
             level_finished=self.level_finished,
             timers_paused=self.timers_paused,
-            game_running=game_running,
-            level_running=level_running,
+            game_running=self._game_timer_can_run(),
+            level_running=self.level_livesplit_running and self._level_timer_can_run(),
         )
 
     def write_no_game_files(self) -> None:
@@ -32862,6 +33421,10 @@ class TrackerWorker:
     def reset_all_timers_for_new_rom(self) -> None:
         self.amk_tracking_enabled = False
         self.original_music_map = None
+        self.original_music_map_slots = OriginalMusic.map_slots
+        self.music_submap_offset = 0x1F11
+        self.music_audio_title = False
+        self.legacy_music = None
         self._stop_amk_reader()
         self.cancel_streamerbot_level_session("ROM changed")
         self.game_started = False
@@ -32893,6 +33456,7 @@ class TrackerWorker:
         self.death_retry_origin_level = None
         self.last_gameplay_level_number = None
         self.death_retry_origin_level_number = None
+        self.death_retry_animation_until = 0.0
         self.intentional_level_transition_pending = False
         self.death_startup_guard_active = False
         self.displayed_exit_count = None
@@ -33135,7 +33699,7 @@ class TrackerWorker:
                 return
 
             if isinstance(command, tuple):
-                host, rom_path, result = command
+                host, rom_path, result, size = command
                 if not result.set_running_or_notify_cancel():
                     continue
                 try:
@@ -33149,19 +33713,23 @@ class TrackerWorker:
                         ) != host
                     ):
                         raise RuntimeError("The MiSTer tracking connection changed.")
-                    self.send_request(ws, "Info")
-                    active_rom = self.find_rom_path_in_info(
-                        json.loads(ws.recv()).get("Results", [])
-                    )
-                    if active_rom != rom_path:
-                        raise RuntimeError("The active MiSTer game changed.")
-                    result.set_result(self._read_mister_sram_snapshot(ws))
+                    # SNID usually reports "No Info" instead of a filename.
+                    # Repeat normal live identification on this same socket.
+                    # The save thread separately verifies the full mount path,
+                    # session token and destination before requesting a write.
+                    active_rom = self.get_loaded_rom_path(ws)
+                    if (not active_rom or active_rom != rom_path
+                            or getattr(self, "previous_rom_path", rom_path) != rom_path):
+                        raise MisterSramGameChangedError("The active MiSTer game changed.")
+                    result.set_result(self._read_mister_sram_snapshot(ws, size))
                 except Exception as error:
                     result.set_exception(error)
                 continue
 
             if command == "refresh_console":
                 try:
+                    if self.config.get("selected_platform", "FXPAK Pro") != "FXPAK Pro":
+                        raise RuntimeError("The connected platform is not an FXPAK Pro.")
                     if ws is None:
                         raise RuntimeError(
                             "The FXPAK Pro connection is not ready for reset"
@@ -33255,6 +33823,11 @@ class TrackerWorker:
                     except (TypeError, ValueError, json.JSONDecodeError):
                         launch_payload = {}
 
+                console = launch_payload.get("console", "")
+                if console and (self.config.get("selected_platform") != "MiSTer"
+                                or console != platform_mapping_key(self.config, "MiSTer")):
+                    continue
+                self.pending_catalog_launch_console = console
                 launched_game = launch_payload.get("game", {})
                 if isinstance(launched_game, dict):
                     self.pending_catalog_launch_game = dict(launched_game)
@@ -33263,11 +33836,27 @@ class TrackerWorker:
                 self.pending_catalog_launch_path = str(
                     launch_payload.get("rom_path", "") or ""
                 ).strip()
-                self.pending_catalog_launch_at = (
-                    time.monotonic()
-                    if self.pending_catalog_launch_game
-                    else 0.0
-                )
+                launched_at = launch_payload.get("launched_at")
+                if not console or not isinstance(launched_at, (float, int)):
+                    launched_at = time.monotonic()
+                self.pending_catalog_launch_at = launched_at if self.pending_catalog_launch_game else 0.0
+                # Metadata is consumed on the first match. Keep the confirmed
+                # path separately for subsequent header-only bridge samples.
+                self._mister_launch = None
+                self._mister_probe = None
+                self._forget_rom_probe()
+                platform = self.config.get("selected_platform")
+                self._wram_launch = None
+                if (platform in {"RetroArch", "FXPAK Pro"} and self.pending_catalog_launch_path
+                        and self.pending_catalog_launch_game):
+                    # With WRAM-only bridges this is the only live source of a
+                    # filename. It never survives a disconnect or a restart.
+                    self._wram_launch = (platform, self.pending_catalog_launch_path, launched_at)
+                if console and self.pending_catalog_launch_path and self.pending_catalog_launch_game:
+                    self._mister_launch = _MisterLaunch(
+                        console, self.pending_catalog_launch_path,
+                        self.pending_catalog_launch_game, launched_at,
+                    )
 
                 # A platform can replace one ROM with another without ever
                 # exposing a blank ROM path between USB/network samples. In
@@ -34171,25 +34760,8 @@ class TrackerWorker:
                 changed_messages: list[str] = []
 
                 if game_seconds is not None:
-                    game_was_finished = self.game_finished
-                    game_was_paused = (
-                        game_was_finished
-                        or self.timers_paused
-                        or self.game_livesplit_overworld_paused
-                        or not self.game_started
-                    )
-
                     self.game_elapsed = game_seconds
-                    self.game_finished = (
-                        game_was_finished
-                    )
                     self.load_game_time_into_livesplit()
-
-                    if game_was_paused:
-                        self.send_livesplit_command(
-                            "game",
-                            "pause",
-                        )
 
                     # Save the override immediately for the active
                     # Mario A/B/C slot.
@@ -34204,20 +34776,7 @@ class TrackerWorker:
                     )
 
                 if level_seconds is not None:
-                    level_was_finished = self.level_finished
-                    level_was_running = (
-                        self.level_livesplit_running
-                    )
-                    level_was_paused = (
-                        level_was_finished
-                        or self.timers_paused
-                        or not level_was_running
-                    )
-
                     self.level_elapsed = level_seconds
-                    self.level_finished = (
-                        level_was_finished
-                    )
 
                     # Associate the override with the currently loaded
                     # level when possible.
@@ -34230,16 +34789,9 @@ class TrackerWorker:
                             or 0
                         )
 
-                    self.load_level_time_into_livesplit()
-
-                    if level_was_paused:
-                        self.send_livesplit_command(
-                            "level",
-                            "pause",
-                        )
-                        self.level_livesplit_running = False
-                    else:
-                        self.level_livesplit_running = True
+                    self.load_level_time_into_livesplit(
+                        keep_stopped=not self.level_livesplit_running,
+                    )
 
                     changed_messages.append(
                         "Level "
@@ -36356,6 +36908,12 @@ finally {
         detected_title: str,
         database: dict[str, list[dict[str, str]]],
     ) -> tuple[dict[str, str] | None, str]:
+        tagged = re.search(r"\[SMWC #?(\d+)\]$", detected_title, re.I)
+        if tagged:
+            for record in getattr(self, "hack_catalog", ()):
+                if str(record.get("smwc_id") or "") == tagged.group(1):
+                    return record, "Exact SMW Central ID"
+            return None, "Unknown SMW Central ID"
         detected_key = normalize_title(detected_title)
         exact_matches = database.get(detected_key, [])
 
@@ -36476,14 +37034,14 @@ finally {
         all_mappings = self.config.get("platform_rom_mappings", {})
         if not isinstance(all_mappings, dict):
             return None
-        platform_mappings: dict[str, Any] = {}
-        for platform_name, saved_mappings in all_mappings.items():
-            if (
-                normalize_platform_name(platform_name) == selected_platform
-                and isinstance(saved_mappings, dict)
-            ):
-                platform_mappings = saved_mappings
-                break
+        platform_mappings = platform_mapping(self.config, all_mappings, selected_platform)
+        if not platform_mappings and selected_platform != "MiSTer":
+            for platform_name, saved_mappings in all_mappings.items():
+                if (not str(platform_name).startswith("MiSTer:")
+                        and normalize_platform_name(platform_name) == selected_platform
+                        and isinstance(saved_mappings, dict)):
+                    platform_mappings = saved_mappings
+                    break
 
         mapped_keys = {
             str(mapping_key).strip().casefold()
@@ -36526,7 +37084,10 @@ finally {
         if not pending or launched_at <= 0.0:
             return None
 
-        if time.monotonic() - launched_at > 45.0:
+        console = getattr(self, "pending_catalog_launch_console", "")
+        if (time.monotonic() - launched_at > 45.0
+                or (console and (self.config.get("selected_platform") != "MiSTer"
+                                 or console != platform_mapping_key(self.config, "MiSTer")))):
             self.pending_catalog_launch_game = {}
             self.pending_catalog_launch_path = ""
             self.pending_catalog_launch_at = 0.0
@@ -36605,7 +37166,16 @@ finally {
             launched_hack = self.configured_catalog_hack_for_rom(rom_path)
         if launched_hack is None:
             launched_hack = find_non_smw_rom_record(rom_path)
-        if launched_hack is not None and bool(
+        verified = getattr(self, "verified_live_rom", None)
+        verified_id = self._verified_smwc_id if verified and verified[1] == rom_path else ""
+        if verified_id:
+            launched_hack = next((game for game in self.hack_catalog
+                                  if str(game.get("smwc_id")) == verified_id), launched_hack)
+        if rom_path == "memory://Unidentified game.sfc":
+            hack, match_result = None, "No unique live ROM match"
+        elif verified_id and launched_hack and str(launched_hack.get("smwc_id")) == verified_id:
+            hack, match_result = launched_hack, "Verified local ROM"
+        elif launched_hack is not None and bool(
             launched_hack.get("_non_smw_rom")
         ):
             hack = launched_hack
@@ -36834,6 +37404,7 @@ finally {
     ) -> None:
         self.send_event(
             "mister_profile_selected",
+            source_worker=id(self),
             profile=dict(profile),
             profiles=[
                 dict(saved_profile)
@@ -36850,13 +37421,16 @@ finally {
 
     def auto_select_mister_connection(self) -> None:
         """Use the online saved MiSTer or discover its current LAN address."""
-        if str(self.config.get("selected_platform", "")).strip() != "MiSTer":
+        if (getattr(self, "mister_profile_pinned", False)
+                or str(self.config.get("selected_platform", "")).strip() != "MiSTer"):
             return
 
         selected = online_mister_profile(
             self.config,
             lambda host, port: self._tracking_port_is_open(host, port),
         )
+        if getattr(self, "mister_profile_pinned", False):
+            return
         if selected is not None:
             changed = apply_mister_profile_to_config(self.config, selected)
             if changed:
@@ -36938,6 +37512,8 @@ finally {
                 "/media/fat/_SMW Stream Tracker",
             ),
         )
+        if getattr(self, "mister_profile_pinned", False):
+            return
         self.config["mister_profiles"] = updated_profiles
         selected = next(
             profile
@@ -37214,35 +37790,191 @@ finally {
 
         return ""
 
+    def _mister_live_path(self, *, reported: str = "", title: str = "", wram_only: bool = False) -> str | None:
+        """None means identification is pending. An empty string means no game."""
+        bare_name = bool(reported and "/" not in reported and "\\" not in reported)
+        if not bare_name and (reported or not (title or wram_only)):
+            self._mister_probe = None
+        launch = getattr(self, "_mister_launch", None)
+        if launch is not None:
+            if launch.console == platform_mapping_key(self.config, "MiSTer"):
+                path = launch.observe(reported, title, self._loaded_rom_header, wram_only)
+                if path is not None:
+                    return path
+            self._mister_launch = None
+            self.pending_catalog_launch_game = {}
+            self.pending_catalog_launch_path = ""
+            self.pending_catalog_launch_at = 0.0
+        reader = getattr(self, "mister_game_reader", None)
+        if reader and (bare_name or (not reported and (title or wram_only))):
+            # Most SMW hacks share the stock title. Do not start a timer,
+            # publish that name, or request audio before checking the mount.
+            console = platform_mapping_key(self.config, "MiSTer")
+            header = b"" if wram_only or bare_name else self._loaded_rom_header
+            key = (console, self.config.get("mister_host"), self.config.get("mister_ssh_port"),
+                   self.config.get("mister_ssh_user"), header, reported)
+            probe = self._mister_probe
+            if probe is None or probe.key != key:
+                self._mister_probe = _MisterMountProbe(key, reader, self.config.copy(), header)
+                # Require another live sample with the same console and header.
+                return None
+            if not probe.consumed:
+                if not probe.result.done() and time.monotonic() < probe.deadline:
+                    return None
+                probe.consumed = True
+                try:
+                    mounted = probe.result.result(timeout=0)
+                except Exception as error:
+                    self.log(f"MiSTer mounted game lookup failed ({type(error).__name__}).")
+                else:
+                    # A filename alone never selects a directory. Only the
+                    # current mount can supply a full, verified cartridge path.
+                    if mounted and (not bare_name or PurePosixPath(mounted).name == reported):
+                        launch = _MisterLaunch(console, mounted, {"title": title}, time.monotonic())
+                        launch.from_mount = True
+                        self._mister_launch = launch
+                        self.log(f"Recognized running MiSTer game: {PurePosixPath(mounted).name}")
+                        return launch.observe(reported, title, header, wram_only)
+        return reported or (f"memory://{title}.sfc" if title else "")
+
+    def _forget_rom_probe(self):
+        if getattr(self, "_rom_probe", None) is not None:
+            self._rom_probe.cancel.set()
+            self._rom_probe = None
+        self.verified_live_rom = None
+        self._verified_smwc_id = ""
+        self.live_rom_music_blocked = False
+
+    def _live_rom_samples(self, ws):
+        try:
+            return ((self._loaded_header_address, self._loaded_rom_header),) + tuple(
+                (offset, self.read_memory(ws, f"{offset:X}", SAMPLE_LENGTH))
+                for offset in SAMPLE_OFFSETS
+            )
+        except RuntimeError:
+            # Explicit refusal from a bridge that only exposes the header.
+            # A dropped connection or timeout still needs a fresh socket.
+            return ()
+
+    def _identify_running_rom(self, ws, platform, *, title="", name="", crc=None):
+        """Verify a cartridge against local files, without delaying the UI or guessing from history."""
+        header = self._loaded_rom_header if title else b""
+        key = (platform, name, crc, header, self._loaded_header_address if title else 0,
+               self.config.get("platform_rom_library_folder"), self.config.get("rom_builder_library_folder"))
+        probe = self._rom_probe
+        now = time.monotonic()
+        if probe and probe.key == key and probe.applied:
+            if not header or now < probe.recheck_at:
+                return probe.active_path
+            # Switching hacks can leave identical internal titles and checksums.
+            if self._live_rom_samples(ws) == probe.samples:
+                probe.recheck_at = now + 2
+                return probe.active_path
+            probe = None
+        if not probe or probe.key != key:
+            self._forget_rom_probe()
+            self.live_rom_music_blocked = True
+            self._clear_amk_sample(end_level=True)
+            samples = self._live_rom_samples(ws) if header else ()
+            self._rom_probe = RomProbe(key, samples, self.config.copy(), tuple(self.hack_catalog),
+                                       rom_builder_load_index_inventory_fast, self.stop_event)
+            return None
+        if not probe.result.done() and now < probe.deadline:
+            return None
+        if header and self._live_rom_samples(ws) != probe.samples:
+            self._forget_rom_probe()
+            self.live_rom_music_blocked = True
+            return None
+        try:
+            match = probe.result.result(timeout=0)
+        except Exception as error:
+            self.log(f"Local game lookup failed ({type(error).__name__}).")
+            match = None
+        if match:
+            path = name or match.path
+            self._verified_smwc_id = match.smwc_id
+            self.verified_live_rom = (platform, path, match.path, match.digest)
+            self.live_rom_music_blocked = False
+            self.log(f"Identified running {platform} game from local ROM: {Path(match.path).name}")
+        else:
+            # A real status name can still label the dashboard. Never scan
+            # a different local revision for music after a CRC mismatch.
+            fallback = title if normalize_title(title) != "supermarioworld" else "Unidentified game"
+            path = name or f"memory://{fallback}.sfc"
+            self.log(f"No unique local ROM match for {platform}. Check the game library folder.")
+        probe.active_path = path
+        probe.applied = True
+        probe.recheck_at = now + 2
+        return path
+
     def get_loaded_rom_path(
         self,
         ws: websocket.WebSocket,
-    ) -> str:
+    ) -> str | None:
         platform = str(
             self.config.get("selected_platform", "FXPAK Pro")
         ).strip()
+        if platform != "MiSTer":
+            self._mister_launch = None
+            self._mister_probe = None
+        elif getattr(self, "_rom_probe", None):
+            self._forget_rom_probe()
 
         # RetroArch's local UDP status responds much faster than waiting for
         # the connection bridge's Info fallback and ROM-header probes. Use it
         # first so Current Hack can update as soon as content starts.
         if platform == "RetroArch":
+            self._retroarch_empty = False
+            self._retroarch_crc = None
             retroarch_name = self.get_retroarch_game_name(
                 timeout=0.18,
             )
-            if retroarch_name:
+            if self._retroarch_empty:
+                self._forget_rom_probe()
+                self._wram_launch = None
+                self._retroarch_seen_at = 0.0
+                return ""
+            if retroarch_name and normalize_title(retroarch_name) != "supermarioworld":
+                self._wram_launch = None
+                self._retroarch_seen_at = time.monotonic()
+                if self._retroarch_crc:
+                    return self._identify_running_rom(
+                        ws, platform, name=retroarch_name, crc=self._retroarch_crc,
+                    )
+                self._forget_rom_probe()
                 return retroarch_name
 
         self.send_request(ws, "Info")
         response = json.loads(ws.recv())
         info = response.get("Results", [])
+        if platform in {"FXPAK Pro", "MiSTer"} and any(
+            str(item).strip().replace("\\", "/").casefold().lstrip("/") == "sd2snes/menu.bin"
+            for item in info
+        ):
+            self._forget_rom_probe()
+            self._wram_launch = None
+            self._mister_launch = None
+            self._mister_probe = None
+            return ""
         rom_path = self.find_rom_path_in_info(info)
         if rom_path:
+            self._forget_rom_probe()
+            self._wram_launch = None
+            if platform == "MiSTer":
+                return self._mister_live_path(reported=rom_path)
             return rom_path
+
+        # Don't replace a verified game or restart its music scan over one
+        # dropped status packet. A live filename or CONTENTLESS wins above.
+        if (platform == "RetroArch" and self._retroarch_seen_at
+                and time.monotonic() - self._retroarch_seen_at < 0.65):
+            return None
 
         hinted_path = ""
         last_roms = self.config.get("platform_last_roms", {})
-        if isinstance(last_roms, dict):
-            platform_hint = last_roms.get(platform, {})
+        # A console can change games outside the tracker at any time.
+        if platform not in {"MiSTer", "FXPAK Pro", "RetroArch"} and isinstance(last_roms, dict):
+            platform_hint = platform_mapping(self.config, last_roms, platform)
             if isinstance(platform_hint, dict):
                 hinted_path = str(
                     platform_hint.get("path", "")
@@ -37254,22 +37986,44 @@ finally {
             for item in info
         }
         if "NO_ROM_READ" in info_flags:
+            self._forget_rom_probe()
             try:
                 # A successful WRAM read confirms that a game is running
                 # even on an emulator that does not expose its ROM bytes.
                 self.read_memory(ws, GAME_MODE_ADDRESS, 1)
             except Exception:
+                if platform == "MiSTer":
+                    return self._mister_live_path()
+                self._wram_launch = None
                 return ""
             if hinted_path:
                 return hinted_path
+            if platform == "MiSTer":
+                return self._mister_live_path(wram_only=True)
+            if platform in {"FXPAK Pro", "RetroArch"}:
+                # WRAM proves a game is running, not which one.
+                recent = self._wram_launch
+                if (recent and recent[0] == platform
+                        and (self.previous_rom_path == recent[1] or time.monotonic() - recent[2] < 45)):
+                    return recent[1]
+                return "memory://Unidentified game.sfc"
             return f"memory://{platform} session.sfc"
 
         # RetroArch devices often cannot return a host file path
         # through the usb2snes Info command. Reading the ROM header still
         # gives us a reliable loaded/not-loaded signal and a usable title.
+        self._wram_launch = None
         header_title = self.read_loaded_rom_header_title(ws)
+        if platform == "MiSTer":
+            return self._mister_live_path(title=header_title)
         if not header_title:
+            self._forget_rom_probe()
             return ""
+        if platform in {"FXPAK Pro", "RetroArch"}:
+            return self._identify_running_rom(
+                ws, platform, title=header_title,
+                crc=self._retroarch_crc if platform == "RetroArch" else None,
+            )
 
         if hinted_path:
             return hinted_path
@@ -37305,32 +38059,26 @@ finally {
         timeout: float = 0.18,
     ) -> str:
         status = self.get_retroarch_network_status(timeout=timeout)
-        if "CONTENTLESS" in status.upper():
-            return ""
-        match = re.search(
-            r"GET_STATUS\s+(?:PAUSED|PLAYING)\s+[^,]*,([^,]+)",
-            status,
-            flags=re.IGNORECASE,
-        )
-        if not match:
-            return ""
-        basename = match.group(1).strip().strip('"')
-        if not basename:
-            return ""
+        basename, self._retroarch_crc, self._retroarch_empty = retroarch_content(status)
         return basename
 
     def read_loaded_rom_header_title(
         self,
         ws: websocket.WebSocket,
     ) -> str:
-        candidates: list[tuple[int, str]] = []
+        self._loaded_rom_header = b""
+        candidates: list[tuple[int, str, bytes, int]] = []
+        read_error = None
+        received_header = False
         for address in ("7FC0", "FFC0", "40FFC0"):
             try:
                 header = self.read_memory(ws, address, 32)
-            except Exception:
+            except Exception as error:
+                read_error = error
                 continue
             if len(header) < 32:
                 continue
+            received_header = True
 
             raw_title = header[:21]
             printable_count = sum(
@@ -37351,15 +38099,21 @@ finally {
                 checksum not in {0, 0xFFFF}
                 and (checksum ^ complement) == 0xFFFF
             )
-            candidates.append((checksum_score, title))
+            candidates.append((checksum_score, title, header, int(address, 16)))
 
         if not candidates:
+            # A dropped link is not a cartridge removal. Let the connection
+            # loop reconnect, then compare the next readable header as usual.
+            launch = getattr(self, "_mister_launch", None)
+            if launch and launch.header and not received_header and read_error is not None:
+                raise read_error
             return ""
         candidates.sort(
             key=lambda item: (item[0], len(item[1])),
             reverse=True,
         )
-        return candidates[0][1]
+        _, title, self._loaded_rom_header, self._loaded_header_address = candidates[0]
+        return title
 
     def read_memory(
         self,
@@ -37695,7 +38449,12 @@ finally {
 
     def _stop_amk_reader(self) -> None:
         self._clear_amk_sample(end_level=True)
+        self._music_video_frame = 0
         self._amk_unavailable = False
+        self._amk_retry_at = 0.0
+        if self._sa1_music_reader is not None:
+            self._sa1_music_reader.close()
+            self._sa1_music_reader = None
         if self._amk_reader is not None:
             self._amk_reader.close()
             self._amk_reader = None
@@ -37715,6 +38474,17 @@ finally {
             self._amk_reader = None
 
     def _poll_amk_slot(self, raw: dict[str, int], device: str) -> None:
+        legacy = self.legacy_music
+        sa1_key = None
+        if self.amk_tracking_enabled and self.music_sa1:
+            sa1_key = (selected_platform_websocket_url(self.config), device,
+                       self.current_rom_key, self.previous_rom_path, self.active_save_slot)
+        if legacy is not self._active_legacy_music or sa1_key != self._sa1_music_key:
+            # A previous driver's pending read or held room must not be
+            # confirmed against a different table on a fast ROM switch.
+            self._stop_amk_reader()
+            self._active_legacy_music = legacy
+            self._sa1_music_key = sa1_key
         if not self.amk_tracking_enabled:
             if (self._amk_reader is not None or self.current_amk_identity
                     or self._amk_candidate or self._amk_finished_level is not None
@@ -37722,7 +38492,42 @@ finally {
                 self._stop_amk_reader()
             return
         if self._amk_unavailable:
+            if not self._amk_retry_at or time.monotonic() < self._amk_retry_at:
+                return
+            self._amk_unavailable = False
+            self._amk_retry_at = 0.0
+        if legacy is not None and legacy.embedded:
+            # This player's playback loop advances $29 and fades the odd
+            # volume at $01 down from $7F. Never interpret it as SMW RAM.
+            frame = raw.get("stream_frame", 0)
+            previous = self._music_video_frame
+            if not (0 < frame < 0x12D4 and raw.get("stream_volume") in range(1, 128, 2)):
+                self._music_video_frame = 0
+                self._clear_amk_sample(end_level=True)
+                return
+            self._music_video_frame = frame
+            if frame < previous:
+                self._clear_amk_sample(end_level=True)
+            if 0 < previous < frame and not self.amk_title_session:
+                self._hold_amk_song(1, *AMK_TITLE_CONTEXT)
             return
+        if sa1_key is not None:
+            try:
+                if self._sa1_music_reader is None:
+                    self._sa1_music_reader = _SA1MusicContextReader(sa1_key[0], device, self.send_request)
+                sample = self._sa1_music_reader.poll_context()
+            except Exception:
+                # Never retry on the tracking socket or guess from WRAM.
+                self._stop_amk_reader()
+                self._amk_unavailable = True
+                self._amk_retry_at = time.monotonic() + 10.0
+                return
+            if sample is None:
+                return
+            if not sample:
+                self._clear_amk_sample(end_level=True)
+                return
+            raw = sample
         mode = raw["mode"]
         # Some retry patches clear $71 one poll before starting the fade.
         # Keep that single-frame gap from turning the fade into a new area.
@@ -37754,6 +38559,12 @@ finally {
             context = AMK_OVERWORLD_CONTEXT
             self._amk_finished_level = None
             if self._amk_held_level is not None:
+                self._clear_amk_sample()
+            if self.audio_only_music and self.amk_map_session:
+                if self._amk_map_track == raw.get("music_track"):
+                    return
+                # A map music change invalidates this visit. The byte is
+                # only a transition cue, never a song number for this engine.
                 self._clear_amk_sample()
             if (self.original_music_map is None and self._amk_map_track == raw.get("music_track")
                     and time.monotonic() < self._amk_next_probe):
@@ -37788,7 +38599,8 @@ finally {
                 # Only a death can reuse a previously confirmed checkpoint
                 # room. An unseen room must never inherit the death room's song.
                 slot = self._amk_room_songs.get(context[0])
-                if slot in self.amk_song_slots:
+                if slot in self.amk_song_slots or (
+                        (self.audio_only_music or legacy is not None) and slot == AUDIO_ONLY_SLOT):
                     if self.current_amk_identity != (slot, *context):
                         self._clear_amk_sample()
                         self._hold_amk_song(slot, *context)
@@ -37834,43 +38646,69 @@ finally {
             return
         confirm = self._amk_candidate[0] if self._amk_candidate else None
         submaps = self.original_music_map
-        if submaps is not None:
-            # The original engine has no AddmusicK register. Use the same
-            # snapshot, and require two consistent readings just as for AMK.
+        audio_only = self.audio_only_music or (context == AMK_TITLE_CONTEXT and self.music_audio_title)
+        if audio_only:
+            # Reuse the normal two-poll room/goal/death tracking without
+            # opening the AddmusicK register reader on an unknown engine.
+            slot = AUDIO_ONLY_SLOT
+        elif submaps is not None and (legacy is None or mode != LEVEL_MODE):
+            # The original engine and older Addmusic map banks use
+            # selectors from the normal snapshot. Confirm twice as for AMK.
             if context == AMK_TITLE_CONTEXT:
                 slot = self.original_music_title
             elif mode == OVERWORLD_MODE:
                 submap = raw.get("music_submap", -1)
                 slot = submaps[submap] if 0 <= submap < len(submaps) else 0
+                if slot in (0, 0xFF) and legacy is None:
+                    self._clear_amk_sample()
+                    return
+                # Two unrecognized map selectors both use the audio marker.
+                # Start a distinct visit even if no intervening fade was seen.
+                if self._amk_map_track != submap:
+                    self._clear_amk_sample()
+                    self._amk_map_track = submap
+                if legacy is None and slot not in self.original_music_map_slots:
+                    slot = AUDIO_ONLY_SLOT
             else:
                 slot = raw.get("music_track", 0)
                 if slot not in self.amk_song_slots:
                     slot = 0
-            if not slot:
+            if not slot and mode != OVERWORLD_MODE and legacy is None:
                 self._clear_amk_sample()
                 return
+        elif legacy is not None and not legacy.slot_address:
+            slot = raw.get("music_track", 0)
         else:
             try:
+                address = legacy.slot_address if legacy is not None else AMK_SLOT_ADDRESS
                 if self._amk_reader is None:
                     self._amk_reader = _LiveMusicSlotReader(
                         selected_platform_websocket_url(self.config),
                         device,
                         self.send_request,
+                        address,
                     )
                 slot = self._amk_reader.poll(
                     context, confirm if mode != LEVEL_MODE or self.amk_song_slots else None
                 )
-            except Exception:
-                # Unsupported or exclusive-access bridges fall back to audio
-                # matching. Do not keep probing them on every gameplay tick.
+            except Exception as error:
+                # A transient timeout must not disable music memory for the
+                # entire game. Unsupported replies still wait for reconnect.
                 self._stop_amk_reader()
                 self._amk_unavailable = True
+                if isinstance(error, (OSError, websocket.WebSocketException)):
+                    self._amk_retry_at = time.monotonic() + 10.0
                 return
         if slot is None:
             return
+        if legacy is not None:
+            # Validate the original song number against the driver's playback
+            # selector. A folded upload number alone is never a track ID.
+            slot = legacy.select(slot, raw.get("music_track", 0), context[0], mode != LEVEL_MODE)
         candidate = (slot, *context)
-        if (context == AMK_TITLE_CONTEXT or (mode == LEVEL_MODE and self.amk_song_slots)) and (
-                not 0 < slot < 255 or (submaps is None and slot not in self.amk_song_slots)):
+        if (legacy is None and not audio_only
+                and (context == AMK_TITLE_CONTEXT or (mode == LEVEL_MODE and self.amk_song_slots))
+                and (not 0 < slot < 255 or (submaps is None and slot not in self.amk_song_slots))):
             # Silence and short global cues can linger during area loads.
             if candidate == self._amk_candidate:
                 self._amk_next_probe = time.monotonic() + 1.0
@@ -37882,24 +38720,30 @@ finally {
         if not confirmed:
             self.current_amk_identity = None
             return
-        if context == AMK_TITLE_CONTEXT or (mode == LEVEL_MODE and slot in self.amk_song_slots):
+        if context == AMK_TITLE_CONTEXT or (mode == LEVEL_MODE and (
+                self.audio_only_music or legacy is not None or slot in self.amk_song_slots)):
             self._hold_amk_song(slot, *context)
             return
         self.current_amk_identity = candidate
         if mode == OVERWORLD_MODE:
             if not self.amk_map_session:
                 self.amk_map_session = f"map-{time.monotonic_ns()}"
-            self._amk_map_track = raw.get("music_track")
+            if submaps is None:
+                self._amk_map_track = raw.get("music_track")
             self._amk_next_probe = time.monotonic() + 1.5
 
     def read_game_state(
         self,
         ws: websocket.WebSocket,
     ) -> dict[str, int]:
+        # One verified overworld patch moved both player selectors. Extend
+        # only the last existing read for that layout, never add a round trip.
+        submap_offset = self.music_submap_offset
+        embedded = getattr(self.legacy_music, "embedded", False)
         snapshots = [
             (
                 int(address, 16),
-                self.read_memory(ws, address, size),
+                self.read_memory(ws, address, 0xC4 if address == "F51F00" and submap_offset == 0x1FC2 else size),
             )
             for address, size in LIVE_STATE_WINDOWS
         ]
@@ -37965,12 +38809,12 @@ finally {
 
         translevel = byte_at(TRANSLEVEL_ADDRESS)
         # Both players' submaps and the player turn are already in the
-        # standard windows. Read them only for a verified original bank.
+        # standard windows. Read them for engines with separate map banks.
         music_submap = -1
         if self.original_music_map is not None:
             turn = byte_at("F50DB3")
             if turn in (0, 1):
-                music_submap = byte_at("F51F11" if turn == 0 else "F51F12")
+                music_submap = byte_at(f"{0xF50000 + submap_offset + turn:06X}")
         level_flags_address = (
             LEVEL_FLAGS_BASE_ADDRESS + translevel
         )
@@ -37980,6 +38824,9 @@ finally {
             "level_number": little_endian_word_at(LEVEL_NUMBER_ADDRESS),
             "save_slot": byte_at(SAVE_SLOT_ADDRESS),
             "player_state": player_state,
+            "verified_player_action": (
+                primary_player_state if primary_player_state == late_player_state else -1
+            ),
             "pipe_timer": pipe_timer,
             "pipe_action": byte_at(PIPE_ACTION_ADDRESS),
             "intentional_transition": int(intentional_transition),
@@ -37987,6 +38834,8 @@ finally {
             "player_lives": byte_at(PLAYER_LIVES_ADDRESS),
             "music_track": byte_at(MUSIC_TRACK_ADDRESS),
             "music_submap": music_submap,
+            "stream_frame": little_endian_word_at("F50029") if embedded else 0,
+            "stream_volume": byte_at("F50001") if embedded else 0,
             "paused": byte_at(PAUSE_FLAG_ADDRESS),
             "translevel": translevel,
             "midway_point": byte_at(MIDWAY_POINT_FLAG_ADDRESS),
@@ -38044,6 +38893,54 @@ finally {
         filtered = dict(raw)
         previous_state = self.last_stabilized_live_state or {}
 
+        # Both physical reads must agree, and the raw identity must still
+        # match the playable room. Never promote a held slot or room glitch.
+        # $89 can retain the previous pipe direction throughout normal play.
+        # $88 must be idle and neither read may show active pipe/door travel.
+        verified_animation = (
+            raw["player_state"] == 0x09
+            and raw.get("verified_player_action") == 0x09
+            and raw["mode"] == previous_state.get("mode") == LEVEL_MODE
+            and raw["save_slot"] == previous_state.get("save_slot") == self.active_save_slot
+            and raw["translevel"] == previous_state.get("translevel") == self.level_id
+            and raw["level_number"] == previous_state.get("level_number")
+            and raw["exits"] == previous_state.get("exits")
+            and not raw.get("level_end_timer")
+            and not raw.get("paused")
+            and not self.level_finished
+            and not self.death_startup_guard_active
+            and not self.slot_lives_baseline_pending
+            and not self.intentional_level_transition_pending
+            and not raw.get("intentional_transition")
+            and not raw.get("pipe_timer")
+            and not previous_state.get("intentional_transition")
+            and raw.get("pipe_action", 0) == previous_state.get("pipe_action", 0)
+            and (
+                previous_state.get("verified_animation")
+                or (
+                    previous_state.get("player_state") == 0
+                    # The previous poll can straddle the start of the
+                    # animation. Only this poll must agree at both ends.
+                    and previous_state.get("verified_player_action") in (0, -1)
+                    and not previous_state.get("sprite_lock")
+                    and not previous_state.get("paused")
+                    and not previous_state.get("level_end_timer")
+                )
+            )
+        )
+        if verified_animation:
+            filtered["verified_animation"] = 1
+
+        # A retained direction must not mask the single clean respawn poll
+        # between two fast deaths. All active pipe and door checks still run.
+        respawn_state = raw
+        if (
+            previous_state.get("verified_animation")
+            and raw.get("pipe_action")
+            and raw["pipe_action"] == previous_state.get("pipe_action")
+        ):
+            respawn_state = dict(raw, pipe_action=0)
+
         for field, required_samples in confirmation_samples.items():
             value = raw[field]
             confirmed = self.confirmed_live_state_fields[field]
@@ -38098,12 +38995,29 @@ finally {
                     continue
                 required_samples += 3
 
-            # Preserve a brief, coherent respawn during instant retry. The
-            # following death animation still needs its usual confirmation.
+            # In Balanced mode, a gameplay freeze plus two matching reads
+            # confirms a short death even if the next poll is a retry.
+            if (
+                field == "player_state"
+                and required_samples == 2
+                and verified_animation
+                and (
+                    not self.death_detection_latched
+                    or (
+                        self.death_alive_samples > 0
+                        and raw["player_lives"] == previous_state.get("player_lives")
+                    )
+                )
+                and raw.get("sprite_lock")
+            ):
+                required_samples = 1
+
+            # Preserve a brief, coherent respawn during instant retry.
             if (
                 field == "player_state"
                 and confirmed == 0x09
                 and value == 0
+                and raw.get("verified_player_action", 0) == 0
                 and self.death_detection_latched
                 and raw["mode"] == previous_state.get("mode") == LEVEL_MODE
                 and raw["save_slot"] == self.active_save_slot
@@ -38111,7 +39025,7 @@ finally {
                 and raw["level_number"] == previous_state.get("level_number")
                 and not raw.get("sprite_lock", 0)
                 and not death_sample_is_suspicious(
-                    raw,
+                    respawn_state,
                     previous_mode=LEVEL_MODE,
                     slot_lives_baseline_pending=self.slot_lives_baseline_pending,
                     intentional_transition_pending=(
@@ -38334,7 +39248,11 @@ finally {
             else:
                 if lives_decreased:
                     self.death_latch_saw_lives_drop = True
-                    self.death_alive_samples = 0
+                    # A delayed lives byte can land while the next $71 edge
+                    # awaits confirmation. Keep the clean respawn evidence,
+                    # but still consume the decrement as part of this death.
+                    if player_state == 0x09:
+                        self.death_alive_samples = 0
                     if player_lives is not None:
                         self.last_level_player_lives = player_lives
                     return False
@@ -38382,6 +39300,7 @@ finally {
         source: str,
         *,
         lives_signal: bool = False,
+        retry_signal: bool = False,
     ) -> bool:
         """Record one death and latch all alternate detection signals."""
         if (
@@ -38395,8 +39314,10 @@ finally {
             return False
 
         self.death_detection_latched = True
+        self.death_retry_animation_until = 0.0
         self.death_alive_samples = 0
         self.death_latch_saw_lives_drop = lives_signal
+        self.death_latch_from_retry = retry_signal
         self._note_amk_death()
         self.level_death_count += 1
         self.death_count += 1
@@ -38488,6 +39409,7 @@ finally {
         level_number: int | None,
         exits: int,
         level_end_timer: int,
+        now: float,
         intentional_transition: bool = False,
     ) -> bool:
         """Count retry/reload deaths that expose no reliable death byte.
@@ -38512,6 +39434,7 @@ finally {
         if intentional_transition:
             self.intentional_level_transition_pending = True
         if self.intentional_level_transition_pending:
+            self.death_retry_animation_until = 0.0
             self.death_retry_transition_pending = False
             self.death_retry_origin_level = None
             self.death_retry_origin_level_number = None
@@ -38542,6 +39465,7 @@ finally {
         )
 
         if level_was_cleared:
+            self.death_retry_animation_until = 0.0
             self.death_retry_transition_pending = False
             self.death_retry_origin_level = None
             self.death_retry_origin_level_number = None
@@ -38580,7 +39504,12 @@ finally {
         # The normal $71/lives detector may have consumed the death during
         # the same transition.  Discard this fallback instead of allowing it
         # to become a second death when gameplay returns.
-        if self.death_detection_latched:
+        # A retry-only death was already confirmed *after* returning to
+        # gameplay. A second reload can start before the latch releases;
+        # keep that attempt pending while still absorbing late lives drops.
+        if self.death_detection_latched and not (
+            self.death_latch_from_retry and self.death_alive_samples > 0
+        ):
             self.death_retry_transition_pending = False
             self.death_retry_origin_level = None
             self.death_retry_origin_level_number = None
@@ -38608,6 +39537,8 @@ finally {
 
         origin_level = self.death_retry_origin_level
         origin_level_number = self.death_retry_origin_level_number
+        recent_animation = now < self.death_retry_animation_until
+        self.death_retry_animation_until = 0.0
         self.death_retry_transition_pending = False
         self.death_retry_origin_level = None
         self.death_retry_origin_level_number = None
@@ -38616,17 +39547,19 @@ finally {
 
         # A pipe or door keeps the overworld translevel but loads a different
         # $010B room. That is ordinary progress within the same attempt, not a
-        # retry. Only the same-room cycle remains eligible for this fallback;
-        # normal $71/lives death signals are still authoritative everywhere.
+        # retry. A checkpoint in another room needs independent confirmation
+        # from a recent double-read $71 pulse during the failed attempt.
         if (
             origin_level_number is not None
             and level_number is not None
             and (int(level_number) & 0xFFFF) != origin_level_number
+            and not recent_animation
         ):
             return False
 
         return self.record_death(
-            "an uncleared retry/reload of the same level"
+            "an uncleared retry/reload of the same level",
+            retry_signal=True,
         )
 
     def start_fresh_level_tracking(self, translevel: int) -> None:
@@ -38642,6 +39575,7 @@ finally {
             else 0
         )
         self.level_id = translevel
+        self.death_retry_animation_until = 0.0
         self.last_level_player_lives = None
         self.last_gameplay_level_number = None
         (
@@ -38653,13 +39587,13 @@ finally {
         self.level_prestart_tracking = False
         self.level_finished = False
         self.level_completion_event_sent = False
+        # A new level clears level-specific stops only. Start + L applies
+        # to the whole run until the player toggles it again.
         self.level_manual_paused = False
-        self.timers_paused = False
         self.level_overworld_entered_at = None
         self.level_livesplit_overworld_paused = False
 
         self.load_level_time_into_livesplit()
-        self.level_livesplit_running = True
         self.level_waiting_for_start = False
         self.update_death_file()
         self.update_timer_files()
@@ -38734,6 +39668,25 @@ finally {
             self.retroarch_runloop_paused = False
         return self.retroarch_runloop_paused
 
+    def _update_death_signals(self, state: dict[str, int], now: float) -> None:
+        # Only a corroborated animation can override residual pipe bytes.
+        # Keep the stricter navigation/restore checks for all lives changes.
+        confirmed_animation = (
+            state["player_state"] == 0x09 and state.get("verified_animation")
+        )
+        self.update_death_counter_from_state(
+            state["player_state"],
+            state["mode"],
+            state.get("player_lives"),
+            suspicious_transition=not confirmed_animation and death_sample_is_suspicious(
+                state,
+                previous_mode=self.previous_mode,
+                slot_lives_baseline_pending=self.slot_lives_baseline_pending,
+                intentional_transition_pending=self.intentional_level_transition_pending,
+            ),
+        )
+        self.update_hot_potato_rotation_readiness(state, now)
+
     def update_timers_from_state(
         self,
         state: dict[str, int],
@@ -38772,23 +39725,9 @@ finally {
             and self.retroarch_focus_paused
         ):
             self.retroarch_focus_paused = False
-            if (
-                self.game_started
-                and not self.game_finished
-                and not self.timers_paused
-                and not self.game_manual_paused
-                and not self.game_livesplit_overworld_paused
-                and mode not in TITLE_SCREEN_MODES
-            ):
+            if mode not in TITLE_SCREEN_MODES and self._game_timer_can_run():
                 self.send_livesplit_command("game", "resume")
-            if (
-                (self.level_id is not None or self.level_prestart_tracking)
-                and not self.level_finished
-                and not self.timers_paused
-                and not self.level_manual_paused
-                and not self.level_livesplit_overworld_paused
-                and mode not in TITLE_SCREEN_MODES
-            ):
+            if mode not in TITLE_SCREEN_MODES and self._level_timer_can_run():
                 self.send_livesplit_command("level", "resume")
                 self.level_livesplit_running = True
             self.log(
@@ -38951,22 +39890,10 @@ finally {
                 self.pause_both_livesplits()
                 self.level_livesplit_running = False
             else:
-                if (
-                    self.game_started
-                    and not self.game_finished
-                    and not self.game_manual_paused
-                    and not self.game_livesplit_overworld_paused
-                ):
+                if self._game_timer_can_run():
                     self.send_livesplit_command("game", "resume")
 
-                if (
-                    self.level_id is not None
-                    and not self.level_finished
-                    and not (
-                        mode == OVERWORLD_MODE
-                        and self.level_livesplit_overworld_paused
-                    )
-                ):
+                if self._level_timer_can_run():
                     self.send_livesplit_command("level", "resume")
                     self.level_livesplit_running = True
 
@@ -39000,7 +39927,18 @@ finally {
         # level_id.  It supplies a platform-neutral fallback for retry prompts,
         # automatic checkpoint reloads, death-to-overworld hacks, and returns
         # to title that do not expose a lives drop in the sampled memory.
+        if (
+            state.get("verified_animation")
+            and state["player_state"] != 0x09
+            and live_state_confirmation_samples(self.config)[0]["player_state"] == 2
+            and not self.death_detection_latched
+            and not self.intentional_level_transition_pending
+        ):
+            # A checkpoint fade can last several seconds. This hint only
+            # applies to the next confirmed reload of this same translevel.
+            self.death_retry_animation_until = now + 5.0
         self.update_death_counter_from_retry_transition(
+            now=now,
             mode=mode,
             translevel=translevel,
             level_number=state.get("level_number"),
@@ -39210,20 +40148,15 @@ finally {
         ):
             self.start_fresh_level_tracking(translevel)
 
-        self.update_death_counter_from_state(
-            state["player_state"],
-            mode,
-            state.get("player_lives"),
-            suspicious_transition=death_sample_is_suspicious(
-                state,
-                previous_mode=self.previous_mode,
-                slot_lives_baseline_pending=self.slot_lives_baseline_pending,
-                intentional_transition_pending=(
-                    self.intentional_level_transition_pending
-                ),
-            ),
+        # On a level change the outgoing level must finish saving before
+        # this sample can charge a death to the incoming level.
+        changing_level = (
+            mode == LEVEL_MODE
+            and self.level_id is not None
+            and translevel != self.level_id
         )
-        self.update_hot_potato_rotation_readiness(state, now)
+        if not changing_level:
+            self._update_death_signals(state, now)
 
         if (
             self.game_started
@@ -39524,10 +40457,9 @@ finally {
         # exposing overworld mode. Treat a changed translevel in active
         # gameplay as a new selection too.
         if (
-            mode == LEVEL_MODE
-            and self.previous_mode == LEVEL_MODE
+            changing_level
             and self.level_id is not None
-            and translevel != self.level_id
+            and (self.previous_mode == LEVEL_MODE or state["player_state"] == 0x09)
         ):
             previous_level_id = self.level_id
             if self.level_finished:
@@ -39574,6 +40506,9 @@ finally {
                 "counting will begin after the overworld and first level "
                 "selection."
             )
+
+        if changing_level and self.level_id == translevel:
+            self._update_death_signals(state, now)
 
         # Keep counting through death animations, retry prompts, and the
         # configured overworld grace period. A completed level is stopped by
@@ -39625,9 +40560,11 @@ finally {
     ) -> None:
         self.start_qusb2snes_if_needed()
 
-        if self.stop_event.is_set():
-            self.connection_released_event.set()
-            return
+        with self.connection_gate_lock:
+            if self.stop_event.is_set() or self.connection_pause_event.is_set():
+                self.connection_released_event.set()
+                return
+            self.connection_released_event.clear()
 
         ws, device = self.connect_to_fxpak()
 
@@ -39637,6 +40574,13 @@ finally {
             device=device,
         )
         self.log(f"Connected to {device}.")
+        self._forget_rom_probe()
+        self._retroarch_seen_at = 0.0
+        # On reconnect the console may have switched between two games
+        # with identical headers. Re-read the mount for an attached game.
+        self._mister_probe = None
+        if self._mister_launch and self._mister_launch.from_mount:
+            self._mister_launch = None
 
         # Keep the matched game's metadata across a transient bridge
         # reconnect. MiSTer/RA_SNES can briefly reconnect as a completed game
@@ -39658,8 +40602,14 @@ finally {
                     break
 
                 rom_path = self.get_loaded_rom_path(ws)
+                if rom_path is None:
+                    last_tick = time.monotonic()
+                    self.stop_event.wait(0.05)
+                    continue
 
-                if rom_path != self.previous_rom_path:
+                revision = self.verified_live_rom[3] if self.verified_live_rom else None
+                if (rom_path != self.previous_rom_path
+                        or (revision and self._active_revision and revision != self._active_revision)):
                     # Invalidate the old song before potentially slow saves.
                     self._clear_amk_sample(end_level=True)
                     if self.previous_rom_path:
@@ -39675,6 +40625,9 @@ finally {
                         )
 
                     self.previous_rom_path = rom_path
+                    self._active_revision = revision
+                    if self.config.get("selected_platform") == "MiSTer":
+                        self.send_event("mister_game_changed", source_worker=id(self))
 
                     # Detach from the old ROM before resetting timers.
                     # Otherwise the periodic save can overwrite the old
@@ -39691,9 +40644,10 @@ finally {
                     self.current_matched = False
 
                     if rom_path:
-                        self.current_rom_key = self.make_rom_save_key(
-                            rom_path
-                        )
+                        # Never merge unrelated cartridges into a single
+                        # save slot when no live game identity is available.
+                        if rom_path != "memory://Unidentified game.sfc":
+                            self.current_rom_key = self.make_rom_save_key(rom_path)
                         self.current_time_key = None
                         self.active_save_slot = None
                         self.parked_time_key = None
@@ -39839,6 +40793,14 @@ finally {
                 )
 
         finally:
+            # WRAM alone cannot prove which cartridge is present after a
+            # disconnect. A readable header can be checked again on reconnect.
+            self._wram_launch = None
+            if self._rom_probe:
+                self._rom_probe.cancel.set()
+            launch = getattr(self, "_mister_launch", None)
+            if launch and launch.observed and not launch.header:
+                self._mister_launch = None
             self._stop_amk_reader()
             self.save_current_level_progress()
             self.save_current_game_time()
@@ -39897,10 +40859,10 @@ finally {
                 connection_paused = self.connection_pause_event.is_set()
                 if connection_paused:
                     self.connection_released_event.set()
-                else:
-                    # Claim the bridge before releasing the gate. A file job
-                    # that pauses immediately afterward will now wait until
-                    # _run_connection closes this connection in its finally.
+                elif self.config.get("selected_platform") != "MiSTer":
+                    # MiSTer launches use SSH. Don't make them wait on SNID
+                    # discovery while still at the menu with no SNES core.
+                    # _run_connection claims the bridge before attaching.
                     self.connection_released_event.clear()
             if connection_paused:
                 self.stop_event.wait(CHECK_INTERVAL_SECONDS)
@@ -39909,6 +40871,8 @@ finally {
                 self._run_connection(self.database)
 
             except Exception as error:
+                # Discovery or connection can fail before a socket exists.
+                self.connection_released_event.set()
                 if self.stop_event.is_set():
                     break
 
@@ -39946,14 +40910,21 @@ finally {
 
 
 class TrackerApp:
+    _themed_scrollbar = YellowCanvasScrollbar
+    _form_viewport = _FormViewport
+
     def __init__(
         self,
         root: tk.Tk,
         startup_check: bool = False,
+        *,
+        initial_config: dict[str, Any] | None = None,
     ) -> None:
         self.root = root
         self.startup_check = bool(startup_check)
-        self.config = load_config()
+        self.config = load_config() if initial_config is None else initial_config
+        star_launch.launch_stage(root, 1, self.config.get("app_language", "en"))
+        self.hardware_notices = star_launch.HardwareNotices(self, STREAM_DESK)
         self._compact_mode_active = False
         self.dashboard_editor = None
         self._compact_view = None
@@ -40465,6 +41436,8 @@ class TrackerApp:
         self.smwcentral_spc_native_updating = False
         self.smwcentral_spc_native_drag_origin: tuple[int, ...] | None = None
         self.smwcentral_spc_preloaded = False
+        self.smwcentral_spc_inline = False
+        self.smwcentral_spc_widget_status = tk.StringVar(master=self.root)
         self.smwcentral_spc_launch_monotonic = 0.0
         self.smwcentral_home_feed_process: subprocess.Popen | None = None
         self.pending_smwcentral_completion: dict[str, Any] | None = None
@@ -40743,6 +41716,7 @@ class TrackerApp:
             value=bool(self.config.get("smwc_automatic_login", True))
         )
 
+        star_launch.launch_stage(root, 2, self.app_language)
         self._build_ui()
         self.root.bind("<Control-m>", self._toggle_compact_mode, add="+")
         self.root.bind("<Escape>", self._exit_compact_mode, add="+")
@@ -40829,6 +41803,7 @@ class TrackerApp:
                 self.root.after(900, self._queue_automatic_tracker_excel_backup)
             self.root.after(1100, self._offer_first_launch_welcome)
             self.root.after(1350, self._offer_crash_session_recovery)
+            star_launch.schedule_notes(self, APP_VERSION, APP_DATA_DIR)
             self.root.after(1500, self._arm_mister_periodic_sram_save)
             # Always perform one quiet release check so the Help-tab badge can
             # advertise an available update without interrupting the user.
@@ -41428,6 +42403,7 @@ class TrackerApp:
         padx: int = 18,
         pady: int = 16,
         outer_pad: int = 10,
+        fit_contents: bool = False,
     ) -> tk.Frame:
         """Create a bounded form panel that stays centered on wide screens."""
         # Settings already provides its own viewport around the active tab.
@@ -41444,7 +42420,10 @@ class TrackerApp:
             padx=self._ui_px(outer_pad),
             pady=(0, self._ui_px(outer_pad)),
         )
-        panel = tk.Frame(
+        # Settings relayout walks the form's direct children. Only add decorative
+        # corner tiles to standalone pages, outside that geometry calculation.
+        frame_type = star_theme.Card if scrollable else tk.Frame
+        panel = frame_type(
             host.canvas if scrollable else host,
             bg=panel_bg,
             highlightbackground=border,
@@ -41453,6 +42432,7 @@ class TrackerApp:
             pady=self._ui_px(pady),
         )
         if scrollable:
+            host.fit_contents = fit_contents
             host.attach(panel)
             return panel
         panel.place(
@@ -42113,10 +43093,10 @@ class TrackerApp:
             return "smwcentral"
         if normalized in {"language", "language_settings"}:
             return "language"
-        if normalized in {"music", "music_identifier"}:
-            return "music_identifier"
         if normalized in {
             "settings",
+            "music",
+            "music_identifier",
             "setup_health_check",
             "diagnostics",
             "readme",
@@ -42566,6 +43546,11 @@ class TrackerApp:
             icon_draw = ImageDraw.Draw(icon_image)
             unit = render_size / 48.0
             antialiased_stroke = max(5, round(3.4 * unit))
+            light_rail = full_color and STREAM_DESK == STREAM_DESK_LIGHT
+            rail_tints = {
+                "#27DCE5": "#096F88", "#22C55E": "#08765B", "#3B82F6": "#325DB5",
+                "#A855F7": "#7437B2", "#F59E0B": "#9A5906",
+            }
 
             def aa_point(x: float, y: float) -> tuple[int, int]:
                 return round(x * unit), round(y * unit)
@@ -42578,6 +43563,8 @@ class TrackerApp:
             ) -> None:
                 points = [aa_point(x, y) for x, y in coordinates]
                 resolved_color = line_color or color
+                if light_rail and key in {"library", "language", "overview", "settings"}:
+                    resolved_color = rail_tints.get(resolved_color, resolved_color)
                 icon_draw.line(
                     points,
                     fill=resolved_color,
@@ -42631,6 +43618,8 @@ class TrackerApp:
                     (28, 25, 41, 41, "#F59E0B"),
                 )
                 for x1, y1, x2, y2, tile_color in dashboard_tiles:
+                    if light_rail:
+                        tile_color = rail_tints.get(tile_color, tile_color)
                     icon_draw.rounded_rectangle(
                         (*aa_point(x1, y1), *aa_point(x2, y2)),
                         radius=round(2.7 * unit),
@@ -42959,6 +43948,8 @@ class TrackerApp:
                 )
             elif key == "settings":
                 settings_color = "#22C55E" if full_color else color
+                if light_rail:
+                    settings_color = STREAM_DESK["green"]
                 aa_line((
                     (21, 7), (27, 7), (29, 12), (33, 14),
                     (38, 12), (42, 18), (38, 22), (38, 26),
@@ -43426,18 +44417,27 @@ class TrackerApp:
         def px(value):
             return round(value * button_size / 46)
 
-        if selected:
-            inset = px(3)
+        focused = getattr(canvas, "_rail_focused", False)
+        hovered = getattr(canvas, "_rail_hovered", False)
+        if selected or hovered or focused:
+            inset = px(2)
             self._canvas_round_rectangle(
                 canvas,
                 inset,
                 inset,
                 button_size - inset,
                 button_size - inset,
-                px(11),
-                fill=STREAM_DESK["surface_alt"],
-                outline="",
+                px(12),
+                fill=STREAM_DESK["surface_alt"] if not selected else STREAM_DESK["selected"],
+                outline=(STREAM_DESK["green"] if focused else
+                         STREAM_DESK["purple"] if selected else STREAM_DESK["border_strong"]),
+                width=max(1, px(2 if focused else 1)),
+                tags=("rail_highlight",),
             )
+            if selected and button_size > 24:
+                canvas.create_line(px(3), px(17), px(3), px(29),
+                                   fill=STREAM_DESK["green"], width=max(2, px(3)),
+                                   capstyle="round", tags=("rail_selection",))
         icon_lookup = {
             item_section: icon_key
             for item_section, icon_key, _label in STREAM_DESK_NAVIGATION_ITEMS
@@ -43489,6 +44489,14 @@ class TrackerApp:
         rail.pack_propagate(False)
 
         self.navigation_rail_buttons: dict[str, tk.Canvas] = {}
+
+        def highlight(event, section, attribute, state):
+            setattr(event.widget, attribute, state)
+            self._render_navigation_rail_button(
+                event.widget, section,
+                section == getattr(self, "navigation_rail_active_section", "home"),
+            )
+
         for item_index, (section, _icon_key, accessible_name) in enumerate(
             STREAM_DESK_NAVIGATION_ITEMS
         ):
@@ -43514,6 +44522,16 @@ class TrackerApp:
             button.bind("<Return>", lambda _event, action=command: action())
             button.bind("<space>", lambda _event, action=command: action())
             self._bind_pointer_tooltip(button, accessible_name)
+            for sequence, attribute, state in (
+                ("<Enter>", "_rail_hovered", True), ("<Leave>", "_rail_hovered", False),
+                ("<FocusIn>", "_rail_focused", True), ("<FocusOut>", "_rail_focused", False),
+            ):
+                button.bind(
+                    sequence,
+                    lambda event, key=section, attr=attribute, value=state:
+                        highlight(event, key, attr, value),
+                    add="+",
+                )
             self.navigation_rail_buttons[section] = button
 
         connection_state = str(
@@ -43616,11 +44634,7 @@ class TrackerApp:
         self.in_app_banner_after_id = None
         frame = getattr(self, "in_app_banner_frame", None)
         label = getattr(self, "in_app_banner_label", None)
-        if (
-            frame is None
-            or label is None
-            or self.banner_source_image is None
-        ):
+        if frame is None or label is None or ImageTk is None:
             return
         try:
             if not frame.winfo_exists() or not label.winfo_exists():
@@ -43637,61 +44651,39 @@ class TrackerApp:
             None,
         ):
             return
-        cached = self.banner_photo_cache.get(requested_size)
-        if cached is not None:
-            try:
-                label.configure(image=cached)
-                self.in_app_banner_photo = cached
-                self.in_app_banner_render_size = requested_size
-            except tk.TclError:
-                pass
+        if width < 4 or height < 4:
+            return
+        # This masthead has its own artwork cache, separate from the
+        # user-configurable dashboard banner even at an identical pixel size.
+        composed = self._build_cropped_stream_desk_banner(width, height)
+        if composed is None:
             return
 
-        scene_width = max(width, round(height * 7.0))
-        composed = self._build_user_character_banner(
-            scene_width,
-            height,
-        )
-        if composed is None:
-            source = self.banner_source_image.convert("RGBA")
-            scale = max(width / source.width, height / source.height)
-            resized = source.resize(
-                (
-                    max(1, round(source.width * scale)),
-                    max(1, round(source.height * scale)),
-                ),
-                Image.Resampling.LANCZOS,
-            )
-            left = max(0, (resized.width - width) // 2)
-            top = max(0, (resized.height - height) // 2)
-            composed = resized.crop(
-                (left, top, left + width, top + height)
-            )
-        elif scene_width > width:
-            left = (scene_width - width) // 2
-            composed = composed.crop(
-                (left, 0, left + width, height)
-            )
-
         try:
-            photo = ImageTk.PhotoImage(composed)
-            label.configure(image=photo)
+            photo = ImageTk.PhotoImage(composed, master=label)
+            label.configure(image=photo, bg=STREAM_DESK["window"])
         except (tk.TclError, AttributeError):
             return
         self.in_app_banner_photo = photo
         self.in_app_banner_render_size = requested_size
-        self._remember_banner_photo(requested_size, photo)
 
     def _build_cropped_stream_desk_banner(
         self,
         width: int,
         height: int,
     ):
-        """Return the approved banner artwork cropped to one visible strip."""
-        if self.banner_source_image is None or Image is None:
+        """Return the page masthead, retaining a fallback for older asset packs."""
+        if Image is None:
             return None
         width = max(1, int(width))
         height = max(1, int(height))
+        try:
+            from smw_star_shell import masthead
+            return masthead(bundled_resource_path(), width, height, light=STREAM_DESK == STREAM_DESK_LIGHT)
+        except (ImportError, OSError, ValueError):
+            if self.banner_source_image is None:
+                return None
+
         scene_width = max(width, round(height * 7.0))
         composed = self._build_user_character_banner(
             scene_width,
@@ -43857,10 +44849,8 @@ class TrackerApp:
         spacer.grid(row=0, column=2, sticky="e")
         spacer.grid_propagate(False)
 
-        # Overview is a dense at-a-glance dashboard. Give its cards the full
-        # viewport instead of spending a quarter of a compact display on the
-        # decorative cast banner used by the other in-app pages.
-        show_in_app_banner = page_key != "overview"
+        # Illustrated pages combine the title and actions into their own banner.
+        show_in_app_banner = page_key not in MENU_SCENES
         banner_height = self._ui_px(126) if show_in_app_banner else 0
         self.in_app_banner_frame = tk.Frame(
             shell,
@@ -44012,9 +45002,9 @@ class TrackerApp:
         try:
             dialog.configure(bg=STREAM_DESK["window"])
             if isinstance(dialog, tk.Toplevel):
-                app_icon = getattr(self, "app_icon_idle_photo", None)
+                app_icon = getattr(self, "app_icon_photo", None)
                 if app_icon is not None:
-                    dialog.iconphoto(True, app_icon)
+                    dialog.iconphoto(False, app_icon)
 
                 def finish_window_chrome(event=None, target=dialog) -> None:
                     if event is not None and getattr(event, "widget", None) is not target:
@@ -44087,10 +45077,7 @@ class TrackerApp:
             )
         if target is getattr(self, "tracker_list_dialog", None):
             self._dispose_tracker_list_ui()
-        if (
-            target is not None
-            and getattr(target, "page_key", "") == "music_identifier"
-        ):
+        if target is not None and target is getattr(self, "music_identifier_widgets", {}).get("page"):
             # Navigation stops manual listening. A background game lookup
             # remains bound to the live song even when its page is closed.
             self._close_music_identifier_page()
@@ -44164,49 +45151,7 @@ class TrackerApp:
         self.root.after_idle(self._queue_responsive_ui_scale)
 
     def _build_ui(self, *, defer_mapping: bool = False) -> None:
-        # Keep every vertical scrollbar consistent with the app's yellow
-        # scrolling accent, including the custom hack-selector popup.
-        try:
-            self.root.option_add(
-                "*Scrollbar.background",
-                "#FFD43B",
-            )
-            self.root.option_add(
-                "*Scrollbar.activeBackground",
-                "#FFE66D",
-            )
-            self.root.option_add(
-                "*Scrollbar.troughColor",
-                "#6A5300",
-            )
-            self.root.option_add(
-                "*Scrollbar.highlightBackground",
-                "#FFD43B",
-            )
-            self.root.option_add(
-                "*Scrollbar.highlightColor",
-                "#FFE66D",
-            )
-            self.root.option_add("*Scrollbar.width", "16")
-            scrollbar_style = ttk.Style(self.root)
-            scrollbar_style.configure(
-                "Vertical.TScrollbar",
-                background="#FFD43B",
-                troughcolor="#6A5300",
-                arrowcolor=STREAM_DESK["surface_deep"],
-                bordercolor="#FFD43B",
-                lightcolor="#FFE66D",
-                darkcolor="#FFD43B",
-            )
-            scrollbar_style.map(
-                "Vertical.TScrollbar",
-                background=[
-                    ("active", "#FFE66D"),
-                    ("pressed", "#FFD43B"),
-                ],
-            )
-        except (tk.TclError, AttributeError):
-            pass
+        self.root.option_add("*Scrollbar.width", "16")
         self.root.configure(bg=STREAM_DESK["window"])
         self.root.option_add("*Font", ("Segoe UI", 10))
         # Tk menus, including nested and right-click menus created long after
@@ -44271,54 +45216,11 @@ class TrackerApp:
         # top-level menu and dropdown can use the same Mario-style icons as
         # the rest of the window.
         self._load_brand_assets()
+        star_launch.launch_stage(self.root, 3, self.app_language)
         self._build_menu_bar()
         self._build_navigation_rail(defer_mapping=defer_mapping)
 
-        style.configure(
-            "Mario.Vertical.TScrollbar",
-            troughcolor="#6A5300",
-            background="#FFD43B",
-            bordercolor="#FFD43B",
-            arrowcolor=STREAM_DESK["surface_deep"],
-            lightcolor="#FFE66D",
-            darkcolor="#FFD43B",
-        )
-        style.map(
-            "Mario.Vertical.TScrollbar",
-            background=[
-                ("disabled", "#FFD43B"),
-                ("pressed", "#FFD43B"),
-                ("active", "#FFE66D"),
-                ("!disabled", "#FFD43B"),
-            ],
-            arrowcolor=[
-                ("disabled", STREAM_DESK["muted"]),
-                ("!disabled", STREAM_DESK["muted"]),
-            ],
-        )
-        style.configure(
-            "Mario.Horizontal.TScrollbar",
-            troughcolor="#6A5300",
-            background="#FFD43B",
-            bordercolor="#FFD43B",
-            arrowcolor=STREAM_DESK["surface_deep"],
-            lightcolor="#FFE66D",
-            darkcolor="#FFD43B",
-        )
-        style.map(
-            "Mario.Horizontal.TScrollbar",
-            background=[
-                ("disabled", "#FFD43B"),
-                ("pressed", "#FFD43B"),
-                ("active", "#FFE66D"),
-                ("!disabled", "#FFD43B"),
-            ],
-            arrowcolor=[
-                ("disabled", STREAM_DESK["muted"]),
-                ("!disabled", STREAM_DESK["muted"]),
-            ],
-        )
-
+        star_theme.install(self.root, STREAM_DESK, self._ui_px)
         shell = tk.Frame(
             self.root,
             bg=STREAM_DESK["window"],
@@ -45841,7 +46743,7 @@ class TrackerApp:
             if body_pad is None
             else self._ui_px(body_pad)
         )
-        card = tk.Frame(
+        card = star_theme.Card(
             parent,
             bg=STREAM_DESK["surface"],
             bd=0,
@@ -46203,13 +47105,40 @@ class TrackerApp:
         elif choice == "details":
             self._open_game_library_for_game(resolved)
 
+    def _set_star_road(self, enabled: bool, **options) -> bool:
+        values = dict(options, dashboard_star_road=enabled)
+        try:
+            save_config({**self.config, **values})
+        except OSError as error:
+            messagebox.showerror(APP_NAME, str(error), parent=self.root)
+            return False
+        self.config.update(values)
+        self.stream_dashboard_resize_callback()
+        self._fit_dashboard_layout_name()
+        self.main_canvas.yview_moveto(0)
+        self._queue_main_canvas_layout()
+        return True
+
+    def _use_star_dashboard(self) -> bool:
+        # Keep the current editor attached to its own renderer even if a
+        # challenge starts or ends while the user is arranging the dashboard.
+        editor = self.dashboard_editor
+        if editor is not None:
+            return getattr(editor, "star_road", False)
+        return (self._star_road is not None and self.config.get("dashboard_star_road", True)
+                and not self._game_mode_session_is_active())
+
     def _edit_dashboard(self) -> None:
         if self.dashboard_editor is not None or self._compact_mode_active:
             return
         page = getattr(self, "active_in_app_page", None)
         if page is not None and page.page_key != "settings":
             return
-        self.dashboard_editor = DashboardEditor(self, STREAM_DESK, self._save_dashboard_layout)
+        if self._use_star_dashboard():
+            from smw_star_editor import StarRoadEditor
+            self.dashboard_editor = StarRoadEditor(self, STREAM_DESK)
+        else:
+            self.dashboard_editor = DashboardEditor(self, STREAM_DESK, self._save_dashboard_layout)
         self.dashboard_editor.open()
 
     def _save_dashboard_layout(self, values: dict) -> bool:
@@ -46217,7 +47146,12 @@ class TrackerApp:
         # unrelated draft fields from a Settings page opened behind the editor.
         if "dashboard_layouts" not in values:
             values = dashboard_layouts.save_layout(self.config, values)
-        changed = values["dashboard_panels"] != self.config.get("dashboard_panels")
+        changed = (values["dashboard_panels"] != self.config.get("dashboard_panels")
+                   or self.config.get("dashboard_star_road", False))
+        # The challenge grid is temporary. Only an explicit layout selection
+        # should turn off the user's Star Road preference.
+        if getattr(self, "dashboard_editor", None) is None and not self._game_mode_session_is_active():
+            values = dict(values, dashboard_star_road=False)
         try:
             save_config({**self.config, **values})
         except OSError as error:
@@ -46235,6 +47169,9 @@ class TrackerApp:
     def _fit_dashboard_layout_name(self, _event=None) -> None:
         label = self._dashboard_layout_name
         name = self.config.get("dashboard_active_layout", "Default")
+        view = getattr(self, "_star_road", None)
+        if view is not None and view.winfo_exists() and view.winfo_manager():
+            name = self.config.get("star_road_active_layout", "Star Road")
         label.configure(text=dashboard_layouts.fit_name(label, name, label.winfo_width() - self._ui_px(6)))
 
     def _build_stream_desk_dashboard(self, parent: tk.Widget) -> None:
@@ -46281,13 +47218,15 @@ class TrackerApp:
             master=self.root,
             value=self._session_mode_heading_text(),
         )
-        tk.Label(
+        mode_heading = tk.Label(
             mode_row,
             textvariable=self.stream_dashboard_mode_var,
             font=("Segoe UI", 9, "bold"),
             fg=STREAM_DESK["yellow"],
             bg=STREAM_DESK["window"],
-        ).pack(side="left", anchor="w")
+            anchor="w", justify="left",
+        )
+        mode_heading.pack(side="left", anchor="w")
         self.stream_dashboard_mode_controls_host = tk.Frame(
             mode_row,
             bg=STREAM_DESK["window"],
@@ -46397,6 +47336,41 @@ class TrackerApp:
             dashboard_metadata_separator_two,
         )
 
+        def fit_game_card(width, editing):
+            # Let long names and challenge controls flow onto their own lines.
+            narrow = width < self._ui_px(360)
+            inset = dashboard_px(8 if narrow and not editing else 22)
+            header.configure(padx=inset)
+            line = max(1, width - 2 * inset - self._ui_px(8)) if narrow else 0
+            current_game_label.configure(font=("Segoe UI", 14 if narrow else 20, "bold"))
+            mode_heading.configure(wraplength=line)
+            side = "top" if narrow else "left"
+            mode_heading.pack_configure(side=side)
+            mode_controls = self.stream_dashboard_mode_controls_host
+            mode_rules = self.stream_dashboard_mode_rules_label
+            mode_rules.configure(wraplength=line)
+            if not self.non_smw_mode_active:
+                pad = 0 if narrow else (self._ui_px(12), 0)
+                mode_controls.pack_configure(side=side, anchor="w", padx=pad)
+                if narrow and not self.stream_dashboard_mode_rules_var.get():
+                    mode_rules.pack_forget()
+                else:
+                    mode_rules.pack_configure(side=side, fill="x", expand=True, padx=pad)
+                for index, control in enumerate(mode_controls.pack_slaves()):
+                    control.pack_configure(side=side, fill="x" if narrow else "none",
+                                           padx=0 if narrow or not index else (self._ui_px(6), 0))
+                for separator, following in ((dashboard_metadata_separator_one, self.stream_dashboard_difficulty_pill),
+                                             (dashboard_metadata_separator_two, self.stream_dashboard_hack_type_label)):
+                    if narrow:
+                        separator.pack_forget()
+                    elif not separator.winfo_manager():
+                        separator.pack(side="left", before=following)
+                dashboard_author_label.pack_configure(side=side, anchor="w")
+                self.stream_dashboard_difficulty_pill.pack_configure(side=side, anchor="w")
+            self.stream_dashboard_hack_type_label.pack_configure(side=side, anchor="w")
+            for label in (dashboard_author_label, self.stream_dashboard_hack_type_label):
+                label.configure(wraplength=line, justify="left")
+
         # The editing entry point must survive even an entirely empty dashboard.
         tools = tk.Frame(self.main_shell, bg=STREAM_DESK["window"],
                          padx=dashboard_px(22), pady=dashboard_y_px(6))
@@ -46405,7 +47379,7 @@ class TrackerApp:
         tools.columnconfigure(1, weight=1)
         live_pill = tk.Frame(
             tools,
-            bg="#172A20",
+            bg=STREAM_DESK["surface_alt"],
             padx=self._ui_px(10),
             pady=self._ui_px(6),
             bd=0,
@@ -46431,30 +47405,34 @@ class TrackerApp:
             tool_button.grid(row=0, column=index + 2, padx=(dashboard_px(6) if index else 0, 0))
             if caption == "Layouts":
                 self._dashboard_layout_button = tool_button
+            if caption == "Customize":
+                self._dashboard_customize_button = tool_button
             if caption == "Compact Mode":
                 self._bind_pointer_tooltip(tool_button, "Compact Mode (Ctrl+M)")
-        tk.Label(
+        self._dashboard_live_dot = tk.Label(
             live_pill,
             text="●",
             font=("Segoe UI Symbol", 9),
             fg=STREAM_DESK["green"],
-            bg="#172A20",
-        ).pack(side="left", padx=(0, self._ui_px(6)))
-        tk.Label(
+            bg=STREAM_DESK["surface_alt"],
+        )
+        self._dashboard_live_dot.pack(side="left", padx=(0, self._ui_px(6)))
+        self._dashboard_live_caption = tk.Label(
             live_pill,
             text="Tracking live",
             font=("Segoe UI", 9, "bold"),
             fg=STREAM_DESK["text_strong"],
-            bg="#172A20",
-        ).pack(side="left")
+            bg=STREAM_DESK["surface_alt"],
+        )
+        self._dashboard_live_caption.pack(side="left")
 
         self.stream_dashboard_header = header
-        bind_title_hold(mode_row.winfo_children()[0], self._edit_dashboard)
-        sram_card = tk.Frame(body, bg="#15271F", bd=0,
+        bind_title_hold(mode_heading, self._edit_dashboard)
+        sram_card = tk.Frame(body, bg=STREAM_DESK["surface"], bd=0,
                              highlightbackground=STREAM_DESK["border"], highlightthickness=1)
         self.mister_sram_dashboard_prompt = tk.Frame(
             sram_card,
-            bg="#15271F",
+            bg=STREAM_DESK["surface"],
             padx=dashboard_px(20),
             pady=dashboard_y_px(9),
             bd=0,
@@ -46465,9 +47443,10 @@ class TrackerApp:
             text="●  MiSTer SRAM autosave",
             font=("Segoe UI", 9, "bold"),
             fg=STREAM_DESK["green"],
-            bg="#15271F",
+            bg=STREAM_DESK["surface"],
         )
         sram_title.pack(anchor="w")
+        self.mister_sram_dashboard_title = sram_title
         bind_title_hold(sram_title, self._edit_dashboard)
         sram_status = tk.Label(
             self.mister_sram_dashboard_prompt,
@@ -46475,7 +47454,7 @@ class TrackerApp:
             justify="left", anchor="w",
             font=("Segoe UI", 9),
             fg=STREAM_DESK["text_strong"],
-            bg="#15271F",
+            bg=STREAM_DESK["surface"],
         )
         sram_status.pack(fill="x")
         self._wrap_to_label_width(sram_status)
@@ -46487,7 +47466,7 @@ class TrackerApp:
             justify="left", anchor="w",
             font=("Segoe UI", 8),
             fg=STREAM_DESK["muted"],
-            bg="#15271F",
+            bg=STREAM_DESK["surface"],
         )
         sram_schedule.pack(fill="x")
         self._wrap_to_label_width(sram_schedule)
@@ -46774,6 +47753,10 @@ class TrackerApp:
         queue_title_labels: list[tk.Label] = []
         self.stream_dashboard_queue_title_vars = []
         self.stream_dashboard_queue_difficulty_vars = []
+        self._dashboard_previews = None
+        if Image is not None and ImageTk is not None:
+            from smw_dashboard_previews import DashboardPreviews
+            self._dashboard_previews = DashboardPreviews(self, APP_DATA_DIR)
 
         def bind_dashboard_game_row(
             row_widget: tk.Widget,
@@ -46829,19 +47812,34 @@ class TrackerApp:
                         height=1,
                         bd=0,
                     ).pack(fill="x", before=row)
-                tk.Label(
+                # Keep titles and difficulty badges still while previews load.
+                preview_slot = tk.Frame(
                     row,
-                    text=f"{index:02d}  ·  ",
+                    width=self._ui_px(48),
+                    height=self._ui_px(30),
+                    bg=STREAM_DESK["surface"],
+                )
+                preview_slot.pack(side="left")
+                preview_slot.pack_propagate(False)
+                number_label = tk.Label(
+                    preview_slot,
+                    text=f"{index:02d}",
                     font=("Segoe UI", 10),
                     fg=STREAM_DESK["muted_dim"],
                     bg=STREAM_DESK["surface"],
-                ).pack(side="left")
+                    bd=0,
+                    padx=0,
+                    pady=0,
+                )
+                number_label.pack(side="left")
                 title = str(
                     game.get("title")
                     or self._translate_ui_text("Choose from Game Library")
                 )
                 title_variable = tk.StringVar(master=self.root, value=title)
                 title_variables.append(title_variable)
+                if self._dashboard_previews is not None:
+                    self._dashboard_previews.attach(number_label, title_variable, collection, index - 1)
                 title_label = tk.Label(
                     row,
                     textvariable=title_variable,
@@ -46852,6 +47850,8 @@ class TrackerApp:
                     justify="left",
                     wraplength=self._ui_px(220),
                 )
+                title_label.configure(width=1)
+                self._wrap_to_label_width(title_label)
                 title_label.pack(side="left", fill="x", expand=True)
                 title_labels.append(title_label)
                 difficulty_variable = tk.StringVar(
@@ -46870,7 +47870,8 @@ class TrackerApp:
                     font_size=8,
                     minimum_width=66,
                 )
-                difficulty_pill.pack(side="right")
+                difficulty_pill.pack(side="right", before=title_label)
+                row.difficulty_pill = difficulty_pill
                 bind_dashboard_game_row(
                     row,
                     title_label,
@@ -46998,17 +47999,26 @@ class TrackerApp:
         )
         recent_library_button.pack(fill="x")
 
+        self._star_road = None
+        if Image is not None and ImageTk is not None:
+            from smw_star_road import StarRoad
+            self._star_road = StarRoad(parent, self, bundled_resource_path(),
+                                       lambda: self.live_music.open(MarioCheckbutton),
+                                       colors=STREAM_DESK, light=STREAM_DESK == STREAM_DESK_LIGHT,
+                                       artwork_dir=APP_DATA_DIR / "music_covers")
+
         dashboard_layout_signature: tuple | None = None
         dashboard_geometry: tuple | None = None
         layout_sources = {body, self.root, self.main_canvas, *panel_cards.values()}
         # A short requested height first consumes decorative padding. Tk keeps
         # the remaining content at its natural height, even with long labels.
         padding_groups = {
-            "game": (160, [header]), "sram": (130, [self.mister_sram_dashboard_prompt]),
-            "timeline": (196, [timeline]), "run": (295, [run_body, *run_stat_cards]),
-            "queue": (325, [queue_body, *queue_body.game_rows]),
-            "recent": (325, [recent_body, *recent_body.game_rows]),
-            "controls": (145, [controls_body]),
+            "game": (160, [header]), "sram": (150, [self.mister_sram_dashboard_prompt]),
+            "timeline": (196, [timeline]),
+            "run": (330, [run_body.stream_header, run_body, progress_row, *run_stat_cards]),
+            "queue": (375, [queue_body.stream_header, queue_body, *queue_body.game_rows]),
+            "recent": (375, [recent_body.stream_header, recent_body, *recent_body.game_rows]),
+            "controls": (205, [controls_body.stream_header, controls_body]),
         }
         base_padding = {frame: int(frame.cget("pady"))
                         for _, frames in padding_groups.values() for frame in frames}
@@ -47019,6 +48029,19 @@ class TrackerApp:
             if event is not None and event.widget not in layout_sources:
                 return
             try:
+                view = self._star_road
+                if self._use_star_dashboard():
+                    if not view.winfo_manager():
+                        body.pack_forget()
+                        view.pack(fill="x")
+                        self._fit_dashboard_layout_name()
+                    view.resize()
+                    return
+                if view is not None and view.winfo_manager():
+                    view.pack_forget()
+                    body.pack(fill="x", expand=False)
+                    self._fit_dashboard_layout_name()
+                    dashboard_geometry = dashboard_layout_signature = None
                 body_width = max(1, int(body.winfo_width()))
                 dashboard_viewport = getattr(self, "main_canvas", None)
                 viewport_width = (
@@ -47043,6 +48066,10 @@ class TrackerApp:
                     unavailable.add("sram")
                 use_grid = editor is not None or any("cell" in p for p in panels)
                 positions = panel_positions(panels, available_width, self._ui_px, unavailable, grid=use_grid)
+                if self.smwcentral_spc_inline and not editor:
+                    controls = {"radio"} if self.smwcentral_spc_overlay_mode == "radio" else {"song", "identify"}
+                    if controls.isdisjoint(positions):
+                        self._show_smwcentral_spc_overlay()
                 heights = {item["id"]: item["height"] for item in panels}
                 if editor:
                     editor.layout_width = available_width
@@ -47104,10 +48131,9 @@ class TrackerApp:
                 queue_width = panel_width("queue")
                 controls_width = panel_width("controls") if "controls" in positions else run_width
                 stack_song = editor is not None or panel_width("timeline") < self._ui_px(760)
-                recent_wraplength = max(
-                    self._ui_px(105), panel_width("recent") - self._ui_px(190)
-                )
-                if run_width < self._ui_px(520):
+                if run_width < self._ui_px(295):
+                    stat_columns = 1
+                elif run_width < self._ui_px(520):
                     stat_columns = 2
                 elif run_width < self._ui_px(840):
                     stat_columns = 3
@@ -47127,10 +48153,6 @@ class TrackerApp:
                     if queue_width < self._ui_px(850)
                     else 3
                 )
-                title_wraplength = max(
-                    self._ui_px(105),
-                    queue_width - self._ui_px(190),
-                )
                 # Pull a metric out of the group while its standalone card is on
                 # the dashboard. Hiding the standalone card puts the metric back.
                 visible_stat_cards = [card for card, key in zip(run_stat_cards, RUN_STATS)
@@ -47144,22 +48166,45 @@ class TrackerApp:
                 )
                 signature = (
                     self.non_smw_mode_active,
+                    self.stream_dashboard_mode_var.get(),
+                    bool(self.stream_dashboard_mode_rules_var.get()),
                     available_width,
                     tuple(positions.items()),
                     editor is not None,
                     tuple(heights.items()),
                     stack_song,
-                    recent_wraplength // max(1, self._ui_px(20)),
                     stat_columns,
                     run_action_columns,
                     queue_action_columns,
-                    title_wraplength // max(1, self._ui_px(20)),
                 )
                 if signature == dashboard_layout_signature:
                     return
                 dashboard_layout_signature = signature
                 if editor:
                     editor._paint_sizes()
+                for key in positions:
+                    width = panel_width(key)
+                    if editor:
+                        editor.fit_header(key, width, heights[key])
+                    fit = getattr(panel_cards[key], "fit_dashboard", None)
+                    if fit:
+                        fit(width, heights[key], editor is not None)
+                for stat_card in run_stat_cards:
+                    stat_card.configure(padx=self._ui_px(4 if run_width < self._ui_px(405) else 15))
+                fit_game_card(panel_width("game"), editor is not None)
+                sram_width = panel_width("sram")
+                sram_inset = dashboard_px(7 if sram_width < self._ui_px(250) else 20)
+                self.mister_sram_dashboard_prompt.configure(padx=sram_inset)
+                sram_title.configure(wraplength=max(1, sram_width - 2*sram_inset - self._ui_px(8)), justify="left")
+                for card_body, key in ((run_body, "run"), (queue_body, "queue"),
+                                       (recent_body, "recent"), (controls_body, "controls")):
+                    inset = self._ui_px(7 if panel_width(key) < self._ui_px(380) else 18)
+                    card_body.configure(padx=inset)
+                    card_body.stream_header.configure(padx=inset)
+                    narrow = panel_width(key) < self._ui_px(280)
+                    card_body.stream_title_label.configure(font=("Segoe UI", 10 if narrow else 13, "bold"))
+                    for row in getattr(card_body, "game_rows", ()):
+                        row.difficulty_pill.pack_configure(side="bottom" if narrow else "right", anchor="w")
                 for key, (limit, frames) in padding_groups.items():
                     short = 0 < heights[key] < limit
                     if short == (key in compact_cards):
@@ -47169,7 +48214,7 @@ class TrackerApp:
                     else:
                         compact_cards.discard(key)
                     for frame in frames:
-                        frame.configure(pady=self._ui_px(5) if short else base_padding[frame])
+                        frame.configure(pady=self._ui_px(3) if short else base_padding[frame])
                 if "song" in positions:
                     live_song.grid_remove()
                 else:
@@ -47286,14 +48331,16 @@ class TrackerApp:
                         ),
                         sticky="ew",
                     )
-                for title_label in queue_title_labels:
-                    title_label.configure(wraplength=title_wraplength)
-                for title_label in recent_title_labels:
-                    title_label.configure(wraplength=recent_wraplength)
+                # Re-measure once after new padding, wrapping and row counts settle.
+                body.after_idle(self._queue_main_canvas_layout)
             except tk.TclError:
                 return
 
         self.stream_dashboard_resize_callback = resize_dashboard_panels
+        mode_trace = self.stream_dashboard_mode_var.trace_add(
+            "write", lambda *_: self._queue_main_canvas_layout()
+        )
+        mode_variable = self.stream_dashboard_mode_var
         body.bind("<Configure>", resize_dashboard_panels, add="+")
         body.bind("<Configure>", self._queue_main_canvas_layout, add="+")
         header.bind("<Configure>", self._queue_main_canvas_layout, add="+")
@@ -47317,6 +48364,7 @@ class TrackerApp:
             if event is not None and getattr(event, "widget", None) is not body:
                 return
             try:
+                mode_variable.trace_remove("write", mode_trace)
                 self.root.unbind(
                     "<Configure>",
                     dashboard_root_bind_id,
@@ -47911,6 +48959,8 @@ class TrackerApp:
             ),
             "mushroom",
         )
+        for label, action in self._release_actions():
+            add_mario_command(help_menu, label, action, "star")
         add_mario_command(
             help_menu,
             "About...",
@@ -48136,6 +49186,10 @@ class TrackerApp:
             bg=STREAM_DESK["topbar"],
         )
         self.stream_ready_label.pack(side="left")
+        self.stream_wordmark = top_bar_wordmark(
+            self.custom_menu_bar, self.stream_top_title_label,
+            self.stream_ready_frame, self.banner_title_source, self._ui_px,
+        )
         self._set_connection_display(
             self.connection_var.get(),
             getattr(self, "connection_health_state", "disconnected"),
@@ -49318,11 +50372,25 @@ class TrackerApp:
             self.config["selected_platform"] = "MiSTer"
             self.platform_var.set("MiSTer")
         save_config(self.config)
-        if self.worker is not None:
-            self.worker.config.update(self.config)
         if select_platform:
             self._on_platform_selected()
+        else:
+            self._sync_mister_tracking_profile()
         return normalized_host, normalized_user, port
+
+    def _sync_mister_tracking_profile(self) -> None:
+        """Do not relabel an open tracking socket with another console's name."""
+        self._refresh_mister_sram_dashboard_prompt()
+        worker = getattr(self, "worker", None)
+        if worker is None or self.config.get("selected_platform") != "MiSTer":
+            return
+        fields = ("active_mister_profile", "mister_host", "mister_ssh_port",
+                  "mister_ssh_user", "mister_ssh_fingerprint", "platform_websocket_url")
+        if any(worker.config.get(k) != self.config.get(k) for k in fields):
+            if self._tracker_is_running() and not getattr(self, "restart_after_stop", False):
+                self.refresh_tracker()
+        else:
+            worker.config["mister_profiles"] = list(self.config.get("mister_profiles", ()))
 
     def _open_mister_ssh_client(
         self,
@@ -49377,14 +50445,57 @@ class TrackerApp:
             client.close()
             raise
 
-    def _mister_sram_saved_status_text(self) -> str:
-        """Describe the most recent verified MiSTer SRAM write."""
+    def _mister_sram_context(self, target=None) -> tuple[str, str]:
+        """Identify a console and cartridge without borrowing another worker's game."""
+        if target:
+            source = {
+                "active_mister_profile": target.get("profile"),
+                "mister_host": target.get("host"),
+                "mister_ssh_port": target.get("port"),
+                "mister_ssh_fingerprint": target.get("fingerprint"),
+            }
+            rom = target.get("rom_path")
+        else:
+            source = self.config
+            worker = getattr(self, "worker", None)
+            live = getattr(worker, "config", None)
+            rom = getattr(worker, "previous_rom_path", "")
+            if (isinstance(live, dict) and
+                    platform_mapping_key(live, "MiSTer") != platform_mapping_key(source, "MiSTer")):
+                rom = ""
+        return (platform_mapping_key(source, "MiSTer"),
+                rom.replace("\\", "/").strip().casefold() if isinstance(rom, str) else "")
 
-        saved_at_text = str(
-            self.config.get("mister_last_sram_saved_at", "") or ""
-        ).strip()
+    @staticmethod
+    def _mister_verification_note(record: dict) -> str:
+        size = int(record.get("verified_bytes") or 0)
+        checked = int(record.get("live_verified_bytes") or 0)
+        if 0 < checked < size:
+            return f"Only {checked:,} of {size:,} bytes verified against live SRAM."
+        return ""
+
+    def _mister_sram_saved_status_text(self, *, show_empty: bool = True) -> str:
+        """Show a named save for the active profile and, when known, exact game."""
+        console, rom = self._mister_sram_context()
+        history = self.config.get("mister_sram_history") or []
+        record = next((item for item in history if isinstance(item, dict)
+                       and item.get("console") == console and (not rom or item.get("rom") == rom)), {})
+        if not record and not history:
+            # Pre-2.4.1 only stored one named game and profile.
+            old_profile = str(self.config.get("mister_last_sram_saved_profile") or "")
+            old_game = str(self.config.get("mister_last_sram_saved_game") or "")
+            active = str(self.config.get("active_mister_profile") or "")
+            if ((not active or old_profile.casefold() == active.casefold())
+                    and (not rom or old_game.casefold() == PurePosixPath(rom).stem)):
+                record = dict(saved_at=self.config.get("mister_last_sram_saved_at"),
+                              profile=old_profile, game=old_game,
+                              reason=self.config.get("mister_last_sram_saved_reason"))
+        saved_at_text = str(record.get("saved_at") or "").strip()
         if not saved_at_text:
-            return "SRAM has not been saved by the tracker yet."
+            if not show_empty:
+                return ""
+            return ("No SRAM save recorded for this game on this MiSTer." if rom
+                    else "No SRAM save recorded for this MiSTer.")
         try:
             saved_at = datetime.fromisoformat(saved_at_text)
             if saved_at.tzinfo is None:
@@ -49401,18 +50512,25 @@ class TrackerApp:
                 when = when.replace(" 0", " ")
         except (TypeError, ValueError):
             return "SRAM was saved, but its saved time is unavailable."
-        profile = str(
-            self.config.get("mister_last_sram_saved_profile", "") or ""
-        ).strip()
-        reason = str(
-            self.config.get("mister_last_sram_saved_reason", "") or ""
-        ).strip()
+        profile = str(record.get("profile") or "").strip()
+        reason = str(record.get("reason") or "").strip()
         detail = "Last saved " + when
         if profile:
             detail += f" on {profile}"
+        if record.get("game"):
+            detail += " · " + str(record["game"])
         if reason:
             detail += f" · {reason}"
-        return detail + "."
+        return (detail + ".  " + self._mister_verification_note(record)).rstrip()
+
+    def _mister_sram_notice(self, target, message: str, *, color="green") -> bool:
+        context = self._mister_sram_context(target)
+        current = self._mister_sram_context()
+        visible = context == current or (context[0] == current[0] and not current[1])
+        if visible:
+            self._mister_dashboard_notice = (context, message, color)
+            self._refresh_mister_sram_dashboard_prompt()
+        return visible
 
     def _set_mister_sram_dashboard_status(self, message: str) -> None:
         status_variable = getattr(
@@ -49432,13 +50550,24 @@ class TrackerApp:
         if prompt is None:
             return
         if bool(self.config.get("mister_save_sram_after_level", True)):
-            self._set_mister_sram_dashboard_status(
-                self._mister_sram_saved_status_text()
-            )
+            current = self._mister_sram_context()
+            context, notice, color = getattr(self, "_mister_dashboard_notice", (None, "", "green"))
+            if context != current and not (context and context[0] == current[0] and not current[1]):
+                notice, color = "", "green"
+                self._mister_dashboard_notice = (None, notice, color)
+            text = self._mister_sram_saved_status_text(show_empty=not notice)
+            self._set_mister_sram_dashboard_status((notice + "  " + text).strip())
         else:
+            color = "muted"
             self._set_mister_sram_dashboard_status(
                 "Automatic SRAM saving is turned off in Platform settings."
             )
+        title = getattr(self, "mister_sram_dashboard_title", None)
+        if title is not None:
+            try:
+                title.configure(fg=STREAM_DESK[color])
+            except tk.TclError:
+                pass
         platform_variable = getattr(self, "platform_var", None)
         platform_name = normalize_platform_name(
             platform_variable.get()
@@ -49465,6 +50594,15 @@ class TrackerApp:
         )
         rom_path = str(save_target.get("rom_path", "") or "").strip()
         game = PurePosixPath(rom_path.replace("\\", "/")).stem if rom_path else ""
+        console, rom = self._mister_sram_context(save_target)
+        record = dict(console=console, rom=rom, game=game, profile=profile, reason=reason,
+                      saved_at=saved_at, verified_bytes=save_target.get("verified_bytes", 0),
+                      live_verified_bytes=save_target.get("live_verified_bytes", 0))
+        history = self.config.get("mister_sram_history") or []
+        self.config["mister_sram_history"] = [record] + [
+            item for item in history if isinstance(item, dict)
+            and (item.get("console"), item.get("rom")) != (console, rom)
+        ][:255]
         self.config["mister_last_sram_saved_at"] = saved_at
         self.config["mister_last_sram_saved_profile"] = profile
         self.config["mister_last_sram_saved_game"] = game
@@ -49485,32 +50623,44 @@ class TrackerApp:
                 "MiSTer automatic SRAM save timestamp",
                 str(error),
             )
-        self._refresh_mister_sram_dashboard_prompt()
+        visible = self._mister_sram_notice(save_target, "")
         status_variable = getattr(self, "status_var", None)
-        if status_variable is not None:
-            status_variable.set(
-                f"MiSTer core saved and verified SRAM after {reason}."
-            )
+        if status_variable is not None and (visible or not self.config.get("active_mister_profile")):
+            limited = self._mister_verification_note(record)
+            status_variable.set(f"MiSTer wrote SRAM after {reason}. {limited}" if limited
+                                else f"MiSTer core saved and verified SRAM after {reason}.")
 
     def _record_mister_sram_save_failure(
         self,
         status_message: str,
         dashboard_message: str = "Latest save attempt failed.",
+        *,
+        target=None,
+        color="red",
     ) -> None:
         """Keep the last good timestamp visible while reporting a failure."""
 
-        self._set_mister_sram_dashboard_status(
-            self._mister_sram_saved_status_text()
-            + "  "
-            + str(dashboard_message)
-        )
+        if not self._mister_sram_notice(target, str(dashboard_message), color=color):
+            return
         status_variable = getattr(self, "status_var", None)
         if status_variable is not None:
             status_variable.set(str(status_message))
 
-    def _record_mister_sram_already_saved(self) -> None:
-        self._set_mister_sram_dashboard_status(
-            "Current SRAM is already on disk. " + self._mister_sram_saved_status_text()
+    def _record_mister_sram_already_saved(self, *, target=None) -> None:
+        limited = self._mister_verification_note(target or {})
+        self._mister_sram_notice(target, limited or "Current SRAM is already on disk.")
+
+    def _report_mister_sram_capture_failure(self, event: dict) -> None:
+        """Only the cartridge being displayed can own a late capture warning."""
+        target = event.get("target")
+        if (self.config.get("selected_platform") != "MiSTer"
+                or event.get("source_worker") != id(self.worker)
+                or not target or self._mister_sram_context(target) != self._mister_sram_context()):
+            return
+        self._record_mister_sram_save_failure(
+            "MiSTer SRAM could not be captured from live memory; no save file was changed.",
+            "Latest save attempt could not read live memory.",
+            target=target,
         )
 
     def _arm_mister_periodic_sram_save(self, *, reset: bool = False) -> None:
@@ -49553,14 +50703,19 @@ class TrackerApp:
     ) -> None:
         """Debounce a verified MiSTer SRAM flush at a safe gameplay boundary."""
 
+        event_data = event if isinstance(event, dict) else {}
+        receipt = event_data.get("receipt")
+        if not isinstance(receipt, Future):
+            receipt = Future()
         if (
             self.startup_check
             or normalize_platform_name(self.config.get("selected_platform", ""))
             != "MiSTer"
             or not bool(self.config.get("mister_save_sram_after_level", True))
         ):
+            receipt.set_result(False)
             return
-        event_data = event if isinstance(event, dict) else {}
+        self.mister_sram_receipt = receipt
         try:
             target_port = int(
                 event_data.get(
@@ -49595,6 +50750,9 @@ class TrackerApp:
             "rom_path": str(event_data.get("rom_path", "") or "").strip(),
             "sram_payload": event_data.get("sram_payload", b""),
         }
+        if event_data.get("mister_ssh_fingerprint"):
+            self.mister_sram_save_target["fingerprint"] = event_data["mister_ssh_fingerprint"]
+        self._mister_sram_notice(self.mister_sram_save_target, "SRAM save pending…", color="yellow")
         self.mister_sram_save_generation += 1
         generation = self.mister_sram_save_generation
         if self.mister_sram_save_after_id is not None:
@@ -49615,10 +50773,17 @@ class TrackerApp:
         )
         delay_ms = max(MISTER_LEVEL_SRAM_SAVE_DELAY_MS, interval_delay_ms)
 
+        def flush(target: dict[str, Any]) -> None:
+            verified = False
+            try:
+                verified = self._flush_mister_sram_in_background(target)
+            finally:
+                receipt.set_result(bool(verified))
+
         def begin_save() -> None:
-            self.mister_sram_save_after_id = None
             if generation != self.mister_sram_save_generation:
                 return
+            self.mister_sram_save_after_id = None
             running = self.mister_sram_save_thread
             if running is not None and running.is_alive():
                 try:
@@ -49628,15 +50793,13 @@ class TrackerApp:
                     )
                 except tk.TclError:
                     self.mister_sram_save_after_id = None
+                    receipt.set_result(False)
                 return
             self.mister_sram_save_last_requested_at = time.monotonic()
             target = dict(self.mister_sram_save_target)
-            self._set_mister_sram_dashboard_status(
-                "Requesting MiSTer core SRAM flush…  "
-                + self._mister_sram_saved_status_text()
-            )
+            self._mister_sram_notice(target, "Saving MiSTer SRAM…", color="yellow")
             self.mister_sram_save_thread = threading.Thread(
-                target=self._flush_mister_sram_in_background,
+                target=flush,
                 args=(target,),
                 name="MiSTer SRAM save",
                 daemon=True,
@@ -49647,6 +50810,7 @@ class TrackerApp:
             self.mister_sram_save_after_id = self.root.after(delay_ms, begin_save)
         except tk.TclError:
             self.mister_sram_save_after_id = None
+            receipt.set_result(False)
 
     @staticmethod
     def _request_mister_core_sram_flush(client, session: str) -> str:
@@ -49655,14 +50819,25 @@ class TrackerApp:
             raise ValueError("The MiSTer SRAM session identifier is invalid.")
         request = secrets.token_hex(16)
         reply = f"/tmp/smw_sram_save_ack_{request}"
+        # Open the FIFO read/write, like a game launch. If Main has stopped
+        # reading, the shell can still reach its bounded acknowledgement loop.
         command = (
             f"trap 'rm -f {reply}' EXIT; "
+            "test -p /dev/MiSTer_cmd && "
             f"printf '%s\\n' 'smw_sram_save_v2 {request} {session}' "
-            "> /dev/MiSTer_cmd || exit 1; "
+            "1<>/dev/MiSTer_cmd || exit 1; "
             f"for n in 1 2 3 4 5 6 7 8; do test -s {reply} && break; "
             f"sleep 1; done; cat {reply}"
         )
-        _stdin, stdout, stderr = client.exec_command(command, timeout=20)
+        _stdin, stdout, stderr = client.exec_command(command, timeout=10)
+        # Paramiko's recv_exit_status ignores Channel.settimeout(). These
+        # commands emit only a short acknowledgement or an error.
+        deadline = time.monotonic() + 10
+        while not stdout.channel.exit_status_ready():
+            if time.monotonic() >= deadline:
+                stdout.channel.close()
+                raise TimeoutError("MiSTer did not acknowledge its SRAM save in time.")
+            time.sleep(0.05)
         exit_status = stdout.channel.recv_exit_status()
         acknowledgement = stdout.read().decode(
             "utf-8", errors="replace"
@@ -49683,7 +50858,6 @@ class TrackerApp:
 
     def _read_mister_sram_session(self, sftp, rom_path: str) -> tuple[str, str]:
         """Read the ROM and save path named by MiSTer Main's active mount."""
-        expected_path = PurePosixPath(mister_sram_save_destination_for_rom_path(rom_path))
         try:
             mount = self._mister_sftp_read(
                 sftp, "/tmp/smw_sram_session", maximum_bytes=4096
@@ -49698,7 +50872,10 @@ class TrackerApp:
             raise RuntimeError("MiSTer returned invalid SRAM session information.")
         session, mounted_rom, mounted_save = parts
         if PurePosixPath(mounted_rom) != PurePosixPath(rom_path):
-            raise RuntimeError("The active MiSTer game changed.")
+            raise MisterSramGameChangedError("The active MiSTer game changed.")
+        expected_path = PurePosixPath(mister_sram_save_destination_for_rom_path(
+            rom_path, storage_root=mister_storage_root(sftp),
+        ))
         permitted_paths = {
             expected_path,
             expected_path.parent.with_name("RA_SNES") / expected_path.name,
@@ -49713,20 +50890,45 @@ class TrackerApp:
         filename: str,
         payload: bytes,
     ) -> Path:
+        """Back up distinct versions even if the subsequent core request fails."""
         snapshot_folder.mkdir(parents=True, exist_ok=True)
-        snapshot = snapshot_folder / filename
-        staged = snapshot.with_suffix(snapshot.suffix + ".tmp")
-        staged.write_bytes(payload)
-        staged.replace(snapshot)
+        snapshots = sorted(
+            snapshot_folder.glob("*.sav"),
+            key=lambda path: (path.stat().st_mtime_ns, path.name),
+            reverse=True,
+        )
+
+        def matches(path: Path) -> bool:
+            return path.stat().st_size == len(payload) and path.read_bytes() == payload
+
+        if snapshots and matches(snapshots[0]):
+            snapshot = snapshots[0]
+        else:
+            snapshot = snapshot_folder / filename
+            staged = snapshot.with_suffix(snapshot.suffix + ".tmp")
+            staged.write_bytes(payload)
+            staged.replace(snapshot)
+            snapshots.insert(0, snapshot)
+
+        # Older builds could accumulate many identical padded images. Prefer
+        # dropping those duplicates over the last distinct recovery point.
+        while len(snapshots) > MISTER_SRAM_SNAPSHOT_LIMIT:
+            expired = snapshots.pop(1 if matches(snapshots[1]) else -1)
+            try:
+                expired.unlink()
+            except OSError:
+                pass
         return snapshot
 
     def _flush_mister_sram_in_background(
         self,
         target: dict[str, Any] | None = None,
-    ) -> None:
-        """Make the MiSTer core save SRAM, then verify its complete disk image."""
+    ) -> bool:
+        """Request a core-owned save and compare every supported live byte."""
 
         client = None
+        watchdog = None
+        expired = threading.Event()
         save_target = target if isinstance(target, dict) else {}
         host = normalize_mister_host(
             save_target.get("host") or self.config.get("mister_host", "MiSTer")
@@ -49763,20 +50965,14 @@ class TrackerApp:
                         "MiSTer SRAM was not saved because its live safety "
                         "sample was incomplete.",
                         "Latest save attempt was incomplete.",
+                        target=save_target,
                     ),
                 )
             except tk.TclError:
                 pass
-            return
+            return False
 
         try:
-            snapshot_root = APP_DATA_DIR / "MiSTer SRAM Backups"
-            snapshot_key = hashlib.sha256(
-                rom_path.encode("utf-8", errors="replace")
-            ).hexdigest()[:12]
-            snapshot_folder = snapshot_root / snapshot_key
-            timestamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-
             client = self._open_mister_ssh_client(
                 host,
                 user,
@@ -49784,14 +50980,66 @@ class TrackerApp:
                 self.mister_session_password,
                 timeout=8,
             )
+            # The SSH client is private to this attempt. Closing it releases
+            # Paramiko waits that ignore socket timeouts (exec, opening SFTP,
+            # exit status, sync) and leaves later saves free to reconnect.
+            def disconnect_stalled_save() -> None:
+                expired.set()
+                client.close()
+
+            watchdog = threading.Timer(MISTER_SRAM_SSH_TIMEOUT, disconnect_stalled_save)
+            watchdog.daemon = True
+            watchdog.start()
             self._verified_mister_peer(client)
+            try:
+                fingerprint = self._mister_host_key_fingerprint(client)
+            except (AttributeError, TypeError, OSError):
+                fingerprint = ""
+            if save_target.get("fingerprint") and fingerprint != save_target["fingerprint"]:
+                raise RuntimeError("The MiSTer identity changed. Check the console profile before saving.")
+            snapshot_root = APP_DATA_DIR / "MiSTer SRAM Backups"
+            snapshot_folder = snapshot_root / mister_sram_snapshot_key(
+                rom_path,
+                profile=str(save_target.get("profile") or ""),
+                host=host,
+                port=port,
+                fingerprint=fingerprint,
+            )
+            timestamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
             sftp = client.open_sftp()
             try:
+                sftp.get_channel().settimeout(8)
                 session, destination = self._read_mister_sram_session(sftp, rom_path)
                 worker = self.worker
                 if worker is None:
                     raise RuntimeError("The MiSTer tracking connection is unavailable.")
-                live_probe = worker.confirm_mister_sram_snapshot(host, rom_path)
+                size = mister_live_sram_size(sftp, rom_path)
+
+                def confirm_mount() -> None:
+                    if (self.worker is not worker
+                            or self._read_mister_sram_session(sftp, rom_path) != (session, destination)):
+                        raise MisterSramGameChangedError("The active MiSTer game changed.")
+
+                def sample_live() -> bytes:
+                    sample = worker.confirm_mister_sram_snapshot(host, rom_path, size)
+                    if len(sample) != size:
+                        raise RuntimeError("The live MiSTer SRAM sample was incomplete.")
+                    if not any(value not in {0x00, 0xFF} for value in sample):
+                        raise MisterSramBlankError("The live SRAM buffer is blank.")
+                    return sample
+
+                def completed_save(payload: bytes, verification: str) -> dict[str, Any]:
+                    if expired.is_set():
+                        raise TimeoutError("MiSTer save verification timed out.")
+                    return dict(
+                        save_target,
+                        verified_remote_path=destination,
+                        verified_bytes=len(payload),
+                        live_verified_bytes=size,
+                        verification=verification,
+                    )
+
+                live_probe = sample_live()
                 try:
                     sftp.stat(destination)
                 except OSError as error:
@@ -49811,12 +51059,18 @@ class TrackerApp:
                 if regression_reason:
                     raise MisterSramRegressionError(regression_reason)
 
+                confirm_mount()
                 if before_payload == live_probe:
-                    if self._read_mister_sram_session(sftp, rom_path) != (session, destination):
-                        raise RuntimeError("The active MiSTer game changed.")
-                    self.root.after(0, self._record_mister_sram_already_saved)
-                    return
+                    completed = completed_save(before_payload, "already saved")
+                    self.root.after(0, lambda: self._record_mister_sram_already_saved(target=completed))
+                    return True
 
+                # A matching live prefix cannot tell us if the rest of a
+                # padded save will change. Keep a separate on-card copy until
+                # the complete file has been flushed and verified.
+                previous_path = destination + ".smwtracker-previous"
+                pending_path = destination + ".smwtracker-pending"
+                matching_prefix = before_payload.startswith(live_probe)
                 if before_payload:
                     self._write_local_mister_sram_snapshot(
                         snapshot_folder,
@@ -49825,7 +51079,7 @@ class TrackerApp:
                     )
                     self._mister_sftp_write(
                         sftp,
-                        destination + ".smwtracker-previous",
+                        pending_path if matching_prefix else previous_path,
                         before_payload,
                     )
 
@@ -49847,47 +51101,61 @@ class TrackerApp:
                 )
                 if (
                     acknowledgement == "saved"
-                    and saved_payload[:MISTER_SRAM_SIZE] != live_probe
+                    and saved_payload[:size] != live_probe
                     and not mister_sram_regression_reason(live_probe, saved_payload)
                 ):
                     # Gameplay may have advanced SRAM between the sample and
                     # the write. Require an exact fresh match on the same mount.
-                    live_probe = worker.confirm_mister_sram_snapshot(host, rom_path)
-                if self._read_mister_sram_session(sftp, rom_path) != (session, destination):
-                    raise RuntimeError("The active MiSTer game changed.")
+                    live_probe = sample_live()
+                if len(saved_payload) > size:
+                    # A padded or nonstandard save may extend beyond the
+                    # cartridge's exposed SRAM. Check its full on-disk image
+                    # for stability, without claiming a full live match.
+                    reread = self._mister_sftp_read(
+                        sftp, destination, maximum_bytes=MISTER_SRAM_SAVE_MAX_BYTES,
+                    )
+                    if reread != saved_payload:
+                        raise RuntimeError("The MiSTer save changed during verification.")
+                confirm_mount()
                 verification = mister_sram_core_flush_verification(
                     acknowledgement, live_probe, saved_payload,
+                    previous_sram=before_payload,
                 )
                 if len(saved_payload) < len(before_payload):
                     raise RuntimeError(
                         "The MiSTer core save is shorter than its previous backup."
                     )
+                if matching_prefix:
+                    if saved_payload == before_payload:
+                        try:
+                            sftp.remove(pending_path)
+                        except OSError:
+                            pass
+                    else:
+                        try:
+                            sftp.posix_rename(pending_path, previous_path)
+                        except (AttributeError, OSError):
+                            self._mister_run_checked(
+                                client,
+                                "mv -f " + shlex.quote(pending_path) + " " + shlex.quote(previous_path),
+                                "MiSTer could not rotate its previous SRAM backup.",
+                            )
                 if acknowledgement == "no-write":
-                    self.root.after(0, self._record_mister_sram_already_saved)
-                    return
+                    completed = completed_save(saved_payload, verification)
+                    self.root.after(0, lambda: self._record_mister_sram_already_saved(target=completed))
+                    return True
 
-                self._write_local_mister_sram_snapshot(
-                    snapshot_folder,
-                    f"{timestamp}-verified.sav",
-                    saved_payload,
-                )
-                snapshots = sorted(
-                    snapshot_folder.glob("*.sav"),
-                    key=lambda path: path.stat().st_mtime,
-                    reverse=True,
-                )
-                for expired_snapshot in snapshots[48:]:
-                    try:
-                        expired_snapshot.unlink()
-                    except OSError:
-                        pass
+                if saved_payload != before_payload:
+                    kind = "verified" if len(saved_payload) == size else "partial"
+                    self._write_local_mister_sram_snapshot(
+                        snapshot_folder,
+                        f"{timestamp}-{kind}.sav",
+                        saved_payload,
+                    )
             finally:
                 sftp.close()
 
-            completed = dict(save_target)
-            completed["verified_remote_path"] = destination
-            completed["verified_bytes"] = len(saved_payload)
-            completed["verification"] = verification
+            completed = completed_save(saved_payload, verification)
             try:
                 self.root.after(
                     0,
@@ -49897,12 +51165,23 @@ class TrackerApp:
                 )
             except tk.TclError:
                 pass
+            return True
         except Exception as error:
             append_error_log(
                 "MiSTer automatic SRAM save",
                 f"Could not save SRAM on {host}:{port}: {error}",
             )
-            if isinstance(error, MisterSramRegressionError):
+            color = "red"
+            if expired.is_set() or isinstance(error, TimeoutError):
+                status_message = "MiSTer SRAM verification timed out. Check the connection and try again."
+                dashboard_message = "The latest save could not be verified in time."
+            elif isinstance(error, MisterSramGameChangedError):
+                status_message = dashboard_message = "Could not confirm the same game was still loaded. Save unverified."
+            elif isinstance(error, MisterSramBlankError):
+                color = "yellow"
+                status_message = "The live SRAM buffer is blank. No save was verified."
+                dashboard_message = "Waiting for the game to write SRAM. Use the in-game save option if available."
+            elif isinstance(error, MisterSramRegressionError):
                 status_message = (
                     "MiSTer SRAM protection kept the newer existing save; "
                     "live memory was older or incomplete."
@@ -49925,16 +51204,21 @@ class TrackerApp:
                 self.root.after(
                     0,
                     lambda message=status_message,
-                    dashboard=dashboard_message: (
+                    dashboard=dashboard_message, notice_color=color: (
                         self._record_mister_sram_save_failure(
                             message,
                             dashboard,
+                            target=save_target,
+                            color=notice_color,
                         )
                     ),
                 )
             except tk.TclError:
                 pass
+            return False
         finally:
+            if watchdog is not None:
+                watchdog.cancel()
             if client is not None:
                 try:
                     client.close()
@@ -49959,7 +51243,7 @@ class TrackerApp:
             "printf SMW_MISTER_OK"
         )
         _stdin, stdout, stderr = client.exec_command(command, timeout=6)
-        exit_status = stdout.channel.recv_exit_status()
+        exit_status = _mister_command_status(stdout, 6)
         output = stdout.read().decode("utf-8", errors="replace").strip()
         if exit_status != 0 or output != "SMW_MISTER_OK":
             detail = stderr.read().decode("utf-8", errors="replace").strip()
@@ -50259,7 +51543,7 @@ class TrackerApp:
             "sha256sum " + shlex.quote(remote_path),
             timeout=120,
         )
-        exit_status = stdout.channel.recv_exit_status()
+        exit_status = _mister_command_status(stdout, 120)
         output = stdout.read().decode("utf-8", errors="replace").strip()
         error_output = stderr.read().decode(
             "utf-8",
@@ -50281,13 +51565,13 @@ class TrackerApp:
     def _mister_sftp_rom_inventory(
         sftp,
         remote_root: str,
-    ) -> set[str] | None:
-        """List one MiSTer ROM folder once and cache its file names."""
+    ) -> dict[str, tuple[str, int | None]] | None:
+        """Cache actual names and sizes. A names-only listing needs a size check."""
         normalized_root = str(PurePosixPath(remote_root))
         cache = getattr(sftp, "_smwtracker_rom_inventories", None)
         if isinstance(cache, dict):
             cached_names = cache.get(normalized_root)
-            if isinstance(cached_names, set):
+            if isinstance(cached_names, dict):
                 return cached_names
         else:
             cache = {}
@@ -50304,14 +51588,15 @@ class TrackerApp:
             except (AttributeError, OSError):
                 return None
 
-        names: set[str] = set()
+        names: dict[str, tuple[str, int | None]] = {}
         for entry in raw_entries:
-            mode = getattr(entry, "st_mode", None)
-            if mode is not None and stat.S_ISDIR(mode):
-                continue
-            filename = str(getattr(entry, "filename", entry) or "").strip()
+            filename = str(getattr(entry, "filename", entry) or "")
             if filename:
-                names.add(filename.casefold())
+                mode = getattr(entry, "st_mode", None)
+                size = getattr(entry, "st_size", None)
+                if mode and not stat.S_ISREG(mode):
+                    size = 0  # Occupied, but not a usable ROM.
+                names[filename.casefold()] = (filename, size)
         if isinstance(cache, dict):
             cache[normalized_root] = names
         return names
@@ -50335,26 +51620,33 @@ class TrackerApp:
             raise RuntimeError("The completed ROM is empty and was not uploaded.")
 
         safe_root = normalize_mister_rom_root(remote_root)
-        remote_filename = mister_safe_rom_filename(game, local_path.suffix)
+        remote_filename = self._mister_rom_filename(game, local_path.suffix)
         remote_path = str(PurePosixPath(safe_root) / remote_filename)
-        staged_path = remote_path + ".smwtracker-upload"
         self._mister_sftp_makedirs(sftp, safe_root)
 
         remote_inventory = self._mister_sftp_rom_inventory(sftp, safe_root)
-        if (
-            remote_inventory is not None
-            and remote_filename.casefold() in remote_inventory
-        ):
-            return remote_path, "already_on_mister"
-        if remote_inventory is None:
+        key = remote_filename.casefold()
+        if remote_inventory is None or key in remote_inventory:
+            name, size = (remote_filename, None) if remote_inventory is None else remote_inventory[key]
+            existing_path = str(PurePosixPath(safe_root) / name)
             try:
-                sftp.stat(remote_path)
-            except OSError:
+                if size is None:
+                    info = sftp.stat(existing_path)
+                    mode = getattr(info, "st_mode", None)
+                    size = 0 if mode and not stat.S_ISREG(mode) else info.st_size
+            except FileNotFoundError:
                 pass
             else:
-                return remote_path, "already_on_mister"
+                if not isinstance(size, int) or size < 1:
+                    raise RuntimeError(
+                        f"The ROM on MiSTer is empty or invalid. Check the copy at {existing_path}."
+                    )
+                if remote_inventory is not None:
+                    remote_inventory[key] = (name, size)
+                return existing_path, "already_on_mister"
 
         local_sha256 = file_sha256(local_path)
+        staged_path = str(PurePosixPath(safe_root) / f".smw-upload-{secrets.token_hex(6)}.tmp")
 
         def verified_remote_sha256(path: str) -> str:
             try:
@@ -50371,10 +51663,6 @@ class TrackerApp:
 
         try:
             try:
-                sftp.remove(staged_path)
-            except OSError:
-                pass
-            try:
                 sftp.put(str(local_path), staged_path, confirm=False)
             except TypeError:
                 # Test doubles and older SFTP implementations may not accept
@@ -50384,23 +51672,15 @@ class TrackerApp:
                 raise RuntimeError(
                     "The MiSTer SD-card upload failed checksum verification."
                 )
-            try:
-                sftp.posix_rename(staged_path, remote_path)
-            except (AttributeError, OSError):
-                self._mister_run_checked(
-                    client,
-                    "mv -f "
-                    + shlex.quote(staged_path)
-                    + " "
-                    + shlex.quote(remote_path),
-                    "MiSTer could not finish the SD-card upload.",
-                )
+            # Standard SFTP rename refuses an existing destination, including
+            # a copy that appeared since this batch scanned the folder.
+            sftp.rename(staged_path, remote_path)
             if int(sftp.stat(remote_path).st_size) != local_size:
                 raise RuntimeError(
                     "The MiSTer SD-card upload has an unexpected final size."
                 )
             if remote_inventory is not None:
-                remote_inventory.add(remote_filename.casefold())
+                remote_inventory[key] = (remote_filename, local_size)
             return remote_path, "uploaded"
         finally:
             try:
@@ -50411,7 +51691,7 @@ class TrackerApp:
     @staticmethod
     def _mister_run_checked(client, command: str, failure_message: str) -> None:
         _stdin, stdout, stderr = client.exec_command(command, timeout=25)
-        exit_status = stdout.channel.recv_exit_status()
+        exit_status = _mister_command_status(stdout, 25)
         output = stdout.read().decode("utf-8", errors="replace").strip()
         error_output = stderr.read().decode(
             "utf-8", errors="replace"
@@ -50818,20 +52098,26 @@ class TrackerApp:
             "backup_path": backup_path,
         }
 
-    def _configure_mister_snes_live_tracking(self, sftp) -> None:
-        """Enable SNI live tracking for both supported MiSTer SNES cores."""
-        self._mister_sftp_makedirs(sftp, "/media/fat/config")
+    def _configure_mister_snes_live_tracking(self, sftp, *, expected_root=None) -> None:
+        """Main reads uartmode files relative to its chosen storage device."""
+        storage_root = mister_storage_root(sftp)
+        if expected_root is not None and storage_root != expected_root:
+            raise RuntimeError("MiSTer storage changed. Check the selected drive and try again.")
+        self._mister_sftp_makedirs(sftp, f"{storage_root}/config")
         uartmode_payload = (6).to_bytes(
             4,
             byteorder="little",
             signed=False,
         )
         for core_name in ("SNES", "RA_SNES"):
-            self._mister_sftp_write(
-                sftp,
-                f"/media/fat/config/uartmode.{core_name}",
-                uartmode_payload,
-            )
+            path = f"{storage_root}/config/uartmode.{core_name}"
+            try:
+                with sftp.open(path, "rb") as current:
+                    if current.read(5) == uartmode_payload:
+                        continue
+            except FileNotFoundError:
+                pass
+            self._mister_sftp_write(sftp, path, uartmode_payload)
 
     def _install_mister_support(
         self,
@@ -51046,7 +52332,7 @@ class TrackerApp:
         action_group = tk.Frame(actions, bg=STREAM_DESK["window"])
         action_group.pack(side="right")
 
-        card = tk.Frame(
+        card = star_theme.Card(
             dialog,
             bg=STREAM_DESK["surface"],
             padx=self._ui_px(22),
@@ -51231,6 +52517,8 @@ class TrackerApp:
         palette = self._library_palette()
         dialog = self._create_tracker_dialog(self.root)
         self.mister_setup_dialog = dialog
+        if self.worker is not None:
+            self.worker.mister_profile_pinned = True
         dialog._uses_stream_desk_palette = True
         dialog.title(self._translate_ui_text("MiSTer Setup"))
         self._size_dialog_for_ui(dialog, 980, 840, 820, 700)
@@ -51264,6 +52552,7 @@ class TrackerApp:
         mister_profiles_state = {
             "profiles": mister_profiles,
             "loaded_name": active_mister_profile,
+            "busy": False,
         }
         password_var = tk.StringVar(value=self.mister_session_password or "1")
         status_var = self._localized_string_var(
@@ -51272,8 +52561,12 @@ class TrackerApp:
         )
 
         def close_dialog(*, restore_guide: bool = True) -> None:
+            if mister_profiles_state["busy"]:
+                return
             self.mister_setup_dialog = None
             self.mister_setup_automatic_button = None
+            if self.worker is not None:
+                self.worker.mister_profile_pinned = False
             try:
                 dialog.destroy()
             except tk.TclError:
@@ -51388,6 +52681,10 @@ class TrackerApp:
             loaded_name = str(
                 mister_profiles_state.get("loaded_name", "")
             ).strip()
+            if mister_profiles_state["busy"] or self._mister_operation_busy():
+                profile_var.set(loaded_name)
+                status_var.set("Wait for the current MiSTer operation before switching profiles.")
+                return
             if (
                 save_pending
                 and loaded_name
@@ -51443,8 +52740,7 @@ class TrackerApp:
             )
             if persist:
                 save_config(self.config)
-                if self.worker is not None:
-                    self.worker.config.update(self.config)
+                self._sync_mister_tracking_profile()
                 status_var.set(
                     self._format_ui_text(
                         "MiSTer profile selected: {name}",
@@ -51453,6 +52749,9 @@ class TrackerApp:
                 )
 
         def add_mister_profile() -> None:
+            if mister_profiles_state["busy"] or self._mister_operation_busy():
+                status_var.set("Wait for the current MiSTer operation before adding a profile.")
+                return
             profile_name = self._ask_stream_desk_string(
                 "Add MiSTer Profile",
                 "Enter a name for this MiSTer console:",
@@ -51505,6 +52804,9 @@ class TrackerApp:
             select_mister_profile(profile_name)
 
         def remove_mister_profile() -> None:
+            if mister_profiles_state["busy"] or self._mister_operation_busy():
+                status_var.set("Wait for the current MiSTer operation before removing a profile.")
+                return
             profiles = mister_profiles_state["profiles"]
             if len(profiles) <= 1:
                 self._show_localized_info(
@@ -51552,7 +52854,7 @@ class TrackerApp:
             sticky="e",
             padx=(self._ui_px(10), 0),
         )
-        self._make_action_button(
+        add_profile_button = self._make_action_button(
             profile_actions,
             self._translate_ui_text("Add Profile"),
             add_mister_profile,
@@ -51561,8 +52863,9 @@ class TrackerApp:
             width=12,
             pad_y=6,
             font_size=9,
-        ).pack(side="left")
-        self._make_action_button(
+        )
+        add_profile_button.pack(side="left")
+        remove_profile_button = self._make_action_button(
             profile_actions,
             self._translate_ui_text("Remove"),
             remove_mister_profile,
@@ -51571,7 +52874,8 @@ class TrackerApp:
             width=10,
             pad_y=6,
             font_size=9,
-        ).pack(side="left", padx=(self._ui_px(6), 0))
+        )
+        remove_profile_button.pack(side="left", padx=(self._ui_px(6), 0))
 
         automatic_body = self._stream_desk_card(
             content,
@@ -51685,6 +52989,7 @@ class TrackerApp:
             ("SSH port:", port_var, False),
             ("SSH password:", password_var, True),
         )
+        connection_fields = []
         for label_text, variable, secret in fields:
             tk.Label(
                 manual_body,
@@ -51708,6 +53013,7 @@ class TrackerApp:
                 highlightcolor=STREAM_DESK["green"],
                 highlightthickness=1,
             )
+            connection_fields.append(entry)
             entry.pack(
                 fill="x",
                 ipady=self._ui_px(4),
@@ -51747,6 +53053,8 @@ class TrackerApp:
         busy_buttons: list[tk.Widget] = []
 
         def saved_values(select_platform: bool = False):
+            if self._mister_operation_busy():
+                raise ValueError("Wait for the current MiSTer operation to finish.")
             selected_name = str(
                 mister_profiles_state.get("loaded_name") or profile_var.get()
             ).strip()
@@ -51767,6 +53075,9 @@ class TrackerApp:
             return values
 
         def set_busy(busy: bool) -> None:
+            mister_profiles_state["busy"] = busy
+            self._mister_setup_busy = busy
+            profile_box.configure(state="disabled" if busy else "readonly")
             for button in busy_buttons:
                 try:
                     button.configure(state="disabled" if busy else "normal")
@@ -51824,6 +53135,9 @@ class TrackerApp:
             threading.Thread(target=worker, daemon=True).start()
 
         def automatic_setup() -> None:
+            if mister_profiles_state["busy"] or self._mister_operation_busy():
+                status_var.set("Wait for the current MiSTer operation before starting setup.")
+                return
             try:
                 user = str(user_var.get()).strip() or "root"
                 port = int(str(port_var.get()).strip() or "22")
@@ -51925,14 +53239,17 @@ class TrackerApp:
                         )
 
                     def complete() -> None:
+                        if (self.mister_setup_dialog is not dialog
+                                or mister_profiles_state["loaded_name"] != loaded_profile_name
+                                or profile_var.get() != loaded_profile_name):
+                            if self.mister_setup_dialog is dialog:
+                                finish_task("", "The selected profile changed. Setup results were not applied.")
+                            return
                         host_var.set(host)
                         user_var.set(user)
                         port_var.set(str(port))
                         persist_mister_profile_fields(
-                            str(
-                                mister_profiles_state.get("loaded_name")
-                                or profile_var.get()
-                            ),
+                            loaded_profile_name,
                             select_platform=True,
                             fingerprint=fingerprint,
                         )
@@ -52098,6 +53415,10 @@ class TrackerApp:
         close_button.pack(side="right", padx=(0, self._ui_px(8)))
         busy_buttons.extend(
             (
+                *connection_fields,
+                add_profile_button,
+                remove_profile_button,
+                close_button,
                 automatic_button,
                 test_button,
                 save_button,
@@ -52471,41 +53792,14 @@ class TrackerApp:
                     | (blue << 16)
                 )
 
-            if dark:
-                border_color = colorref(
-                    41,
-                    52,
-                    60,
-                )
-                caption_color = colorref(
-                    17,
-                    23,
-                    28,
-                )
-                text_color = colorref(
-                    232,
-                    238,
-                    241,
-                )
-            else:
-                border_color = colorref(
-                    210,
-                    220,
-                    232,
-                )
-                caption_color = colorref(
-                    248,
-                    251,
-                    255,
-                )
-                text_color = colorref(
-                    16,
-                    33,
-                    74,
-                )
+            palette = STREAM_DESK_DARK if dark else STREAM_DESK_LIGHT
+            def chrome(key):
+                value = palette[key]
+                return colorref(*(int(value[i:i+2], 16) for i in (1, 3, 5)))
+            border_color = chrome("border")
+            caption_color = chrome("topbar")
+            text_color = chrome("text")
 
-            # Windows 11 non-client colors:
-            # 34 border, 35 caption, 36 caption text.
             for attribute, value in (
                 (34, border_color),
                 (35, caption_color),
@@ -52565,6 +53859,9 @@ class TrackerApp:
 
         self.appearance_var.set(normalized)
         self._activate_stream_desk_palette(normalized)
+        dashboard = getattr(self, "_star_road", None)
+        if dashboard is not None and dashboard.winfo_exists():
+            dashboard.apply_palette(STREAM_DESK, normalized == "light")
         # Keep menus created after a theme switch consistent with the active
         # palette. Existing menus are refreshed below by the recursive menu
         # appearance pass.
@@ -52605,200 +53902,12 @@ class TrackerApp:
         self._refresh_current_difficulty_color()
         self._refresh_session_timeline()
 
-        style = ttk.Style()
-        if normalized == "dark":
-            style.configure(
-                "Mario.Vertical.TScrollbar",
-                troughcolor="#6A5300",
-                background="#FFD43B",
-                bordercolor="#FFD43B",
-                arrowcolor=STREAM_DESK["surface_deep"],
-                lightcolor="#FFE66D",
-                darkcolor="#FFD43B",
-            )
-            style.configure(
-                "Mario.Horizontal.TScrollbar",
-                troughcolor="#6A5300",
-                background="#FFD43B",
-                bordercolor="#FFD43B",
-                arrowcolor=STREAM_DESK["surface_deep"],
-                lightcolor="#FFE66D",
-                darkcolor="#FFD43B",
-            )
-            style.configure(
-                "TSeparator",
-                background=STREAM_DESK["border"],
-            )
-            style.configure(
-                "HackPicker.TCombobox",
-                fieldbackground=STREAM_DESK["surface_deep"],
-                background=STREAM_DESK["selected"],
-                foreground=STREAM_DESK["text"],
-                arrowcolor=STREAM_DESK["text"],
-                bordercolor=STREAM_DESK["border_strong"],
-                lightcolor=STREAM_DESK["border_strong"],
-                darkcolor=STREAM_DESK["border_strong"],
-                padding=3,
-                arrowsize=self._ui_px(21),
-                font=("Segoe UI", 10),
-            )
-            style.map(
-                "HackPicker.TCombobox",
-                fieldbackground=[
-                    ("disabled", STREAM_DESK["surface_alt"]),
-                    ("!disabled", STREAM_DESK["surface_deep"]),
-                ],
-                foreground=[
-                    ("disabled", STREAM_DESK["muted"]),
-                    ("!disabled", STREAM_DESK["text"]),
-                ],
-                selectbackground=[
-                    ("!disabled", STREAM_DESK["selected"]),
-                ],
-                selectforeground=[
-                    ("!disabled", STREAM_DESK["text_strong"]),
-                ],
-            )
-            self.root.option_add(
-                "*TCombobox*Listbox.background",
-                STREAM_DESK["surface_alt"],
-            )
-            self.root.option_add(
-                "*TCombobox*Listbox.foreground",
-                STREAM_DESK["text"],
-            )
-            self.root.option_add(
-                "*TCombobox*Listbox.selectBackground",
-                STREAM_DESK["selected"],
-            )
-            self.root.option_add(
-                "*TCombobox*Listbox.selectForeground",
-                STREAM_DESK["text_strong"],
-            )
-        else:
-            style.configure(
-                "Mario.Vertical.TScrollbar",
-                troughcolor=THEME["sky_dark"],
-                background=THEME["yellow"],
-                bordercolor=THEME["navy"],
-                arrowcolor=THEME["navy"],
-                lightcolor=THEME["yellow"],
-                darkcolor=THEME["orange"],
-            )
-            style.configure(
-                "TSeparator",
-                background="#D7E5F3",
-            )
-            style.configure(
-                "HackPicker.TCombobox",
-                fieldbackground="white",
-                background=THEME["blue"],
-                foreground=THEME["text"],
-                arrowcolor="white",
-                bordercolor="#B7CEE8",
-                lightcolor="#B7CEE8",
-                darkcolor="#B7CEE8",
-                padding=3,
-                arrowsize=self._ui_px(21),
-                font=("Segoe UI", 10),
-            )
-            style.map(
-                "HackPicker.TCombobox",
-                fieldbackground=[
-                    ("disabled", "#EDF7FF"),
-                    ("!disabled", "white"),
-                ],
-                foreground=[
-                    ("disabled", THEME["muted"]),
-                    ("!disabled", THEME["text"]),
-                ],
-                selectbackground=[
-                    ("!disabled", THEME["blue"]),
-                ],
-                selectforeground=[
-                    ("!disabled", "white"),
-                ],
-            )
-            self.root.option_add(
-                "*TCombobox*Listbox.background",
-                "white",
-            )
-            self.root.option_add(
-                "*TCombobox*Listbox.foreground",
-                THEME["text"],
-            )
-            self.root.option_add(
-                "*TCombobox*Listbox.selectBackground",
-                THEME["blue"],
-            )
-            self.root.option_add(
-                "*TCombobox*Listbox.selectForeground",
-                "white",
-            )
-
-        active_palette = self._library_palette()
-        style.configure(
-            "TCombobox",
-            fieldbackground=active_palette["entry"],
-            background=(
-                STREAM_DESK["selected"]
-                if normalized == "dark"
-                else THEME["blue"]
-            ),
-            foreground=active_palette["text"],
-            arrowcolor=active_palette["text"],
-            bordercolor=active_palette["border"],
-            lightcolor=active_palette["border"],
-            darkcolor=active_palette["border"],
-            arrowsize=self._ui_px(21),
-        )
-        style.map(
-            "TCombobox",
-            fieldbackground=[
-                ("readonly", active_palette["entry"]),
-            ],
-            foreground=[
-                ("readonly", active_palette["text"]),
-            ],
-            selectbackground=[
-                ("readonly", active_palette["selected"]),
-            ],
-            selectforeground=[
-                ("readonly", "#FFFFFF"),
-            ],
-        )
-        style.configure(
-            "Treeview",
-            background=active_palette["tree"],
-            fieldbackground=active_palette["tree"],
-            foreground=active_palette["text"],
-            bordercolor=active_palette["border"],
-            lightcolor=active_palette["border"],
-            darkcolor=active_palette["border"],
-        )
-        style.map(
-            "Treeview",
-            background=[
-                ("selected", active_palette["selected"]),
-            ],
-            foreground=[
-                ("selected", "#FFFFFF"),
-            ],
-        )
-        style.configure(
-            "Treeview.Heading",
-            background=(
-                STREAM_DESK["surface_alt"]
-                if normalized == "dark"
-                else "#DCEEFF"
-            ),
-            foreground=active_palette["text"],
-            bordercolor=active_palette["border"],
-            lightcolor=active_palette["border"],
-            darkcolor=active_palette["border"],
-        )
-
+        star_theme.install(self.root, STREAM_DESK, self._ui_px)
+        if previous_appearance != normalized and dashboard is not None:
+            self._refresh_mister_sram_dashboard_prompt()
         self._refresh_open_window_appearances()
+        if getattr(self, "smwcentral_spc_command_path", None) is not None:
+            self._draw_smwcentral_native_spc_player()
         self.applied_appearance_mode = normalized
 
         # Canvas drawings do not expose Tk background/foreground options, so
@@ -52868,6 +53977,8 @@ class TrackerApp:
             self.custom_menu_bar.configure(
                 bg=colors["bar_bg"],
             )
+            if getattr(self, "stream_wordmark", None) is not None:
+                self.stream_wordmark.configure(bg=colors["bar_bg"])
         if hasattr(self, "menu_hud"):
             self.menu_hud.configure(
                 bg=colors["bar_bg"],
@@ -52907,7 +54018,7 @@ class TrackerApp:
                     bg=STREAM_DESK["surface_deep"],
                     fg=STREAM_DESK["text"],
                     selectbackground=STREAM_DESK["selected"],
-                    selectforeground="white",
+                    selectforeground=STREAM_DESK["text_strong"],
                 )
                 if popup_frame is not None:
                     popup_frame.configure(
@@ -53120,6 +54231,13 @@ class TrackerApp:
                 return
         except (tk.TclError, AttributeError):
             return
+        if isinstance(widget, MenuBanner):
+            widget.set_surround(STREAM_DESK)
+            self._apply_widget_appearance(widget._actions, dark=dark)
+            return
+        if widget is getattr(self, "_star_road", None):
+            widget.apply_palette(STREAM_DESK, not dark)
+            return
         self._center_single_line_box_text(widget)
         if (
             isinstance(widget, ttk.Treeview)
@@ -53238,70 +54356,26 @@ class TrackerApp:
             STREAM_DESK_DARK["yellow"].casefold(): STREAM_DESK_LIGHT["yellow"],
         }
 
-        # Buttons keep only purposeful color: blue for primary actions, green
-        # for success, red for destructive work, and a neutral surface for
-        # everything else. The same rule now applies in both modes.
-        action_types = (tk.Button, OutlinedButton, RoundedMenuButton)
-        if isinstance(widget, action_types):
+        # Refresh semantic foregrounds on mode changes, including lazy dialogs.
+        source = STREAM_DESK_LIGHT if dark else STREAM_DESK_DARK
+        target = STREAM_DESK_DARK if dark else STREAM_DESK_LIGHT
+        backgrounds = dark_backgrounds if dark else light_backgrounds
+        foregrounds = dark_foregrounds if dark else light_foregrounds
+        for key in ("rail", "topbar", "action", "surface_deep", "alert", "alert_hover"):
+            backgrounds[source[key].lower()] = target[key]
+        for key in ("purple", "yellow", "orange", "green", "green_dark", "red", "link"):
+            foregrounds[source[key].lower()] = target[key]
+
+        if isinstance(widget, YellowCanvasScrollbar):
+            widget.apply_palette()
+            return
+        if isinstance(widget, (tk.Button, OutlinedButton)):
             try:
-                button_background = str(widget.cget("bg")).casefold()
-                all_palettes = (STREAM_DESK_DARK, STREAM_DESK_LIGHT)
-                positive_colors = {
-                    palette["green"].casefold()
-                    for palette in all_palettes
-                } | {
-                    palette["green_dark"].casefold()
-                    for palette in all_palettes
-                } | {
-                    THEME["green"].casefold(),
-                    THEME["green_dark"].casefold(),
-                    "#2eb83e",
-                }
-                destructive_colors = {
-                    palette["red"].casefold()
-                    for palette in all_palettes
-                } | {
-                    THEME["red"].casefold(),
-                    "#e53935",
-                    "#e43a35",
-                }
-                primary_colors = {
-                    palette["blue"].casefold()
-                    for palette in all_palettes
-                } | {
-                    THEME["blue"].casefold(),
-                    THEME["navy"].casefold(),
-                    THEME["purple"].casefold(),
-                    THEME["orange"].casefold(),
-                }
-                if button_background in positive_colors:
-                    button_bg = STREAM_DESK["green"]
-                    active_bg = STREAM_DESK["green_dark"]
-                    button_fg = (
-                        STREAM_DESK["window"] if dark else "#FFFFFF"
-                    )
-                elif button_background in destructive_colors:
-                    button_bg = STREAM_DESK["red"]
-                    active_bg = (
-                        "#B94F57" if dark else "#A93D47"
-                    )
-                    button_fg = "#FFFFFF"
-                elif button_background in primary_colors:
-                    button_bg = STREAM_DESK["blue"]
-                    active_bg = (
-                        "#1F6DB5" if dark else "#1F6098"
-                    )
-                    button_fg = "#FFFFFF"
-                else:
-                    button_bg = STREAM_DESK["surface_alt"]
-                    active_bg = STREAM_DESK["selected"]
-                    button_fg = STREAM_DESK["text_strong"]
-                widget.configure(
-                    bg=button_bg,
-                    activebackground=active_bg,
-                    fg=button_fg,
-                    activeforeground=button_fg,
-                )
+                bg, active = star_theme.action_colors(
+                    widget.cget("bg"), widget.cget("activebackground"),
+                    target, STREAM_DESK_DARK, STREAM_DESK_LIGHT, THEME)
+                widget.configure(bg=bg, activebackground=active,
+                                 fg=star_theme.button_ink(bg), activeforeground=star_theme.button_ink(active))
             except (tk.TclError, AttributeError):
                 pass
 
@@ -53365,6 +54439,8 @@ class TrackerApp:
             except (tk.TclError, AttributeError):
                 pass
 
+        if isinstance(widget, star_theme.Card):
+            widget.finish_edges()
         try:
             children = tuple(widget.winfo_children())
         except (tk.TclError, AttributeError):
@@ -53459,6 +54535,7 @@ class TrackerApp:
         if "popdown" not in listbox_path.casefold():
             return
 
+        star_theme.dropdown(self.root.tk, listbox_path, STREAM_DESK)
         combo_path = listbox_path.split(".popdown", 1)[0]
         combo_widget = None
         try:
@@ -53649,7 +54726,7 @@ class TrackerApp:
                             "fg": palette["text"],
                             "insertbackground": palette["text"],
                             "selectbackground": palette["selected"],
-                            "selectforeground": "#FFFFFF",
+                            "selectforeground": STREAM_DESK["text_strong"],
                         }
                         try:
                             widget.configure(**options)
@@ -53713,12 +54790,12 @@ class TrackerApp:
                 background=[
                     ("selected", palette["selected"]),
                 ],
-                foreground=[("selected", "#FFFFFF")],
+                foreground=[("selected", STREAM_DESK["text_strong"])],
             )
             downloader_style.configure(
                 "Downloader.Treeview.Heading",
                 background=(
-                    "#24344D" if dark_mode else "#DCEEFF"
+                    STREAM_DESK["surface_alt"]
                 ),
                 foreground=palette["text"],
                 bordercolor=palette["border"],
@@ -53730,16 +54807,16 @@ class TrackerApp:
                 background=[
                     (
                         "active",
-                        "#2D4668" if dark_mode else "#C6E2FA",
+                        STREAM_DESK["selected"],
                     ),
                 ],
             )
             downloader_style.configure(
                 "Downloader.TCombobox",
                 fieldbackground=palette["entry"],
-                background=THEME["blue"],
+                background=STREAM_DESK["action"],
                 foreground=palette["text"],
-                arrowcolor="#FFFFFF",
+                arrowcolor=STREAM_DESK["purple"],
                 bordercolor=palette["border"],
                 lightcolor=palette["border"],
                 darkcolor=palette["border"],
@@ -53757,7 +54834,7 @@ class TrackerApp:
                     ("readonly", palette["selected"]),
                 ],
                 selectforeground=[
-                    ("readonly", "#FFFFFF"),
+                    ("readonly", STREAM_DESK["text_strong"]),
                 ],
             )
             downloader_style.configure(
@@ -53820,11 +54897,11 @@ class TrackerApp:
             style.map(
                 "FXPAKSD.Treeview",
                 background=[("selected", palette["selected"])],
-                foreground=[("selected", "#FFFFFF")],
+                foreground=[("selected", STREAM_DESK["text_strong"])],
             )
             style.configure(
                 "FXPAKSD.Treeview.Heading",
-                background="#24344D" if dark_mode else "#DCEEFF",
+                background=STREAM_DESK["surface_alt"],
                 foreground=palette["text"],
                 bordercolor=palette["border"],
                 lightcolor=palette["border"],
@@ -53833,7 +54910,7 @@ class TrackerApp:
             style.map(
                 "FXPAKSD.Treeview.Heading",
                 background=[
-                    ("active", "#2D4668" if dark_mode else "#C6E2FA")
+                    ("active", STREAM_DESK["selected"])
                 ],
             )
         except tk.TclError:
@@ -53868,7 +54945,7 @@ class TrackerApp:
                 background=[
                     ("selected", palette["selected"]),
                 ],
-                foreground=[("selected", "#FFFFFF")],
+                foreground=[("selected", STREAM_DESK["text_strong"])],
             )
             tree = self.game_library_widgets.get("tree")
             if tree is not None:
@@ -53977,11 +55054,6 @@ class TrackerApp:
             "error": "×",
             "question": "?",
         }.get(normalized_kind, "i")
-        # Keep the small brand line language-neutral.  The title and body are
-        # localized below, while the accent and glyph communicate the dialog
-        # type without introducing new untranslated UI copy.
-        eyebrow = APP_NAME.upper()
-
         translated_title = self._translate_dialog_text(title)
         translated_message = self._translate_dialog_text(message)
         result: dict[str, bool | None | str] = {"value": None}
@@ -54007,37 +55079,11 @@ class TrackerApp:
         dialog.transient(owner)
         dialog.configure(bg=STREAM_DESK["window"])
 
-        header = tk.Frame(
-            dialog,
-            bg=STREAM_DESK["surface_deep"],
-            padx=self._ui_px(24),
-            pady=self._ui_px(18),
-            highlightbackground=STREAM_DESK["border"],
-            highlightthickness=1,
+        star_dialogs.heading(
+            self, dialog, STREAM_DESK, name=APP_NAME, title=translated_title or APP_NAME,
+            accent=accent, symbol=glyph,
         )
-        header.pack(fill="x")
-        tk.Label(
-            header,
-            text=eyebrow,
-            font=("Segoe UI", 9, "bold"),
-            fg=accent,
-            bg=STREAM_DESK["surface_deep"],
-            anchor="w",
-        ).pack(fill="x")
-        title_label = tk.Label(
-            header,
-            text=translated_title or APP_NAME,
-            font=("Segoe UI", 18, "bold"),
-            fg=STREAM_DESK["text_strong"],
-            bg=STREAM_DESK["surface_deep"],
-            anchor="w",
-            justify="left",
-            pady=self._ui_px(4),
-        )
-        title_label.pack(fill="x")
-        self._wrap_to_label_width(title_label)
-
-        card = tk.Frame(
+        card = star_theme.Card(
             dialog,
             bg=STREAM_DESK["surface"],
             highlightbackground=STREAM_DESK["border_strong"],
@@ -54051,52 +55097,21 @@ class TrackerApp:
         )
         card.columnconfigure(1, weight=1)
         card.rowconfigure(0, weight=1)
-        icon = tk.Canvas(
-            card,
-            width=self._ui_px(54),
-            height=self._ui_px(54),
-            bg=STREAM_DESK["surface"],
-            highlightthickness=0,
-            bd=0,
-        )
-        icon.grid(
-            row=0,
-            column=0,
-            sticky="n",
-            padx=(self._ui_px(22), self._ui_px(16)),
-            pady=self._ui_px(24),
-        )
-        size = self._ui_px(54)
-        inset = self._ui_px(5)
-        draw_smooth_canvas_ellipse(
-            icon,
-            inset,
-            inset,
-            size - inset,
-            size - inset,
-            outline=accent,
-            outline_width=max(2, self._ui_px(2)),
-        )
-        icon.create_text(
-            size // 2,
-            size // 2,
-            text=glyph,
-            fill=accent,
-            font=("Segoe UI", 20, "bold"),
-        )
         message_text = tk.Text(
             card,
             font=("Segoe UI", 11),
             fg=STREAM_DESK["text"],
             bg=STREAM_DESK["surface"],
             wrap="word", width=1, height=1, bd=0, highlightthickness=0,
-            padx=self._ui_px(4),
+            padx=self._ui_px(4), spacing3=self._ui_px(2),
+            selectbackground=STREAM_DESK["selected"],
+            selectforeground=STREAM_DESK["text_strong"],
             cursor="arrow", takefocus=False,
         )
         message_text.insert("1.0", translated_message)
         message_text.configure(state="disabled")
-        message_text.grid(row=0, column=1, sticky="nsew", padx=(0, self._ui_px(12)),
-                          pady=self._ui_px(18))
+        message_text.grid(row=0, column=1, sticky="nsew",
+                          padx=(self._ui_px(15), self._ui_px(12)), pady=self._ui_px(16))
         message_bar = YellowCanvasScrollbar(card, command=message_text.yview, width=self._ui_px(12))
 
         def update_message_scroll(first, last):
@@ -54123,7 +55138,8 @@ class TrackerApp:
             before=card,
         )
         action_group = tk.Frame(actions, bg=STREAM_DESK["window"])
-        action_group.pack(side="right")
+        action_group.pack(fill="x")
+        action_buttons = []
 
         def finish(value: bool | None | str) -> None:
             result["value"] = value
@@ -54176,12 +55192,12 @@ class TrackerApp:
                 STREAM_DESK["green_dark"] if primary else STREAM_DESK["selected"],
                 width=11,
                 pad_y=7,
-                fixed_pixel_width=self._ui_px(138),
             )
-            button.pack(side="left", padx=(self._ui_px(8), 0))
+            action_buttons.append(button)
             if primary:
                 primary_button = button
 
+        star_dialogs.actions(action_group, action_buttons, self._ui_px)
         dialog.protocol("WM_DELETE_WINDOW", lambda: finish(close_value))
         dialog.bind("<Escape>", lambda _event: finish(close_value))
         if primary_button is not None:
@@ -54231,45 +55247,27 @@ class TrackerApp:
         dialog.title(localized_title)
         dialog.configure(bg=STREAM_DESK["window"])
         dialog.transient(owner)
-        dialog.resizable(True, False)
-        self._size_dialog_for_ui(dialog, 720, 320, 600, 280)
-
-        header = tk.Frame(
-            dialog,
-            bg=STREAM_DESK["surface_deep"],
-            padx=self._ui_px(24),
-            pady=self._ui_px(18),
-            highlightbackground=STREAM_DESK["border"],
-            highlightthickness=1,
+        dialog.resizable(True, True)
+        self._size_dialog_for_ui(dialog, 720, 320, 430, 280)
+        star_dialogs.heading(
+            self, dialog, STREAM_DESK, name=APP_NAME, title=localized_title or APP_NAME,
+            accent=STREAM_DESK["purple"], symbol="✎",
         )
-        header.pack(fill="x")
-        tk.Label(
-            header,
-            text=APP_NAME.upper(),
-            font=("Segoe UI", 9, "bold"),
-            fg=STREAM_DESK["yellow"],
-            bg=STREAM_DESK["surface_deep"],
-            anchor="w",
-        ).pack(fill="x")
-        tk.Label(
-            header,
-            text=localized_title,
-            font=("Segoe UI", 18, "bold"),
-            fg=STREAM_DESK["text_strong"],
-            bg=STREAM_DESK["surface_deep"],
-            anchor="w",
-        ).pack(fill="x", pady=(self._ui_px(3), 0))
 
-        card = tk.Frame(
-            dialog,
+        actions = tk.Frame(dialog, bg=STREAM_DESK["window"])
+        actions.pack(side="bottom", fill="x", padx=self._ui_px(20), pady=(0, self._ui_px(16)))
+        host = _FormViewport(dialog, bg=STREAM_DESK["window"], step=self._ui_px(22))
+        host.pack(fill="both", expand=True, padx=self._ui_px(20), pady=self._ui_px(14))
+        card = star_theme.Card(
+            host.canvas,
             bg=STREAM_DESK["surface"],
-            padx=self._ui_px(22),
-            pady=self._ui_px(20),
+            padx=self._ui_px(19),
+            pady=self._ui_px(13),
             highlightbackground=STREAM_DESK["border_strong"],
             highlightthickness=1,
         )
-        card.pack(fill="both", expand=True, padx=self._ui_px(20), pady=self._ui_px(18))
-        tk.Label(
+        host.attach(card)
+        prompt_label = tk.Label(
             card,
             text=self._translate_dialog_text(prompt),
             font=("Segoe UI", 11),
@@ -54277,7 +55275,9 @@ class TrackerApp:
             bg=STREAM_DESK["surface"],
             anchor="w",
             justify="left",
-        ).pack(fill="x", pady=(0, self._ui_px(9)))
+        )
+        prompt_label.pack(fill="x", pady=(0, self._ui_px(9)))
+        self._wrap_to_label_width(prompt_label)
         if choices:
             # Clam otherwise paints the arrow button nearly white on hover in dark mode.
             picker_style = "Prompt.TCombobox"
@@ -54318,9 +55318,7 @@ class TrackerApp:
                 pass
             dialog.destroy()
 
-        actions = tk.Frame(card, bg=STREAM_DESK["surface"])
-        actions.pack(fill="x", pady=(self._ui_px(18), 0))
-        self._make_action_button(
+        cancel_button = self._make_action_button(
             actions,
             self._translate_ui_text("Cancel"),
             lambda: finish(False),
@@ -54328,7 +55326,7 @@ class TrackerApp:
             STREAM_DESK["selected"],
             width=11,
             pad_y=7,
-        ).pack(side="right")
+        )
         save_button = self._make_action_button(
             actions,
             self._translate_ui_text("Save"),
@@ -54338,7 +55336,7 @@ class TrackerApp:
             width=11,
             pad_y=7,
         )
-        save_button.pack(side="right", padx=(0, self._ui_px(8)))
+        star_dialogs.actions(actions, (cancel_button, save_button), self._ui_px)
         dialog.protocol("WM_DELETE_WINDOW", lambda: finish(False))
         dialog.bind("<Escape>", lambda _event: finish(False))
         dialog.bind("<Return>", lambda _event: finish(True))
@@ -54592,7 +55590,7 @@ class TrackerApp:
             pady=self._ui_px(4),
         ).pack(fill="x")
 
-        card = tk.Frame(
+        card = star_theme.Card(
             dialog,
             bg=STREAM_DESK["surface"],
             padx=self._ui_px(20),
@@ -55014,62 +56012,14 @@ class TrackerApp:
 
         label.bind("<Configure>", fit, add="+")
 
-    def _build_main_sidebar_page_heading(
-        self,
-        parent: tk.Widget,
-        *,
-        kicker: str,
-        title: str,
-    ) -> tk.Frame:
-        """Create the compact page heading shared by rail-owned pages."""
-        palette = self._library_palette()
-        header = tk.Frame(
-            parent,
-            bg=palette["window"],
-            padx=self._ui_px(28),
-            pady=self._ui_px(17),
-            bd=0,
-            highlightbackground=palette["border"],
-            highlightthickness=1,
-        )
-        header.pack(fill="x")
-        tk.Label(
-            header,
-            text=self._translate_ui_text(kicker),
-            font=("Segoe UI", 9, "bold"),
-            fg=(
-                STREAM_DESK["yellow"]
-                if self.appearance_var.get() == "dark"
-                else THEME["navy"]
-            ),
-            bg=palette["window"],
-            anchor="w",
-        ).pack(anchor="w")
-        title_label = tk.Label(
-            header,
-            text=self._translate_ui_text(title),
-            font=("Segoe UI", 26, "bold"),
-            fg=palette["text"],
-            bg=palette["window"],
-            anchor="w",
-            justify="left",
-        )
-        title_label.pack(fill="x", pady=(self._ui_px(2), 0))
-        self._wrap_to_label_width(title_label)
-        return header
-
     def _open_smwcentral_page(self) -> None:
         """Open SMW Central as its own themed main-sidebar destination."""
         palette = self._library_palette()
-        dark = self.appearance_var.get() == "dark"
         dialog = self._open_in_app_page("smwcentral", "SMW Central")
         dialog.title(self._translate_ui_text("SMW Central"))
         dialog.configure(bg=palette["window"])
-        self._build_main_sidebar_page_heading(
-            dialog,
-            kicker="SMW Central",
-            title="SMW Central",
-        )
+        MenuBanner(dialog, self, bundled_resource_path(), STREAM_DESK, "smwcentral",
+                   "Check for updates, sign in, or visit SMW Central")
 
         panel = self._create_centered_page_panel(
             dialog,
@@ -55079,104 +56029,34 @@ class TrackerApp:
             max_width=1450,
             padx=30,
             pady=24,
-            outer_pad=18,
+            outer_pad=18, fit_contents=True,
         )
         panel.columnconfigure(0, weight=1)
-        button_bg = STREAM_DESK["surface_alt"] if dark else THEME["blue"]
-        button_active = STREAM_DESK["selected"] if dark else THEME["sky_dark"]
-        groups = (
-            (
-                "SMW Central",
-                (
-                    ("SMW Central Updates", self.open_smwcentral_home),
-                    ("Log In to SMW Central...", self.open_smwcentral_account),
-                    (
-                        "Visit SMW Central",
-                        lambda: webbrowser.open(SMW_CENTRAL_WEBSITE_URL),
-                    ),
-                ),
-            ),
+        group_frame = tk.Frame(panel, bg=palette["panel"], bd=0)
+        group_frame.grid(row=0, column=0, sticky="ew")
+        links = (
+            ("SMW Central Updates", self.open_smwcentral_home, "star_world_4"),
+            ("Log In to SMW Central...", self.open_smwcentral_account, "forest_of_illusion_1"),
+            ("Visit SMW Central", lambda: webbrowser.open(SMW_CENTRAL_WEBSITE_URL), "yoshis_island_2"),
         )
-        action_groups: list[tuple[tk.Frame, list[OutlinedButton]]] = []
-        row_index = 0
-        for group_name, actions in groups:
-            tk.Label(
-                panel,
-                text=self._translate_ui_text(group_name),
-                font=("Segoe UI", 15, "bold"),
-                fg=palette["text"],
-                bg=palette["panel"],
-                anchor="w",
-            ).grid(
-                row=row_index,
-                column=0,
-                sticky="ew",
-                pady=(0 if row_index == 0 else self._ui_px(20), self._ui_px(8)),
-            )
-            row_index += 1
-            group_frame = tk.Frame(panel, bg=palette["panel"], bd=0)
-            group_frame.grid(row=row_index, column=0, sticky="ew")
-            buttons: list[OutlinedButton] = []
-            for action_label, action in actions:
-                buttons.append(
-                    self._make_action_button(
-                        group_frame,
-                        text=self._translate_ui_text(action_label),
-                        command=action,
-                        bg=button_bg,
-                        active_bg=button_active,
-                        width=28,
-                        pad_y=10,
-                        font_size=12,
-                    )
-                )
-            action_groups.append((group_frame, buttons))
-            row_index += 1
-        panel.rowconfigure(row_index, weight=1)
-
-        layout_state = {"columns": None}
+        tiles = [
+            star_theme.illustrated_action(group_frame, self, bundled_resource_path(), STREAM_DESK,
+                                          self._translate_ui_text(label), command, scene)
+            for label, command, scene in links
+        ]
+        previous = 0
 
         def layout_smwcentral_actions(_event=None) -> None:
-            try:
-                columns = (
-                    2
-                    if panel.winfo_width() >= self._ui_px(820)
-                    else 1
-                )
-                if layout_state["columns"] == columns:
-                    return
-                layout_state["columns"] = columns
-                for group_frame, buttons in action_groups:
-                    for column in range(2):
-                        group_frame.columnconfigure(
-                            column,
-                            weight=1 if column < columns else 0,
-                            uniform=(
-                                "smwcentral_actions"
-                                if column < columns
-                                else ""
-                            ),
-                        )
-                    for button_index, button in enumerate(buttons):
-                        button.grid_forget()
-                        column = button_index % columns
-                        button.grid(
-                            row=button_index // columns,
-                            column=column,
-                            sticky="ew",
-                            padx=(
-                                (0, self._ui_px(6))
-                                if columns == 2 and column == 0
-                                else (
-                                    (self._ui_px(6), 0)
-                                    if columns == 2
-                                    else (0, 0)
-                                )
-                            ),
-                            pady=self._ui_px(5),
-                        )
-            except tk.TclError:
+            nonlocal previous
+            columns = 3 if panel.winfo_width() >= self._ui_px(925) else 1
+            if columns == previous:
                 return
+            previous = columns
+            for i, tile in enumerate(tiles):
+                group_frame.columnconfigure(i, weight=int(i < columns),
+                                           uniform="links" if i < columns else "")
+                tile.grid(row=i // columns, column=i % columns, padx=self._ui_px(6),
+                          pady=self._ui_px(6), sticky="nsew")
 
         panel.bind("<Configure>", layout_smwcentral_actions, add="+")
         dialog.add_prepaint_callback(layout_smwcentral_actions)
@@ -55601,37 +56481,29 @@ class TrackerApp:
         )
 
     def _open_music_identifier_page(self) -> None:
-        """Open the Windows audio recorder and music-identification page."""
+        """Dashboard shortcuts land directly on the Music section."""
+        self._open_settings_dialog("Music")
+
+    def _build_music_identifier_panel(self, parent, dialog):
+        """Build once per Settings visit, inside the common scrolling area."""
         from smw_music_live_ui import fit_music_buttons, wrap_music_text
 
         palette = self._library_palette()
         dark = self.appearance_var.get() == "dark"
-        dialog = self._open_in_app_page(
-            "music_identifier",
-            "Music Identifier & Radio",
-        )
-        dialog.title(self._translate_ui_text("Music Identifier & Radio"))
-        dialog.configure(bg=palette["window"])
-        self._build_main_sidebar_page_heading(
-            dialog,
-            kicker="NOW PLAYING",
-            title="Music Identifier & Radio",
-        )
-
         panel = self._create_centered_page_panel(
-            dialog,
+            parent,
             outer_bg=palette["window"],
             panel_bg=palette["panel"],
             border=palette["border"],
-            max_width=1320,
+            max_width=1500,
             padx=24,
             pady=18,
-            outer_pad=16,
+            outer_pad=0,
         )
         panel.columnconfigure(0, weight=1)
         panel.rowconfigure(1, weight=1)
 
-        source_card = tk.Frame(
+        source_card = star_theme.Card(
             panel,
             bg=palette["panel_alt"],
             highlightbackground=palette["border"],
@@ -55955,7 +56827,7 @@ class TrackerApp:
                 )
 
         source_card.bind("<Configure>", fit_source, add="+")
-        listening_card = tk.Frame(
+        listening_card = star_theme.Card(
             panel,
             bg=palette["panel_alt"],
             highlightbackground=palette["border"],
@@ -56106,7 +56978,7 @@ class TrackerApp:
 
         listening_card.bind("<Configure>", fit_listening)
 
-        result_card = tk.Frame(
+        result_card = star_theme.Card(
             panel,
             bg=palette["panel_alt"],
             highlightbackground=palette["border"],
@@ -56246,7 +57118,7 @@ class TrackerApp:
 
         result_card.bind("<Configure>", fit_results)
 
-        self.music_identifier_widgets = {
+        widgets = {
             "page": dialog,
             "source_type_box": source_type_box,
             "source_box": source_box,
@@ -56278,7 +57150,10 @@ class TrackerApp:
             self._on_music_identifier_source_type_selected,
             add="+",
         )
-        dialog.protocol("WM_DELETE_WINDOW", self._close_music_identifier_page)
+        return panel, widgets
+
+    def _activate_music_identifier_panel(self, widgets):
+        self.music_identifier_widgets = widgets
         if self.music_index_last_read and time.monotonic() - self.music_index_last_read >= 60:
             self._start_music_index_update_check()
         self._refresh_music_identifier_sources(manual=True)
@@ -56309,11 +57184,19 @@ class TrackerApp:
             return False
 
     def _close_music_identifier_page(self) -> None:
+        self.music_identifier_widgets = {}
+        # Discard any late picker result from the previous visit.
+        if getattr(self, "music_identifier_source_refresh_thread", None) is not None:
+            self.music_identifier_source_refresh_generation += 1
+            self.music_identifier_source_refresh_thread = None
         audio = getattr(self, "game_audio", None)
         if audio and audio.automatic:
-            # Continue the off-page recording and its event poll. The animation
-            # stops itself when the page is no longer visible.
-            self.music_identifier_widgets = {}
+            # Keep the background recording and poll, but never start two
+            # animations if the user switches right back to this section.
+            job = getattr(self, "music_identifier_animation_after_id", None)
+            if job is not None:
+                self.root.after_cancel(job)
+                self.music_identifier_animation_after_id = None
             return
         if audio:
             audio.finish()
@@ -56381,6 +57264,23 @@ class TrackerApp:
             source_errors.append(str(error))
         return sources, source_errors
 
+    def _update_music_identifier_source_controls(self) -> None:
+        """Keep the picker usable during automatic retries and type changes."""
+        locked = getattr(self, "music_identifier_source_locked", False)
+        scanning = getattr(self, "music_identifier_source_refresh_thread", None) is not None
+        for name, state in (
+            ("source_type_box", "disabled" if locked else "readonly"),
+            ("source_box", "disabled" if locked or scanning else "readonly"),
+            ("refresh_button", "disabled" if locked or scanning else "normal"),
+            ("reward_source_button", "disabled" if locked or scanning else "normal"),
+        ):
+            widget = self.music_identifier_widgets.get(name)
+            if widget is not None:
+                try:
+                    widget.configure(state=state)
+                except tk.TclError:
+                    pass
+
     def _apply_music_identifier_source_scan(
         self,
         sources: Sequence[dict[str, Any]],
@@ -56392,11 +57292,10 @@ class TrackerApp:
     ) -> None:
         """Apply one completed audio-source scan to the picker."""
 
-        source_type_box = self.music_identifier_widgets.get("source_type_box")
         source_box = self.music_identifier_widgets.get("source_box")
-        refresh_button = self.music_identifier_widgets.get("refresh_button")
 
-        if not sources and source_errors:
+        listening = self.music_identifier_state in {"listening", "identifying"}
+        if not listening and not sources and source_errors:
             self.music_identifier_status_var.set(
                 self._translate_ui_text("Audio sources unavailable")
             )
@@ -56410,17 +57309,17 @@ class TrackerApp:
                 source_box.configure(values=labels)
             except tk.TclError:
                 pass
+        # Prefer the saved game source when switching back to its category.
+        # Never replace a temporarily missing selection with a different app.
+        preferred_token = saved_token or self.config.get("streamerbot_song_reward_audio_source")
         selected_label = next(
-            (
-                label
-                for label, source in self.music_identifier_sources.items()
-                if str(source.get("token", "")) == saved_token
-            ),
-            "",
+            (label for label, source in self.music_identifier_sources.items()
+             if preferred_token and source.get("token") == preferred_token),
+            labels[0] if labels and not saved_token else "",
         )
-        if not selected_label and labels:
-            selected_label = labels[0]
-        self.music_identifier_source_var.set(selected_label)
+        self.music_identifier_source_var.set(
+            selected_label or (self._translate_ui_text("Select an audio source") if labels else "")
+        )
         source_type_var = getattr(
             self,
             "music_identifier_source_type_var",
@@ -56443,7 +57342,7 @@ class TrackerApp:
                 save_config(self.config)
             except OSError:
                 pass
-        if not labels:
+        if not labels and not listening:
             if not source_errors:
                 self.music_identifier_status_var.set(
                     self._translate_ui_text("No audio sources found")
@@ -56453,7 +57352,7 @@ class TrackerApp:
                         "Start audio in the app or capture card you want to identify, then select Refresh Sources."
                     )
                 )
-        elif self.music_identifier_state not in {"listening", "identifying"}:
+        elif not listening:
             if announce:
                 current_tokens = {
                     str(source.get("token", ""))
@@ -56488,16 +57387,7 @@ class TrackerApp:
                     "Start the music, then select Identify What's Playing. The temporary sample stays on this computer and is deleted immediately afterward; only its compact acoustic fingerprint is checked against the shared SMW Central catalog."
                 )
             )
-        for widget, state in (
-            (source_type_box, "readonly"),
-            (source_box, "readonly"),
-            (refresh_button, "normal"),
-        ):
-            if widget is not None:
-                try:
-                    widget.configure(state=state)
-                except tk.TclError:
-                    pass
+        self._update_music_identifier_source_controls()
 
     def _refresh_music_identifier_sources(self, *, manual: bool = False) -> None:
         selected_source = self.music_identifier_sources.get(
@@ -56532,23 +57422,18 @@ class TrackerApp:
         )
         if running_thread is not None and running_thread.is_alive():
             return
-        source_type_box = self.music_identifier_widgets.get("source_type_box")
-        source_box = self.music_identifier_widgets.get("source_box")
-        refresh_button = self.music_identifier_widgets.get("refresh_button")
-        self.music_identifier_status_var.set(
-            self._translate_ui_text("Refreshing audio sources…")
-        )
-        self.music_identifier_detail_var.set(
-            self._translate_ui_text(
-                "Checking Windows for apps or capture devices playing audio."
+        # Snapshot the Tk value on the UI thread, before Windows discovery.
+        type_var = getattr(self, "music_identifier_source_type_var", None)
+        scan_options = {"source_type": type_var.get()} if type_var is not None else {}
+        if self.music_identifier_state not in {"listening", "identifying"}:
+            self.music_identifier_status_var.set(
+                self._translate_ui_text("Refreshing audio sources…")
             )
-        )
-        for widget in (source_type_box, source_box, refresh_button):
-            if widget is not None:
-                try:
-                    widget.configure(state="disabled")
-                except tk.TclError:
-                    pass
+            self.music_identifier_detail_var.set(
+                self._translate_ui_text(
+                    "Checking Windows for apps or capture devices playing audio."
+                )
+            )
 
         refresh_generation = int(
             getattr(self, "music_identifier_source_refresh_generation", 0)
@@ -56556,7 +57441,7 @@ class TrackerApp:
         self.music_identifier_source_refresh_generation = refresh_generation
 
         def scan_worker() -> None:
-            sources, source_errors = self._scan_music_identifier_sources()
+            sources, source_errors = self._scan_music_identifier_sources(**scan_options)
 
             def finish_scan() -> None:
                 if refresh_generation != getattr(
@@ -56566,6 +57451,11 @@ class TrackerApp:
                 ):
                     return
                 self.music_identifier_source_refresh_thread = None
+                if type_var is not None and type_var.get() != scan_options["source_type"]:
+                    # The user changed categories mid-scan. Never show or save
+                    # the old category's results under the new source type.
+                    self._refresh_music_identifier_sources(manual=True)
+                    return
                 self._apply_music_identifier_source_scan(
                     sources,
                     source_errors,
@@ -56583,12 +57473,14 @@ class TrackerApp:
             target=scan_worker,
             daemon=True,
         )
+        self._update_music_identifier_source_controls()
         self.music_identifier_source_refresh_thread.start()
 
     def _on_music_identifier_source_type_selected(self, _event=None) -> None:
-        self.config["music_identifier_source_type"] = str(
-            self.music_identifier_source_type_var.get()
-        )
+        source_type = str(self.music_identifier_source_type_var.get())
+        if self.config.get("music_identifier_source_type") == source_type:
+            return
+        self.config["music_identifier_source_type"] = source_type
         self.config["music_identifier_audio_source"] = ""
         self.music_identifier_source_var.set("")
         self.music_identifier_sources = {}
@@ -56721,9 +57613,15 @@ class TrackerApp:
         except OSError as error:
             self.music_identifier_detail_var.set(str(error))
             return
+        changed = token != self.config.get("streamerbot_song_reward_audio_source")
         self.config.update(settings)
-        if getattr(self, "game_audio", None):
-            self.game_audio.reset()
+        audio = getattr(self, "game_audio", None)
+        if audio:
+            if changed and audio.automatic:
+                # The old sample belongs to a different device. Let the poll
+                # drain it before automatic listening starts the new source.
+                self.music_identifier_cancel_event.set()
+            audio.reset()
         self.music_identifier_reward_source_var.set(
             self._streamerbot_song_audio_source_label()
         )
@@ -57474,10 +58372,6 @@ class TrackerApp:
         cleanup_pending: bool = False,
     ) -> None:
         widgets = self.music_identifier_widgets
-        source_type_box = widgets.get("source_type_box")
-        source_box = widgets.get("source_box")
-        refresh_button = widgets.get("refresh_button")
-        reward_source_button = widgets.get("reward_source_button")
         radio_button = widgets.get("radio_button")
         identify_button = widgets.get("identify_button")
         cancel_button = widgets.get("cancel_button")
@@ -57488,19 +58382,9 @@ class TrackerApp:
         controls_busy = bool(running or cleanup_pending)
         audio = getattr(self, "game_audio", None)
         can_stop = running or bool(audio and audio.retry)
+        self.music_identifier_source_locked = controls_busy and not getattr(audio, "automatic", False)
+        self._update_music_identifier_source_controls()
         try:
-            if source_type_box is not None:
-                source_type_box.configure(
-                    state="disabled" if controls_busy else "readonly"
-                )
-            if source_box is not None:
-                source_box.configure(state="disabled" if controls_busy else "readonly")
-            if refresh_button is not None:
-                refresh_button.configure(state="disabled" if controls_busy else "normal")
-            if reward_source_button is not None:
-                reward_source_button.configure(
-                    state="disabled" if controls_busy else "normal"
-                )
             if radio_button is not None:
                 radio_button.configure(state="disabled" if controls_busy else "normal")
             if identify_button is not None:
@@ -57832,15 +58716,11 @@ class TrackerApp:
     def _open_language_page(self) -> None:
         """Open the application language picker without the Settings shell."""
         palette = self._library_palette()
-        dark = self.appearance_var.get() == "dark"
         dialog = self._open_in_app_page("language", "Language")
         dialog.title(self._translate_ui_text("Language"))
         dialog.configure(bg=palette["window"])
-        self._build_main_sidebar_page_heading(
-            dialog,
-            kicker="APPLICATION",
-            title="Language",
-        )
+        MenuBanner(dialog, self, bundled_resource_path(), STREAM_DESK, "language",
+                   "Choose the language for menus and messages")
 
         panel = self._create_centered_page_panel(
             dialog,
@@ -57850,7 +58730,7 @@ class TrackerApp:
             max_width=1200,
             padx=30,
             pady=24,
-            outer_pad=18,
+            outer_pad=18, fit_contents=True,
         )
         panel.columnconfigure(0, weight=1)
         tk.Label(
@@ -57866,12 +58746,8 @@ class TrackerApp:
         panel.rowconfigure(2, weight=1)
 
         language_buttons: list[tuple[str, OutlinedButton]] = []
-        normal_bg = STREAM_DESK["surface_alt"] if dark else THEME["blue"]
-        normal_active = STREAM_DESK["selected"] if dark else THEME["sky_dark"]
-        selected_bg = STREAM_DESK["green"] if dark else THEME["green"]
-        selected_active = (
-            STREAM_DESK["green_dark"] if dark else THEME["green_dark"]
-        )
+        normal_bg, normal_active = STREAM_DESK["action"], STREAM_DESK["selected"]
+        selected_bg, selected_active = STREAM_DESK["green"], STREAM_DESK["green_dark"]
 
         def select_language(language_code: str) -> None:
             if language_code == self._active_language_code():
@@ -58137,8 +59013,11 @@ class TrackerApp:
                 "Saving RetroAchievements to MiSTer...",
             )
             sftp = client.open_sftp()
+            # The native RA client keeps its credentials on SD, independent
+            # of Main's selected storage. Do not duplicate credentials on USB.
             remote_path = "/media/fat/retroachievements.cfg"
             try:
+                storage_root = mister_storage_root(sftp)
                 try:
                     remote_size = int(sftp.stat(remote_path).st_size)
                     if remote_size == 0:
@@ -58149,7 +59028,7 @@ class TrackerApp:
                             remote_path,
                             maximum_bytes=128 * 1024,
                         )
-                except OSError:
+                except FileNotFoundError:
                     existing_payload = b""
                 updated_text = mister_retroachievements_config_text(
                     existing_payload.decode("utf-8", errors="replace"),
@@ -58167,6 +59046,7 @@ class TrackerApp:
             self._install_mister_retroachievements_components(
                 client,
                 status_variable,
+                expected_root=storage_root,
             )
             return True
         finally:
@@ -58176,6 +59056,8 @@ class TrackerApp:
         self,
         client,
         status_variable: tk.StringVar,
+        *,
+        expected_root: str | None = None,
     ) -> None:
         """Install only the official MiSTer RetroAchievements database."""
         self._set_optional_install_status(
@@ -58185,14 +59067,15 @@ class TrackerApp:
         sftp = client.open_sftp()
         temporary_ini = "/tmp/smw_stream_tracker_ra_downloader.ini"
         downloader_path = "/media/fat/Scripts/downloader.sh"
-        mister_ini_path = "/media/fat/MiSTer.ini"
-        backup_ini_path = (
-            "/media/fat/MiSTer.ini.smw_tracker_retroachievements.bak"
-        )
         try:
+            storage_root = mister_storage_root(sftp)
+            if expected_root is not None and storage_root != expected_root:
+                raise RuntimeError("MiSTer storage changed during RetroAchievements setup. Try again.")
+            mister_ini_path = f"{storage_root}/MiSTer.ini"
+            backup_ini_path = mister_ini_path + ".smw_tracker_retroachievements.bak"
             try:
                 downloader_ready = int(sftp.stat(downloader_path).st_size) > 0
-            except OSError:
+            except FileNotFoundError:
                 downloader_ready = False
             if not downloader_ready:
                 request = Request(
@@ -58208,6 +59091,7 @@ class TrackerApp:
                     raise RuntimeError(
                         "The official MiSTer downloader could not be verified."
                     )
+                self._mister_sftp_makedirs(sftp, "/media/fat/Scripts")
                 self._mister_sftp_write(
                     sftp,
                     downloader_path,
@@ -58216,7 +59100,11 @@ class TrackerApp:
             self._mister_sftp_write(
                 sftp,
                 temporary_ini,
-                b"[MiSTer]\nbase_path = /media/fat\n",
+                (
+                    f"[MiSTer]\nbase_path = {storage_root}\nbase_system_path = {storage_root}\n"
+                    "storage_priority = off\nfile_checking = exhaustive\n"
+                    "update_linux = false\nallow_reboot = 0\n"
+                ).encode("ascii"),
             )
         finally:
             sftp.close()
@@ -58258,32 +59146,45 @@ class TrackerApp:
         )
         sftp = client.open_sftp()
         try:
+            # Check the actual SNES core in the same directory Play uses
+            # before enabling the RA client in the selected drive's INI.
+            ra_core = detect_snes_core(sftp, retroachievements=True)
+            if ra_core.storage_root != storage_root:
+                raise RuntimeError("MiSTer storage changed during RetroAchievements setup. Try again.")
+            if int(sftp.stat(f"{storage_root}/MiSTer_RA").st_size) <= 0:
+                raise RuntimeError("MiSTer's RetroAchievements Main was not installed on the selected drive.")
             try:
                 existing_ini = self._mister_sftp_read(
                     sftp,
                     mister_ini_path,
                     maximum_bytes=2 * 1024 * 1024,
                 )
-            except OSError:
+            except FileNotFoundError:
                 existing_ini = b""
             if existing_ini:
                 try:
                     sftp.stat(backup_ini_path)
-                except OSError:
+                except FileNotFoundError:
                     self._mister_sftp_write(
                         sftp,
                         backup_ini_path,
                         existing_ini,
                     )
             updated_ini = mister_retroachievements_ini_text(
-                existing_ini.decode("utf-8", errors="replace")
+                existing_ini.decode("utf-8", errors="surrogateescape")
             )
-            self._mister_sftp_write(
-                sftp,
-                mister_ini_path,
-                updated_ini.encode("utf-8"),
+            if not _mister_ra_ini_ready(updated_ini):
+                raise RuntimeError("Could not configure main=MiSTer_RA under [RA_*] in MiSTer.ini.")
+            payload = updated_ini.encode("utf-8", errors="surrogateescape")
+            if payload != existing_ini:
+                self._mister_sftp_write(sftp, mister_ini_path, payload)
+            installed_ini = self._mister_sftp_read(
+                sftp, mister_ini_path, maximum_bytes=max(2 * 1024 * 1024, len(payload)),
             )
-            self._configure_mister_snes_live_tracking(sftp)
+            if installed_ini != payload or not _mister_ra_ini_ready(
+                    installed_ini.decode("utf-8", errors="surrogateescape")):
+                raise RuntimeError("Could not verify main=MiSTer_RA under [RA_*] in MiSTer.ini.")
+            self._configure_mister_snes_live_tracking(sftp, expected_root=storage_root)
             try:
                 sftp.remove(temporary_ini)
             except OSError:
@@ -58292,10 +59193,9 @@ class TrackerApp:
             sftp.close()
 
         verify_command = (
-            "test -s /media/fat/MiSTer_RA && "
-            "test -d /media/fat/_RA_Cores && "
-            "grep -q '^main[[:space:]]*=[[:space:]]*MiSTer_RA' "
-            "/media/fat/MiSTer.ini && printf RA_CLIENT_READY"
+            f"test -s {storage_root}/MiSTer_RA && "
+            f"test -d {storage_root}/_RA_Cores/Cores && "
+            f"test -s {mister_ini_path} && printf RA_CLIENT_READY"
         )
         _stdin, stdout, stderr = client.exec_command(
             verify_command,
@@ -58684,7 +59584,7 @@ class TrackerApp:
             ),
             master=dialog,
         )
-        status_card = tk.Frame(
+        status_card = star_theme.Card(
             body,
             bg=palette["panel_alt"],
             padx=self._ui_px(16),
@@ -59084,18 +59984,20 @@ class TrackerApp:
         initial_settings_section = (
             str(initial_section or "Platform").strip() or "Platform"
         )
-        if initial_settings_section not in {
+        settings_sidebar_section_names = (
             "Platform",
             "Dashboard",
+            "Music",
             "File Locations",
             "Storage",
             "Streamer.bot",
             "Elgato",
             "OBS",
             "Timers",
-            "About & Updates",
             "Help",
-        }:
+            "About & Updates",
+        )
+        if initial_settings_section not in settings_sidebar_section_names:
             initial_settings_section = "Platform"
         dialog = self._open_in_app_page(
             "settings",
@@ -59107,46 +60009,8 @@ class TrackerApp:
         dialog.grab_set()
         dialog.configure(bg=STREAM_DESK["window"])
 
-        title_bar = tk.Frame(
-            dialog,
-            bg=STREAM_DESK["window"],
-            padx=self._ui_px(16),
-            pady=self._ui_px(10),
-            highlightbackground=STREAM_DESK["border"],
-            highlightthickness=1,
-        )
-        title_bar.pack(fill="x")
-
-        self._add_dialog_window_controls(
-            title_bar,
-            dialog,
-            STREAM_DESK["window"],
-        )
-
-        settings_heading = tk.Frame(
-            title_bar,
-            bg=STREAM_DESK["window"],
-            bd=0,
-        )
-        settings_heading.pack(side="left", fill="x", expand=True)
-        settings_kicker_label = tk.Label(
-            settings_heading,
-            text="APPLICATION",
-            font=("Segoe UI", 8, "bold"),
-            fg=STREAM_DESK["yellow"],
-            bg=STREAM_DESK["window"],
-            anchor="w",
-        )
-        settings_kicker_label.pack(anchor="w")
-        settings_title_label = tk.Label(
-            settings_heading,
-            text="Settings",
-            font=("Segoe UI", 20, "bold"),
-            fg=STREAM_DESK["text_strong"],
-            bg=STREAM_DESK["window"],
-            anchor="w",
-        )
-        settings_title_label.pack(anchor="w", pady=(self._ui_px(3), 0))
+        title_bar = MenuBanner(dialog, self, bundled_resource_path(), STREAM_DESK,
+                               "settings", "Search settings or browse by section")
 
         settings_shell = tk.Frame(
             dialog,
@@ -59178,33 +60042,10 @@ class TrackerApp:
             sticky="nsew",
             padx=(0, self._ui_px(14)),
         )
-        settings_section_names = (
-            "Platform",
-            "Dashboard",
-            "File Locations",
-            "Storage",
-            "Streamer.bot",
-            "Elgato",
-            "OBS",
-            "Timers",
-            "Help",
-            "About & Updates",
-        )
-        settings_sidebar_section_names = (
-            "Platform",
-            "Dashboard",
-            "File Locations",
-            "Storage",
-            "Streamer.bot",
-            "Elgato",
-            "OBS",
-            "Timers",
-            "Help",
-            "About & Updates",
-        )
         settings_section_icons = {
             "Platform": "super_nintendo_console",
             "Dashboard": "dashboard",
+            "Music": "music_note",
             "File Locations": "windows_file",
             "Storage": "nvme",
             "Streamer.bot": "streamerbot",
@@ -59217,6 +60058,7 @@ class TrackerApp:
         settings_nav_items: dict[str, tk.Label] = {}
         settings_nav_rows: dict[str, tk.Frame] = {}
         settings_nav_icons: dict[str, tk.Canvas] = {}
+        settings_nav_accents: dict[str, tk.Frame] = {}
         settings_panels: dict[str, tk.Frame] = {}
         settings_section_bodies: dict[str, tk.Frame] = {}
         settings_section_builders: dict[str, Any] = {}
@@ -59231,6 +60073,26 @@ class TrackerApp:
         self.settings_action_buttons = {}
         self.platform_setup_action_buttons = {}
         self.guided_app_setup_button = None
+
+        def style_settings_row(name: str, *, hover: bool = False) -> None:
+            selected = name == active_settings_section["name"]
+            background = STREAM_DESK[
+                "selected" if selected else "surface_alt" if hover else "surface_deep"
+            ]
+            row = settings_nav_rows[name]
+            row.configure(bg=background, highlightbackground=background)
+            settings_nav_items[name].configure(
+                bg=background, fg=STREAM_DESK["text_strong" if selected or hover else "text"]
+            )
+            settings_nav_accents[name].configure(
+                bg=STREAM_DESK["green"] if selected else background
+            )
+            if name in settings_nav_icons:
+                settings_nav_icons[name].configure(bg=background)
+            if name == "About & Updates":
+                badge = self.settings_update_badge
+                if badge is not None and badge.winfo_exists():
+                    badge.configure(bg=background)
 
         def show_settings_section(section_name: str) -> None:
             search.clear()
@@ -59251,18 +60113,23 @@ class TrackerApp:
             except (NameError, TypeError, ValueError):
                 current_font_multiplier = 1.0
                 current_controller_size = 22
-            navigation_font_size = max(
-                8,
-                int(10 * current_font_multiplier + 0.5),
-            )
+            navigation_font_size = max(9, int(12 * current_font_multiplier + 0.5))
             selected_panel = settings_panels.get(section_name)
             if selected_panel is not None:
+                if section_name != "Music" and active_settings_section["name"] == "Music":
+                    self._close_music_identifier_page()
                 active_settings_section["name"] = section_name
                 self.active_settings_section_name = section_name
                 for panel in settings_panels.values():
                     if panel is not selected_panel and panel.winfo_manager():
                         panel.grid_remove()
                 selected_panel.grid(row=0, column=0, sticky="nsew")
+                if section_name == "Music":
+                    title_bar.set_page("music_identifier", "Identify songs or listen to SMW Central Radio")
+                    if self.music_identifier_widgets is not music_widgets:
+                        self._activate_music_identifier_panel(music_widgets)
+                else:
+                    title_bar.set_page("settings", "Search settings or browse by section")
                 try:
                     settings_content_canvas.yview_moveto(0.0)
                     settings_content_canvas.after_idle(
@@ -59275,30 +60142,16 @@ class TrackerApp:
                     pass
             for item_name, item_widget in settings_nav_items.items():
                 is_selected = item_name == section_name
-                item_background = (
-                    STREAM_DESK["selected"]
-                    if is_selected
-                    else STREAM_DESK["surface_deep"]
-                )
+                style_settings_row(item_name)
                 item_widget.configure(
                     font=(
                         "Segoe UI",
                         navigation_font_size,
                         "bold" if is_selected else "normal",
                     ),
-                    fg=(
-                        STREAM_DESK["text_strong"]
-                        if is_selected
-                        else STREAM_DESK["muted"]
-                    ),
-                    bg=item_background,
                 )
-                item_row = settings_nav_rows.get(item_name)
-                if item_row is not None:
-                    item_row.configure(bg=item_background)
                 item_icon = settings_nav_icons.get(item_name)
                 if item_icon is not None:
-                    item_icon.configure(bg=item_background)
                     icon_extent = current_controller_size + 6
                     item_icon.configure(
                         width=self._ui_px(icon_extent),
@@ -59317,20 +60170,6 @@ class TrackerApp:
                         origin_x=self._ui_px(3),
                         origin_y=self._ui_px(3),
                     )
-                if item_name == "About & Updates":
-                    settings_badge = getattr(
-                        self,
-                        "settings_update_badge",
-                        None,
-                    )
-                    try:
-                        if (
-                            settings_badge is not None
-                            and settings_badge.winfo_exists()
-                        ):
-                            settings_badge.configure(bg=item_background)
-                    except tk.TclError:
-                        pass
             if (
                 section_name == "Help"
                 and self._guided_setup_navigation_stage == "help"
@@ -59357,9 +60196,20 @@ class TrackerApp:
                 bg=section_background,
                 bd=0,
                 cursor="hand2",
+                highlightbackground=section_background,
+                highlightcolor=STREAM_DESK["purple"],
+                highlightthickness=1,
+                takefocus=True,
             )
-            section_row.pack(fill="x", pady=(self._ui_px(2), 0))
+            if section_name in {"Streamer.bot", "Help"}:
+                tk.Frame(
+                    settings_nav, bg=STREAM_DESK["border"], height=1,
+                ).pack(fill="x", padx=self._ui_px(7), pady=self._ui_px(8))
+            section_row.pack(fill="x", pady=(self._ui_px(3), 0))
             settings_nav_rows[section_name] = section_row
+            accent = tk.Frame(section_row, width=max(2, self._ui_px(4)), bg=section_background)
+            accent.pack(side="left", fill="y", pady=self._ui_px(5))
+            settings_nav_accents[section_name] = accent
             if section_name in settings_section_icons:
                 section_icon = tk.Canvas(
                     section_row,
@@ -59393,7 +60243,7 @@ class TrackerApp:
                 text=section_name,
                 font=(
                     "Segoe UI",
-                    10,
+                    12,
                     "bold"
                     if section_name == initial_settings_section
                     else "normal",
@@ -59419,6 +60269,11 @@ class TrackerApp:
                 section_command,
             )
             section_row.bind("<Button-1>", section_command)
+            accent.bind("<Button-1>", section_command)
+            section_row.bind("<Return>", section_command)
+            section_row.bind("<space>", section_command)
+            section_row.bind("<Enter>", lambda _, name=section_name: style_settings_row(name, hover=True))
+            section_row.bind("<Leave>", lambda _, name=section_name: style_settings_row(name))
             section_icon = settings_nav_icons.get(section_name)
             if section_icon is not None:
                 section_icon.bind("<Button-1>", section_command)
@@ -59582,7 +60437,7 @@ class TrackerApp:
             sync_settings_content_width,
             add="+",
         )
-        for section_name in settings_section_names:
+        for section_name in settings_sidebar_section_names:
             section_panel = tk.Frame(
                 settings_content_stack,
                 bg=STREAM_DESK["window"],
@@ -60112,27 +60967,36 @@ class TrackerApp:
             settings_section_bodies[section_name] = action_body
             page_row = 0
             for group_name, actions in groups:
+                group_card = star_theme.Card(
+                    action_body, bg=STREAM_DESK["surface_deep"], bd=0,
+                    highlightbackground=STREAM_DESK["border"], highlightthickness=1,
+                    padx=self._ui_px(16), pady=self._ui_px(11),
+                )
+                group_card.grid(
+                    row=page_row, column=0, sticky="ew",
+                    pady=(self._ui_px(14) if page_row else 0, 0),
+                )
+                group_card.columnconfigure(0, weight=1)
                 tk.Label(
-                    action_body,
+                    group_card,
                     text=group_name,
-                    font=("Segoe UI", 14, "bold"),
+                    font=("Segoe UI", 16, "bold"),
                     fg=STREAM_DESK["text_strong"],
-                    bg=STREAM_DESK["surface"],
+                    bg=STREAM_DESK["surface_deep"],
                     anchor="w",
                 ).grid(
-                    row=page_row,
+                    row=0,
                     column=0,
                     sticky="ew",
-                    pady=(0 if page_row == 0 else 16, 8),
+                    pady=(0, self._ui_px(7)),
                 )
-                page_row += 1
                 group_frame = tk.Frame(
-                    action_body,
-                    bg=STREAM_DESK["surface"],
+                    group_card,
+                    bg=STREAM_DESK["surface_deep"],
                     bd=0,
                 )
                 group_frame.grid(
-                    row=page_row,
+                    row=1,
                     column=0,
                     sticky="ew",
                 )
@@ -60218,6 +61082,16 @@ class TrackerApp:
                 bind_settings_mousewheel_tree(section_panel)
             except NameError:
                 pass
+
+        music_widgets = {}
+
+        def build_music_settings_page():
+            nonlocal music_widgets
+            settings_section_bodies["Music"], music_widgets = self._build_music_identifier_panel(
+                settings_panels["Music"], dialog
+            )
+
+        settings_section_builders["Music"] = build_music_settings_page
 
         file_locations_body = self._create_centered_page_panel(
             settings_panels["File Locations"],
@@ -60493,7 +61367,7 @@ class TrackerApp:
                 pady=(self._ui_px(5), self._ui_px(14)),
             )
 
-            connection_card = tk.Frame(
+            connection_card = star_theme.Card(
                 streamerbot_body,
                 bg=STREAM_DESK["surface_alt"],
                 padx=self._ui_px(18),
@@ -60666,7 +61540,7 @@ class TrackerApp:
             mapping_columns.columnconfigure(0, weight=1, uniform="mappings")
             mapping_columns.columnconfigure(1, weight=1, uniform="mappings")
 
-            mappings_card = tk.Frame(
+            mappings_card = star_theme.Card(
                 mapping_columns,
                 bg=STREAM_DESK["surface_alt"],
                 padx=self._ui_px(18),
@@ -60743,7 +61617,7 @@ class TrackerApp:
                 )
                 streamerbot_action_boxes.append(action_box)
 
-            controls_card = tk.Frame(
+            controls_card = star_theme.Card(
                 mapping_columns,
                 bg=STREAM_DESK["surface_alt"],
                 padx=self._ui_px(18),
@@ -61636,7 +62510,7 @@ class TrackerApp:
 
             streamdeck_application = self._streamdeck_application_path()
             plugin_installed = self._streamdeck_plugin_installed()
-            install_card = tk.Frame(
+            install_card = star_theme.Card(
                 elgato_body,
                 bg=STREAM_DESK["surface_alt"],
                 padx=self._ui_px(20),
@@ -61744,7 +62618,7 @@ class TrackerApp:
                 ("Elgato", "Open Stream Deck")
             ] = open_streamdeck_button
 
-            controls_card = tk.Frame(
+            controls_card = star_theme.Card(
                 elgato_body,
                 bg=STREAM_DESK["surface_alt"],
                 padx=self._ui_px(20),
@@ -61909,6 +62783,7 @@ class TrackerApp:
                 "Updates",
                 (
                     ("Updates", self.check_for_updates),
+                    *self._release_actions(),
                     ("About...", self.open_about_dialog),
                     (
                         "Restore Previous App Version...",
@@ -62136,7 +63011,7 @@ class TrackerApp:
             platform_setup_section,
             textvariable=platform_setup_heading_var,
             font=("Segoe UI", 14, "bold"),
-            fg=STREAM_DESK["text_strong"],
+            fg=STREAM_DESK["purple"],
             bg=STREAM_DESK["surface_deep"],
             anchor="w",
         )
@@ -62410,7 +63285,7 @@ class TrackerApp:
             note_label = tk.Label(
                 setup_page,
                 text=platform_setup_notes[platform_name],
-                font=("Segoe UI", 9),
+                font=("Segoe UI", 11),
                 fg=STREAM_DESK["muted"],
                 bg=STREAM_DESK["surface_deep"],
                 anchor="w",
@@ -62531,7 +63406,7 @@ class TrackerApp:
             )
             platform_option_widgets.append(option_widget)
 
-        automation_card = tk.Frame(
+        automation_card = star_theme.Card(
             platform_form,
             bg=STREAM_DESK["surface_deep"],
             padx=self._ui_px(14),
@@ -62552,8 +63427,8 @@ class TrackerApp:
         tk.Label(
             automation_card,
             text="Tracker Automation",
-            font=("Segoe UI", 12, "bold"),
-            fg=STREAM_DESK["text_strong"],
+            font=("Segoe UI", 14, "bold"),
+            fg=STREAM_DESK["purple"],
             bg=STREAM_DESK["surface_deep"],
             anchor="w",
         ).grid(row=0, column=0, columnspan=2, sticky="ew")
@@ -62672,8 +63547,18 @@ class TrackerApp:
                 platform_name = "FXPAK Pro"
             if self._guided_setup_stage == "connection":
                 previous_platform = self.platform_var.get().strip()
-                self.platform_var.set(platform_name)
-                self.config["selected_platform"] = platform_name
+                if previous_platform != platform_name:
+                    local_platform.set(previous_platform)
+
+                    def resume_preview():
+                        if dialog.winfo_exists():
+                            local_platform.set(platform_name)
+                            refresh_platform_preview()
+
+                    if self._defer_platform_change(platform_name, resume_preview):
+                        return
+                    local_platform.set(platform_name)
+                    self._on_platform_selected(requested_platform=platform_name)
                 self._guided_setup_software_choice = {
                     "FXPAK Pro": "qusb2snes",
                     "RetroArch": "sni_retroarch",
@@ -63050,6 +63935,10 @@ class TrackerApp:
             )
             old_platform = self.platform_var.get().strip() or "FXPAK Pro"
             platform_changed = old_platform != new_platform
+            if platform_changed and self._defer_platform_change(
+                new_platform, lambda: dialog.winfo_exists() and apply_settings()
+            ):
+                return
 
             self.sni_path_var.set(
                 local_sni.get().strip()
@@ -63259,10 +64148,6 @@ class TrackerApp:
                 )
 
             if self.worker:
-                self.worker.config.update(
-                    self.config
-                )
-
                 if (
                     old_spreadsheet
                     != spreadsheet_text
@@ -63306,7 +64191,7 @@ class TrackerApp:
                 self.language_var.set(selected_language)
 
             if platform_changed:
-                self.root.after(150, self._on_platform_selected)
+                self._on_platform_selected()
 
             if display_changed and not language_changed:
                 dialog.destroy()
@@ -63329,8 +64214,8 @@ class TrackerApp:
             button_row,
             text="Cancel",
             command=cancel_settings,
-            bg="#7A8795",
-            active_bg="#596674",
+            bg=STREAM_DESK["surface_alt"],
+            active_bg=STREAM_DESK["selected"],
             width=11,
             pad_y=6,
         ).pack(
@@ -63571,6 +64456,10 @@ class TrackerApp:
             )
             for item_name, item_widget in settings_nav_items.items():
                 item_widget.configure(
+                    font=(
+                        "Segoe UI", max(9, int(12 * font_multiplier + 0.5)),
+                        "bold" if item_name == active_settings_section["name"] else "normal",
+                    ),
                     padx=self._ui_px(8 if not compact else 4),
                     pady=self._ui_px(nav_row_pad),
                 )
@@ -63607,10 +64496,6 @@ class TrackerApp:
             platform_setup_section.configure(
                 padx=self._ui_px(max(10, platform_form_pad - 3)),
                 pady=self._ui_px(max(7, platform_form_pad - 5)),
-            )
-            title_bar.configure(
-                padx=self._ui_px(max(10, shell_pad)),
-                pady=self._ui_px(max(6, shell_pad - 5)),
             )
             for section_name, section_body in settings_section_bodies.items():
                 if section_name == "Platform":
@@ -63945,8 +64830,7 @@ class TrackerApp:
             marker.place(relx=0.5, rely=1, anchor="s", relwidth=0.94, height=self._ui_px(3))
             self.root.after(2200, lambda: marker.winfo_exists() and marker.destroy())
 
-        search = _SettingsSearch(title_bar, settings_form_area, self, open_search_result)
-        search.pack(side="right")
+        search = title_bar.add_control(_SettingsSearch, settings_form_area, self, open_search_result)
         search.add_pages(settings_sidebar_section_names)
         for page, groups in (
             ("Storage", storage_settings_groups), ("OBS", obs_settings_groups),
@@ -64808,7 +65692,7 @@ class TrackerApp:
                 self.app_icon_idle_image = Image.new(
                     "RGBA",
                     (64, 64),
-                    THEME["red"],
+                    STREAM_DESK["topbar"],
                 )
 
             if tracking_icon_path.is_file():
@@ -64858,7 +65742,7 @@ class TrackerApp:
             )
 
     def _set_tracking_icon(self, tracking: bool) -> None:
-        """Use the green-star icon only while a platform is connected."""
+        """Use the mint check only while a platform is connected."""
         self.tracking_icon_active = bool(tracking)
         selected_photo = (
             self.app_icon_tracking_photo
@@ -64885,7 +65769,7 @@ class TrackerApp:
                 for child in self.root.winfo_children():
                     if isinstance(child, tk.Toplevel):
                         child.iconphoto(
-                            True,
+                            False,
                             selected_photo,
                         )
             except tk.TclError:
@@ -67571,6 +68455,7 @@ class TrackerApp:
     def _action_button_icon_kind(text: str) -> str:
         normalized = " ".join(str(text).casefold().split())
         rules = (
+            ("expand", "expand"),
             ("next", "play"),
             ("skip", "shuffle"),
             ("replay", "refresh"),
@@ -67664,6 +68549,11 @@ class TrackerApp:
 
         if kind == "play":
             draw.polygon([point(.32, .22), point(.78, .50), point(.32, .78)], fill=color)
+        elif kind == "expand":
+            line(((.54, .14), (.86, .14), (.86, .46)))
+            line(((.86, .14), (.55, .45)))
+            line(((.14, .54), (.14, .86), (.46, .86)))
+            line(((.14, .86), (.45, .55)))
         elif kind == "check":
             draw.ellipse((*point(.12, .12), *point(.88, .88)), outline=color, width=stroke)
             line(((.28, .51), (.44, .67), (.73, .35)))
@@ -67943,21 +68833,9 @@ class TrackerApp:
         fixed_pixel_width: int | None = None,
         image=None,
     ) -> OutlinedButton:
-        dark = self.appearance_var.get() == "dark"
-        neutral_backgrounds = {
-            STREAM_DESK["surface"].casefold(),
-            STREAM_DESK["surface_alt"].casefold(),
-            STREAM_DESK["selected"].casefold(),
-        }
-        background_key = str(bg).casefold()
-        if background_key in neutral_backgrounds:
-            foreground = STREAM_DESK["text_strong"]
-        elif background_key == STREAM_DESK["yellow"].casefold():
-            foreground = STREAM_DESK["text_strong"]
-        elif dark and background_key == STREAM_DESK["green"].casefold():
-            foreground = STREAM_DESK["window"]
-        else:
-            foreground = "white"
+        bg, active_bg = star_theme.action_colors(
+            bg, active_bg, STREAM_DESK, STREAM_DESK_DARK, STREAM_DESK_LIGHT, THEME)
+        foreground = star_theme.button_ink(bg)
         display_text = re.sub(
             r"^[\s▶✓➜↻🎮☰●★]+",
             "",
@@ -67968,14 +68846,14 @@ class TrackerApp:
             if image is not None
             else self._stream_action_button_icon(str(text), foreground)
         )
-        return OutlinedButton(
+        button = OutlinedButton(
             parent,
             text=display_text,
             command=command,
             font=("Segoe UI", font_size, "bold"),
             fg=foreground,
             bg=bg,
-            activeforeground=foreground,
+            activeforeground=star_theme.button_ink(active_bg),
             activebackground=active_bg,
             disabledforeground=STREAM_DESK["muted_dim"],
             relief="flat",
@@ -67986,11 +68864,14 @@ class TrackerApp:
             pady=self._ui_px(pad_y),
             fixed_pixel_width=fixed_pixel_width,
             min_height=self._ui_px(38),
-            corner_radius=self._ui_px(8),
+            corner_radius=self._ui_px(10),
             image=icon,
             compound="left",
             stream_style=True,
         )
+        if image is None and icon is not None:
+            button._action_icon = lambda ink: self._stream_action_button_icon(str(text), ink)
+        return button
 
     def _make_compact_entry(
         self,
@@ -68113,7 +68994,7 @@ class TrackerApp:
             image = Image.new(
                 "RGB",
                 (64, 64),
-                (224, 44, 38),
+                STREAM_DESK["topbar"],
             )
 
         menu = pystray.Menu(
@@ -68209,7 +69090,8 @@ class TrackerApp:
                 parent=self.root,
             )
             return False
-        if self.worker is not None:
+        if (self.worker is not None
+                and self.worker.config.get("selected_platform") == self.config.get("selected_platform")):
             self.worker.config.update(self.config)
         self._export_achievements_to_obs()
         return True
@@ -69489,7 +70371,7 @@ class TrackerApp:
                 command=select_all,
             )
             try:
-                menu.tk_popup(event.x_root, event.y_root)
+                star_menu.popup(menu, event.x_root, event.y_root, STREAM_DESK)
             finally:
                 menu.grab_release()
             return "break"
@@ -69692,7 +70574,7 @@ class TrackerApp:
                 pass
 
     def _table_grid_line_color(self) -> str:
-        """Return the shared light-blue divider used by every data table."""
+        """Return the active Star Road divider used by every data table."""
         return (
             TABLE_GRID_LINE_DARK
             if self.appearance_var.get() == "dark"
@@ -69781,6 +70663,12 @@ class TrackerApp:
                     tree.tk.call(command_name, first, last)
                 except tk.TclError:
                     pass
+            # Use the final viewport for wheel, scrollbar and keyboard moves.
+            # Drawing in the input handler as well repaints each overlay twice.
+            if hasattr(tree, "_smw_game_title_column"):
+                self._schedule_game_title_tree_overlay(tree)
+            if hasattr(tree, "_smw_difficulty_pill_column"):
+                self._schedule_shared_difficulty_tree_pills(tree)
             # Horizontal scrolling used to hide every vertical divider until a
             # delayed redraw.  That made the important Select/Hack boundary
             # visibly disappear in the downloader.  Horizontal geometry is
@@ -69817,9 +70705,17 @@ class TrackerApp:
         except tk.TclError:
             pass
 
+        setup_retries = []
+
         def cancel_grid_callback(event) -> None:
             if event.widget is not tree:
                 return
+            for retry_id in setup_retries:
+                try:
+                    tree.after_cancel(retry_id)
+                except tk.TclError:
+                    pass
+            setup_retries.clear()
             after_id = getattr(tree, "_smw_cell_grid_after_id", None)
             if after_id is not None:
                 try:
@@ -69831,25 +70727,18 @@ class TrackerApp:
         tree.bind("<Destroy>", cancel_grid_callback, add="+")
         for retry_delay in (0, 60, 250, 800):
             try:
-                tree.after(
+                retry_id = tree.after(
                     retry_delay,
                     lambda target=tree: self._schedule_treeview_cell_grid(
                         target
                     ),
                 )
+                setup_retries.append(retry_id)
             except tk.TclError:
                 break
 
-    def _render_treeview_cell_grid(self, tree: ttk.Treeview) -> None:
-        tree._smw_cell_grid_after_id = None
-        try:
-            if not tree.winfo_exists() or not tree.winfo_ismapped():
-                return
-            tree_width = max(1, int(tree.winfo_width()))
-            tree_height = max(1, int(tree.winfo_height()))
-        except (tk.TclError, TypeError, ValueError):
-            return
-
+    def _identify_rows_in_view(self, tree: ttk.Treeview, tree_height: int) -> list[str]:
+        """Sample the viewport so scrolling work stays bounded by the visible rows."""
         visible_iids: list[str] = []
         previous_iid = ""
         try:
@@ -69871,7 +70760,9 @@ class TrackerApp:
             8,
             (configured_row_height or self._ui_px(24)) // 2,
         )
-        for y_position in range(0, tree_height, sample_step):
+        # Tk identifies a boundary pixel as part of the preceding row. Probe
+        # the lower edge too so even a one-pixel slice of the next row is drawn.
+        for y_position in (*range(0, tree_height, sample_step), tree_height):
             try:
                 iid = str(tree.identify_row(y_position) or "")
             except tk.TclError:
@@ -69879,7 +70770,19 @@ class TrackerApp:
             if iid and iid != previous_iid:
                 visible_iids.append(iid)
             previous_iid = iid
+        return visible_iids
 
+    def _render_treeview_cell_grid(self, tree: ttk.Treeview) -> None:
+        tree._smw_cell_grid_after_id = None
+        try:
+            if not tree.winfo_exists() or not tree.winfo_ismapped():
+                return
+            tree_width = max(1, int(tree.winfo_width()))
+            tree_height = max(1, int(tree.winfo_height()))
+        except (tk.TclError, TypeError, ValueError):
+            return
+
+        visible_iids = self._identify_rows_in_view(tree, tree_height)
         row_edges: set[int] = set()
         for iid in visible_iids:
             try:
@@ -70172,7 +71075,7 @@ class TrackerApp:
             menu.destroy()
             return "break"
         try:
-            menu.tk_popup(event.x_root, event.y_root)
+            star_menu.popup(menu, event.x_root, event.y_root, STREAM_DESK)
         finally:
             try:
                 menu.grab_release()
@@ -70209,48 +71112,8 @@ class TrackerApp:
         records = self.stats_db.list_tracked()
         achievement_summary = self._cached_retroachievements_progress()
 
-        page_head = tk.Frame(
-            dialog,
-            bg=STREAM_DESK["window"],
-            padx=self._ui_px(28),
-            pady=self._ui_px(19),
-            bd=0,
-            highlightbackground=STREAM_DESK["border"],
-            highlightthickness=1,
-        )
-        page_head.pack(fill="x")
-        copy = tk.Frame(page_head, bg=STREAM_DESK["window"], bd=0)
-        copy.pack(side="left", fill="x", expand=True)
-        overview_kicker_label = tk.Label(
-            copy,
-            text=tr("CAREER STATISTICS"),
-            font=("Segoe UI", 10, "bold"),
-            fg=STREAM_DESK["yellow"],
-            bg=STREAM_DESK["window"],
-            anchor="w",
-        )
-        overview_kicker_label.pack(anchor="w")
-        overview_title_label = tk.Label(
-            copy,
-            text=tr("Overview"),
-            font=("Segoe UI", 30, "bold"),
-            fg=STREAM_DESK["text_strong"],
-            bg=STREAM_DESK["window"],
-            anchor="w",
-        )
-        overview_title_label.pack(anchor="w", pady=(self._ui_px(2), 0))
-        overview_subtitle_label = tk.Label(
-            copy,
-            text=tr("Your full Super Mario World history"),
-            font=("Segoe UI", 12),
-            fg=STREAM_DESK["muted"],
-            bg=STREAM_DESK["window"],
-            anchor="w",
-        )
-        overview_subtitle_label.pack(
-            anchor="w",
-            pady=(self._ui_px(4), 0),
-        )
+        page_head = MenuBanner(dialog, self, bundled_resource_path(), STREAM_DESK,
+                               "overview", "Your Super Mario World history")
         body_host = tk.Frame(
             dialog,
             bg=STREAM_DESK["window"],
@@ -71258,7 +72121,7 @@ class TrackerApp:
             elif total > 0 and unlocked >= total:
                 achievement_next_var.set(tr("All achievements unlocked!"))
             else:
-                achievement_next_var.set(str(summary.get("message", "")))
+                achievement_next_var.set(str(summary.get("message", "")) if visible_badges else "")
             draw_achievement_progress()
             if overview_achievement_expanded["value"]:
                 render_overview_achievement_list()
@@ -71373,39 +72236,8 @@ class TrackerApp:
                 responsive_state["vertical"] = vertical_mode
                 compact_vertical = vertical_mode != "normal"
                 ultra_compact = vertical_mode == "ultra"
-                page_head.configure(
-                    padx=self._ui_px(
-                        8 if ultra_compact else (14 if compact_vertical else 24)
-                    ),
-                    pady=self._ui_px(
-                        2 if ultra_compact else (4 if compact_vertical else 12)
-                    ),
-                )
-                overview_kicker_label.configure(
-                    font=("Segoe UI", 8 if compact_vertical else 10, "bold"),
-                )
-                if ultra_compact:
-                    overview_kicker_label.pack_forget()
-                else:
-                    overview_kicker_label.pack(
-                        anchor="w",
-                        before=overview_title_label,
-                    )
-                overview_title_label.configure(
-                    font=(
-                        "Segoe UI",
-                        17 if ultra_compact else (20 if compact_vertical else 27),
-                        "bold",
-                    )
-                )
-                if compact_vertical:
-                    overview_subtitle_label.pack_forget()
-                else:
-                    overview_subtitle_label.configure(font=("Segoe UI", 10))
-                    overview_subtitle_label.pack(
-                        anchor="w",
-                        pady=(self._ui_px(4), 0),
-                    )
+                # Keep the statistics visible on short displays.
+                page_head.limit_height(self._ui_px(56) if ultra_compact else None)
                 body.configure(
                     padx=self._ui_px(
                         4 if ultra_compact else (8 if compact_vertical else 18)
@@ -72776,7 +73608,7 @@ class TrackerApp:
                 ("selected", palette["selected"]),
             ],
             foreground=[
-                ("selected", "#FFFFFF"),
+                ("selected", STREAM_DESK["text_strong"]),
             ],
         )
         stats_style.configure(
@@ -73513,31 +74345,32 @@ class TrackerApp:
             pad_y=7,
         ).pack(side="right")
 
+        actions = _FormViewport(dialog, bg=palette["window"], step=self._ui_px(22))
+        actions.pack(
+            fill="both", expand=True, padx=self._ui_px(18), pady=self._ui_px(16),
+        )
         body = tk.Frame(
-            dialog,
+            actions.canvas,
             bg=palette["panel"],
             padx=self._ui_px(26),
             pady=self._ui_px(24),
             highlightbackground=palette["border"],
             highlightthickness=1,
         )
-        body.pack(
-            fill="both",
-            expand=True,
-            padx=self._ui_px(18),
-            pady=self._ui_px(16),
-        )
+        actions.attach(body)
         body.columnconfigure(0, weight=1)
         body.columnconfigure(1, weight=1)
 
-        tk.Label(
+        action_heading = tk.Label(
             body,
             text="Choose a tracker data action",
             font=("Segoe UI", 13, "bold"),
             fg=palette["text_strong"],
             bg=palette["panel"],
             justify="center",
-        ).grid(
+        )
+        self._wrap_to_label_width(action_heading)
+        action_heading.grid(
             row=0,
             column=0,
             columnspan=2,
@@ -73586,8 +74419,14 @@ class TrackerApp:
             padx=(self._ui_px(7), 0),
         )
 
+        stacked = False
+
         def reflow_spreadsheet_actions(event) -> None:
+            nonlocal stacked
             narrow = int(event.width) < self._ui_px(660)
+            if stacked == narrow:
+                return
+            stacked = narrow
             import_button.grid_forget()
             export_button.grid_forget()
             if narrow:
@@ -73697,150 +74536,11 @@ class TrackerApp:
             takefocus=0,
         )
 
-        title_bar = tk.Frame(
-            dialog,
-            bg=STREAM_DESK["window"],
-            padx=self._ui_px(22),
-            pady=self._ui_px(16),
-            highlightbackground=STREAM_DESK["border"],
-            highlightthickness=1,
-        )
-        title_bar.pack(fill="x")
-
-        title_gradient = tk.Canvas(
-            title_bar,
-            height=1,
-            bg=STREAM_DESK["border"],
-            bd=0,
-            highlightthickness=0,
-        )
-
-        self._add_dialog_window_controls(
-            title_bar,
-            dialog,
-            STREAM_DESK["window"],
-        )
-
-        def draw_title_gradient(event=None) -> None:
-            width = max(
-                1,
-                title_gradient.winfo_width(),
-            )
-            height = max(
-                1,
-                title_gradient.winfo_height(),
-            )
-            color_stops = (
-                THEME["red"],
-                THEME["orange"],
-                THEME["yellow"],
-                THEME["green"],
-                THEME["blue"],
-                THEME["purple"],
-            )
-            title_gradient.delete(
-                "tracker_title_gradient"
-            )
-            steps = min(
-                180,
-                max(
-                    24,
-                    width,
-                ),
-            )
-            for step in range(steps):
-                overall = (
-                    step
-                    / max(
-                        1,
-                        steps - 1,
-                    )
-                )
-                scaled = overall * (
-                    len(color_stops) - 1
-                )
-                segment = min(
-                    len(color_stops) - 2,
-                    int(scaled),
-                )
-                fraction = (
-                    scaled - segment
-                )
-                start_x = round(
-                    width * step / steps
-                )
-                end_x = round(
-                    width
-                    * (step + 1)
-                    / steps
-                )
-                title_gradient.create_rectangle(
-                    start_x,
-                    0,
-                    max(
-                        start_x + 1,
-                        end_x,
-                    ),
-                    height,
-                    fill=blend_hex_colors(
-                        color_stops[segment],
-                        color_stops[
-                            segment + 1
-                        ],
-                        fraction,
-                    ),
-                    outline="",
-                    tags=(
-                        "tracker_title_gradient",
-                    ),
-                )
-
-        title_gradient.bind(
-            "<Configure>",
-            draw_title_gradient,
-        )
-
-        tracker_title_stack = tk.Frame(
-            title_bar,
-            bg=STREAM_DESK["window"],
-            bd=0,
-        )
-        tracker_title_stack.pack(side="left", fill="x", expand=True)
-        tk.Label(
-            tracker_title_stack,
-            text="MARIO WORLD PROGRESS",
-            font=("Segoe UI", 8, "bold"),
-            fg=STREAM_DESK["yellow"],
-            bg=STREAM_DESK["window"],
-            anchor="w",
-        ).pack(anchor="w")
-        tk.Label(
-            tracker_title_stack,
-            text="My Tracker",
-            font=("Segoe UI", 20, "bold"),
-            fg=STREAM_DESK["text_strong"],
-            bg=STREAM_DESK["window"],
-            anchor="w",
-        ).pack(anchor="w", pady=(self._ui_px(3), 0))
-        count_var = self._localized_string_var(
-            value=self._format_ui_text(
-                "{count} hack(s)",
-                count=0,
-            ),
-            master=dialog,
-        )
-        self.tracker_count_label = tk.Label(
-            tracker_title_stack,
-            textvariable=count_var,
-            font=("Segoe UI", 9),
-            fg=STREAM_DESK["muted"],
-            bg=STREAM_DESK["window"],
-            anchor="w",
-        )
-        self.tracker_count_label.pack(
-            anchor="w",
-            pady=(self._ui_px(3), 0),
-        )
+        count_var = tk.StringVar(master=dialog)
+        title_bar = MenuBanner(dialog, self, bundled_resource_path(), STREAM_DESK,
+                               "my_tracker", count_var)
+        title_bar.add_action(self._translate_ui_text("Add hack"), self._add_tracker_record, primary=True)
+        title_bar.add_action(self._translate_ui_text("Remove hack"), self._remove_tracker_record, destructive=True)
 
         search_var = tk.StringVar()
         status_filter = tk.StringVar(value="Any")
@@ -73868,7 +74568,6 @@ class TrackerApp:
             "waiting_filter": waiting_filter,
             "retroachievements_filter": retroachievements_filter,
             "count_var": count_var,
-            "title_gradient": title_gradient,
             "remove_mode": False,
             "remove_selected_iids": set(),
             "remove_checkbox_boxes": {},
@@ -74116,181 +74815,6 @@ class TrackerApp:
         )
         advanced_filters_button.pack(side="left")
 
-        circle_actions_frame = tk.Frame(
-            title_bar,
-            bg=STREAM_DESK["window"],
-            bd=0,
-            highlightthickness=0,
-        )
-        circle_actions_frame.pack(
-            side="right",
-            padx=(self._ui_px(10), 0),
-        )
-
-        def make_tracker_circle_action(
-            symbol: str,
-            color: str,
-            hover_color: str,
-            command: Callable[[], None],
-        ) -> tk.Canvas:
-            diameter = self._ui_px(38)
-            circle = tk.Canvas(
-                circle_actions_frame,
-                width=diameter,
-                height=diameter,
-                bg=STREAM_DESK["window"],
-                bd=0,
-                highlightthickness=0,
-                cursor="hand2",
-                takefocus=1,
-            )
-
-            def render_circle(fill_color: str):
-                if Image is None or ImageDraw is None or ImageTk is None:
-                    return None
-                supersample = 6
-                high_size = diameter * supersample
-                edge = max(supersample, self._ui_px(1) * supersample)
-                image = Image.new(
-                    "RGBA",
-                    (high_size, high_size),
-                    (0, 0, 0, 0),
-                )
-                draw = ImageDraw.Draw(image)
-                draw.rounded_rectangle(
-                    (
-                        edge,
-                        edge,
-                        high_size - edge - 1,
-                        high_size - edge - 1,
-                    ),
-                    fill=fill_color,
-                    outline=STREAM_DESK["border_strong"],
-                    width=max(supersample, self._ui_px(1) * supersample),
-                    radius=round(high_size * 0.18),
-                )
-                center = high_size / 2
-                arm = round(high_size * 0.245)
-                thickness = max(
-                    supersample * 5,
-                    round(high_size * 0.145),
-                )
-                left = round(center - arm)
-                right = round(center + arm)
-                top = round(center - thickness / 2)
-                bottom = top + thickness
-                radius = max(1, round(thickness * 0.16))
-                draw.rounded_rectangle(
-                    (left, top, right, bottom),
-                    radius=radius,
-                    fill=STREAM_DESK["text_strong"],
-                )
-                if symbol == "+":
-                    draw.rounded_rectangle(
-                        (top, left, bottom, right),
-                        radius=radius,
-                        fill=STREAM_DESK["text_strong"],
-                    )
-                image = image.resize(
-                    (diameter, diameter),
-                    Image.Resampling.LANCZOS,
-                )
-                return ImageTk.PhotoImage(
-                    image,
-                    master=circle,
-                )
-
-            normal_photo = render_circle(color)
-            hover_photo = render_circle(hover_color)
-            if normal_photo is not None and hover_photo is not None:
-                image_item = circle.create_image(
-                    diameter / 2,
-                    diameter / 2,
-                    image=normal_photo,
-                    anchor="center",
-                )
-                circle._smw_circle_photos = (
-                    normal_photo,
-                    hover_photo,
-                )
-                show_normal = lambda: circle.itemconfigure(
-                    image_item,
-                    image=normal_photo,
-                )
-                show_hover = lambda: circle.itemconfigure(
-                    image_item,
-                    image=hover_photo,
-                )
-            else:
-                oval = circle.create_rectangle(
-                    self._ui_px(2),
-                    self._ui_px(2),
-                    diameter - self._ui_px(2),
-                    diameter - self._ui_px(2),
-                    fill=color,
-                    outline=STREAM_DESK["border_strong"],
-                    width=max(1, self._ui_px(1)),
-                )
-                center = diameter // 2
-                arm = max(self._ui_px(8), round(diameter * 0.25))
-                thickness = max(self._ui_px(5), round(diameter * 0.14))
-                mark_top = center - thickness // 2
-                mark_bottom = mark_top + thickness
-                circle.create_rectangle(
-                    center - arm,
-                    mark_top,
-                    center + arm,
-                    mark_bottom,
-                    fill=STREAM_DESK["text_strong"],
-                    outline="",
-                )
-                if symbol == "+":
-                    circle.create_rectangle(
-                        mark_top,
-                        center - arm,
-                        mark_bottom,
-                        center + arm,
-                        fill=STREAM_DESK["text_strong"],
-                        outline="",
-                    )
-                show_normal = lambda: circle.itemconfigure(
-                    oval,
-                    fill=color,
-                )
-                show_hover = lambda: circle.itemconfigure(
-                    oval,
-                    fill=hover_color,
-                )
-            circle.pack(
-                side="left",
-                padx=(self._ui_px(5), 0),
-            )
-            circle.bind(
-                "<Enter>",
-                lambda _event: show_hover(),
-            )
-            circle.bind(
-                "<Leave>",
-                lambda _event: show_normal(),
-            )
-            circle.bind("<Button-1>", lambda _event: command())
-            circle.bind("<Return>", lambda _event: command())
-            circle.bind("<space>", lambda _event: command())
-            return circle
-
-        add_tracker_circle = make_tracker_circle_action(
-            "+",
-            STREAM_DESK["green"],
-            STREAM_DESK["green_dark"],
-            self._add_tracker_record,
-        )
-        remove_tracker_circle = make_tracker_circle_action(
-            "−",
-            "#D86B72",
-            "#BE5961",
-            self._remove_tracker_record,
-        )
-
         remove_mode_bar = tk.Frame(
             dialog,
             bg=palette["panel"],
@@ -74356,8 +74880,8 @@ class TrackerApp:
             remove_mode_bar,
             text=self._translate_ui_text("Remove Selected"),
             command=self._confirm_tracker_remove_selection,
-            bg=THEME["red"],
-            active_bg="#B92824",
+            bg=STREAM_DESK["alert"],
+            active_bg=STREAM_DESK["alert_hover"],
             width=15,
             font_size=9,
             pad_y=4,
@@ -74472,14 +74996,14 @@ class TrackerApp:
             foreground=[
                 (
                     "selected",
-                    "#FFFFFF",
+                    STREAM_DESK["text_strong"],
                 )
             ],
         )
         tracker_style.configure(
             "MyTracker.Treeview.Heading",
             background=STREAM_DESK["surface_alt"],
-            foreground="#FFFFFF",
+            foreground=STREAM_DESK["text_strong"],
             font=("Segoe UI", 9, "bold"),
             relief="solid",
             borderwidth=TRACKER_GRID_BORDER_WIDTH,
@@ -74827,9 +75351,6 @@ class TrackerApp:
                 "waiting_legend": tracker_waiting_legend,
                 "search_entry": search_entry,
                 "button_bar": button_bar,
-                "circle_actions_frame": circle_actions_frame,
-                "add_tracker_circle": add_tracker_circle,
-                "remove_tracker_circle": remove_tracker_circle,
                 "remove_mode_bar": remove_mode_bar,
                 "remove_mode_label": remove_mode_label,
                 "remove_mode_count_label": remove_mode_count_label,
@@ -74953,7 +75474,7 @@ class TrackerApp:
                     highlightbackground=palette["border"],
                     highlightcolor=palette["selected"],
                     selectbackground=palette["selected"],
-                    selectforeground="#FFFFFF",
+                    selectforeground=STREAM_DESK["text_strong"],
                 )
 
             for legend_key, foreground in (
@@ -74968,19 +75489,6 @@ class TrackerApp:
                         bg=palette["panel"],
                         fg=foreground,
                     )
-
-            for circle_key in (
-                "add_tracker_circle",
-                "remove_tracker_circle",
-            ):
-                circle = self.tracker_list_widgets.get(circle_key)
-                if circle is not None:
-                    circle.configure(bg=STREAM_DESK["window"])
-            circle_actions_frame = self.tracker_list_widgets.get(
-                "circle_actions_frame"
-            )
-            if circle_actions_frame is not None:
-                circle_actions_frame.configure(bg=STREAM_DESK["window"])
 
             for remove_label_key in (
                 "remove_mode_label",
@@ -75016,7 +75524,7 @@ class TrackerApp:
             if legacy_note_star is not None:
                 legacy_note_star.configure(
                     bg=palette["window"],
-                    fg=THEME["yellow"],
+                    fg=STREAM_DESK["yellow"],
                 )
 
             tree_frame = self.tracker_list_widgets.get(
@@ -75051,13 +75559,13 @@ class TrackerApp:
                     ("selected", palette["selected"])
                 ],
                 foreground=[
-                    ("selected", "#FFFFFF")
+                    ("selected", STREAM_DESK["text_strong"])
                 ],
             )
             tracker_style.configure(
                 "MyTracker.Treeview.Heading",
                 background=STREAM_DESK["surface_alt"],
-                foreground="#FFFFFF",
+                foreground=STREAM_DESK["text_strong"],
                 bordercolor=border_color,
                 lightcolor=border_color,
                 darkcolor=border_color,
@@ -75085,7 +75593,7 @@ class TrackerApp:
                     ("readonly", palette["selected"])
                 ],
                 selectforeground=[
-                    ("readonly", "#FFFFFF")
+                    ("readonly", STREAM_DESK["text_strong"])
                 ],
             )
         except tk.TclError:
@@ -75169,6 +75677,7 @@ class TrackerApp:
             "retroachievements_filter"
         ].get()
         visible = 0
+        visible_statuses = {"Completed": 0, "In Progress": 0, "Planned": 0}
         catalog_by_key = {
             str(game.get("catalog_key") or "").strip(): game
             for game in self.hack_catalog
@@ -75403,6 +75912,9 @@ class TrackerApp:
                 str(record["difficulty"]),
             )
             visible += 1
+            status = record.get("status") or "Planned"
+            if status in visible_statuses:
+                visible_statuses[status] += 1
 
         remove_selected_iids = self.tracker_list_widgets.get(
             "remove_selected_iids"
@@ -75412,12 +75924,11 @@ class TrackerApp:
                 self.tracker_list_records
             )
         self._update_tracker_remove_selection_label()
-        self.tracker_list_widgets["count_var"].set(
-            self._format_ui_text(
-                "{count} hacks in your personal history",
-                count=f"{visible:,}",
-            )
-        )
+        self.tracker_list_widgets["count_var"].set(self._format_ui_text(
+            "{total} tracked   ·   {done} completed   ·   {active} in progress   ·   {planned} planned",
+            total=visible, done=visible_statuses["Completed"], active=visible_statuses["In Progress"],
+            planned=visible_statuses["Planned"],
+        ))
         self._reapply_treeview_sorting(tree)
         self._schedule_tracker_cell_overlays()
 
@@ -75643,6 +76154,10 @@ class TrackerApp:
             display_text = display_text.split(":", 1)[1].strip()
         if not display_text:
             return "Unknown"
+        # Catalog rows already carry canonical names. Avoid walking the entire
+        # catalog for every visible pill on every scroll.
+        if display_text in DIFFICULTY_ROW_COLORS:
+            return display_text
         known_names = {
             *DIFFICULTY_ROW_COLORS.keys(),
             *self._difficulty_values(),
@@ -75731,18 +76246,29 @@ class TrackerApp:
             font_cache[font_key] = cell_font
 
         maximum_text_width = max(1, cell_width - self._ui_px(30))
-        if cell_font.measure(display_text) > maximum_text_width:
-            ellipsis = "…"
-            shortened = display_text
-            while shortened and cell_font.measure(shortened + ellipsis) > maximum_text_width:
-                shortened = shortened[:-1]
-            display_text = shortened.rstrip() + ellipsis if shortened else ellipsis
+        # Rows reuse the same handful of labels. Keep the measured text only
+        # for this canvas's current width and font, including translations.
+        layout_key = (cell_font, maximum_text_width)
+        if getattr(canvas, "_smw_pill_layout_key", None) != layout_key:
+            canvas._smw_pill_layout_key = layout_key
+            canvas._smw_pill_labels = {}
+        labels = canvas._smw_pill_labels
+        if display_text not in labels:
+            fitted = display_text
+            measured = cell_font.measure(fitted)
+            if measured > maximum_text_width:
+                while fitted and cell_font.measure(fitted + "…") > maximum_text_width:
+                    fitted = fitted[:-1]
+                fitted = fitted.rstrip() + "…"
+                measured = cell_font.measure(fitted)
+            labels[display_text] = fitted, measured
+        display_text, text_width = labels[display_text]
 
         pill_width = min(
             max(1, cell_width - self._ui_px(10)),
             max(
                 self._ui_px(58),
-                cell_font.measure(display_text) + self._ui_px(24),
+                text_width + self._ui_px(24),
             ),
         )
         pill_height = max(
@@ -75916,9 +76442,6 @@ class TrackerApp:
         for event_name in (
             "<Configure>",
             "<<TreeviewSelect>>",
-            "<MouseWheel>",
-            "<Button-4>",
-            "<Button-5>",
         ):
             tree.bind(
                 event_name,
@@ -75950,9 +76473,6 @@ class TrackerApp:
         for event_name in (
             "<Configure>",
             "<<TreeviewSelect>>",
-            "<MouseWheel>",
-            "<Button-4>",
-            "<Button-5>",
         ):
             tree.bind(
                 event_name,
@@ -75980,10 +76500,11 @@ class TrackerApp:
                 getattr(tree, "_smw_game_title_column", "#0") or "#0"
             )
             visible = [
-                (str(iid), tree.bbox(iid, title_column))
-                for iid in tree.get_children("")
-                if tree.bbox(iid, title_column)
+                (iid, box)
+                for iid in self._identify_rows_in_view(tree, tree.winfo_height())
+                if (box := tree.bbox(iid, title_column))
             ]
+            first_index = tree.index(visible[0][0]) if visible else 0
         except tk.TclError:
             return
         overlay = getattr(tree, "_smw_game_title_overlay", None)
@@ -76050,8 +76571,6 @@ class TrackerApp:
                     tree.yview_scroll(units, "units")
                 except tk.TclError:
                     return "break"
-                self._schedule_game_title_tree_overlay(tree)
-                self._schedule_shared_difficulty_tree_pills(tree)
             return "break"
 
         if overlay is None:
@@ -76086,7 +76605,8 @@ class TrackerApp:
         selected = set(tree.selection())
         resolver = getattr(tree, "_smw_game_title_record_resolver", None)
         trophy = getattr(tree, "_smw_game_title_trophy", None)
-        for row_index, (iid, box) in enumerate(visible):
+        centered = bool(getattr(tree, "_smw_game_title_center", False))
+        for row_index, (iid, box) in enumerate(visible, start=first_index):
             try:
                 record = resolver(iid) if callable(resolver) else None
             except (KeyError, TypeError, ValueError):
@@ -76138,18 +76658,11 @@ class TrackerApp:
                 ) > 0
             except (TypeError, ValueError):
                 supported = False
-            if bool(getattr(tree, "_smw_game_title_center", False)):
-                title_width = tkfont.Font(
-                    master=overlay,
-                    font=title_font,
-                ).measure(title_text)
-                trophy_width = self._ui_px(24) if supported and trophy is not None else 0
-                group_width = title_width + trophy_width
-                title_x = max(
-                    self._ui_px(6),
-                    (column_width - group_width) / 2,
-                )
             if supported and trophy is not None:
+                if centered:
+                    title_width = int(overlay.tk.call("font", "measure", title_font, title_text))
+                    group_width = title_width + self._ui_px(24)
+                    title_x = max(self._ui_px(6), (column_width - group_width) / 2)
                 overlay.create_image(
                     title_x,
                     row_y + (row_height / 2),
@@ -76157,7 +76670,7 @@ class TrackerApp:
                     anchor="w",
                 )
                 title_x += self._ui_px(24)
-            elif bool(getattr(tree, "_smw_game_title_center", False)):
+            elif centered:
                 title_x = column_width / 2
                 title_anchor = "center"
             overlay.create_text(
@@ -76194,14 +76707,15 @@ class TrackerApp:
             return
 
         column = str(getattr(tree, "_smw_difficulty_pill_column", "difficulty"))
-        visible: list[tuple[int, str, tuple[int, int, int, int]]] = []
-        for row_index, iid in enumerate(tree.get_children("")):
-            try:
-                box = tree.bbox(iid, column)
-            except tk.TclError:
-                box = ()
-            if box:
-                visible.append((row_index, str(iid), box))
+        try:
+            visible = [
+                (iid, box)
+                for iid in self._identify_rows_in_view(tree, tree_height)
+                if (box := tree.bbox(iid, column))
+            ]
+            first_index = tree.index(visible[0][0]) if visible else 0
+        except tk.TclError:
+            return
 
         overlay = getattr(tree, "_smw_difficulty_pill_overlay", None)
         if not visible:
@@ -76213,9 +76727,9 @@ class TrackerApp:
             return
 
         palette = self._library_palette()
-        column_x = visible[0][2][0]
-        column_width = visible[0][2][2]
-        origin_y = min(item[2][1] for item in visible)
+        column_x = visible[0][1][0]
+        column_width = visible[0][1][2]
+        origin_y = min(box[1] for _iid, box in visible)
         overlay_height = max(1, tree_height - origin_y)
 
         def iid_at_event(event) -> str:
@@ -76271,7 +76785,6 @@ class TrackerApp:
                     tree.yview_scroll(units, "units")
                 except tk.TclError:
                     return "break"
-                self._schedule_shared_difficulty_tree_pills(tree)
             return "break"
 
         if overlay is None:
@@ -76303,7 +76816,7 @@ class TrackerApp:
 
         selected = set(tree.selection())
         resolver = getattr(tree, "_smw_difficulty_pill_record_resolver", None)
-        for row_index, iid, box in visible:
+        for row_index, (iid, box) in enumerate(visible, start=first_index):
             surface = (
                 palette["selected"]
                 if iid in selected
@@ -76868,7 +77381,7 @@ class TrackerApp:
             menu.destroy()
             return "break"
         try:
-            menu.tk_popup(event.x_root, event.y_root)
+            star_menu.popup(menu, event.x_root, event.y_root, STREAM_DESK)
         finally:
             try:
                 menu.grab_release()
@@ -77476,7 +77989,7 @@ class TrackerApp:
             menu.destroy()
             return "break"
         try:
-            menu.tk_popup(event.x_root, event.y_root)
+            star_menu.popup(menu, event.x_root, event.y_root, STREAM_DESK)
         finally:
             try:
                 menu.grab_release()
@@ -79523,38 +80036,52 @@ class TrackerApp:
         dialog.transient(
             self.tracker_list_dialog or self.root
         )
-        dialog.resizable(False, False)
+        self._size_dialog_for_ui(dialog, 680, 680, 490, 390)
+        dialog.resizable(True, True)
         dialog.grab_set()
         dialog.configure(bg=palette["window"])
 
         title_bar = tk.Frame(
             dialog,
-            bg=THEME["blue"],
+            bg=STREAM_DESK["surface"],
             padx=16,
             pady=10,
+            highlightbackground=STREAM_DESK["border"],
+            highlightthickness=1,
         )
         title_bar.pack(fill="x")
         self._add_dialog_window_controls(
             title_bar,
             dialog,
-            THEME["blue"],
+            STREAM_DESK["surface"],
         )
-        OutlinedLabel(
+        record_title = tk.Label(
             title_bar,
             text=str(record["title"]),
             font=("Segoe UI", 14, "bold"),
-            fg="white",
-            bg=THEME["green"],
-        ).pack(side="left", anchor="w")
+            fg=STREAM_DESK["text_strong"],
+            bg=STREAM_DESK["surface"],
+            anchor="w", justify="left", wraplength=self._ui_px(480),
+        )
+        record_title.pack(fill="x")
+        self._wrap_to_label_width(record_title)
+        star_theme.constellation(self, title_bar, [record_title])
 
+        button_bar = tk.Frame(
+            dialog, bg=palette["window"], padx=self._ui_px(16), pady=self._ui_px(10),
+        )
+        button_bar.pack(side="bottom", fill="x")
+        viewport = _FormViewport(dialog, bg=palette["window"], step=self._ui_px(22))
+        viewport.pack(fill="both", expand=True)
         body = tk.Frame(
-            dialog,
+            viewport.canvas,
             bg=palette["panel"],
             padx=16,
             pady=14,
         )
-        body.pack(fill="both", expand=True)
+        viewport.attach(body)
         body.columnconfigure(1, weight=1)
+        body.rowconfigure(9, weight=1)
 
         completed_var = tk.StringVar(
             value=str(record["completed_exits"])
@@ -79691,20 +80218,23 @@ class TrackerApp:
             "Total deaths:",
             total_deaths_var,
         )
-        tk.Label(
+        date_notes = tk.Label(
             body,
             text=(
                 "Use YYYY-MM-DD for dates and H:MM:SS for playtime. "
                 "Enter a whole number for known deaths, or * if unknown."
             ),
-            font=("Segoe UI", 8),
+            font=("Segoe UI", 10),
             fg=palette["muted"],
             bg=palette["panel"],
-        ).grid(
+            anchor="w", justify="left",
+        )
+        self._wrap_to_label_width(date_notes)
+        date_notes.grid(
             row=7,
             column=0,
             columnspan=2,
-            sticky="w",
+            sticky="ew",
             pady=(0, 7),
         )
         OutlinedLabel(
@@ -79742,17 +80272,6 @@ class TrackerApp:
         notes_box.insert(
             "1.0",
             str(record["notes"] or ""),
-        )
-
-        button_bar = tk.Frame(
-            body,
-            bg=palette["panel"],
-        )
-        button_bar.grid(
-            row=10,
-            column=0,
-            columnspan=2,
-            sticky="e",
         )
 
         def save_record() -> None:
@@ -79845,8 +80364,8 @@ class TrackerApp:
             button_bar,
             text="Cancel",
             command=dialog.destroy,
-            bg=THEME["muted"],
-            active_bg="#384D65",
+            bg=STREAM_DESK["surface_alt"],
+            active_bg=STREAM_DESK["selected"],
             width=10,
             pad_y=5,
         ).pack(side="right")
@@ -79854,8 +80373,8 @@ class TrackerApp:
             button_bar,
             text="Save Changes",
             command=save_record,
-            bg=THEME["green"],
-            active_bg=THEME["green_dark"],
+            bg=STREAM_DESK["green"],
+            active_bg=STREAM_DESK["green_dark"],
             width=13,
             pad_y=5,
         ).pack(side="right", padx=(0, 8))
@@ -80098,25 +80617,9 @@ class TrackerApp:
         # Windows, leaving only Close.
         dialog.resizable(True, True)
 
-        title_bar = tk.Frame(
-            dialog,
-            bg=THEME["purple"],
-            padx=18,
-            pady=11,
+        title_bar = self._create_stream_desk_page_header(
+            dialog, kicker="Game Library", title="Unmoderated Hacks",
         )
-        title_bar.pack(fill="x")
-        self._add_dialog_window_controls(
-            title_bar,
-            dialog,
-            THEME["purple"],
-        )
-        OutlinedLabel(
-            title_bar,
-            text="?  UNMODERATED HACKS",
-            font=("Segoe UI", 17, "bold"),
-            fg="white",
-            bg=THEME["purple"],
-        ).pack(side="left")
         count_var = self._localized_string_var(
             value=self._format_ui_text(
                 "{count} unmoderated hack(s)",
@@ -80124,13 +80627,13 @@ class TrackerApp:
             ),
             master=dialog,
         )
-        OutlinedLabel(
+        tk.Label(
             title_bar,
             textvariable=count_var,
             font=("Segoe UI", 10, "bold"),
-            fg="white",
-            bg=THEME["purple"],
-        ).pack(side="right")
+            fg=STREAM_DESK["muted"],
+            bg=STREAM_DESK["surface"],
+        ).pack(anchor="w")
 
         search_panel = tk.Frame(
             dialog,
@@ -80162,11 +80665,11 @@ class TrackerApp:
             insertbackground=palette["text"],
             relief="flat",
             highlightbackground=palette["border"],
-            highlightcolor=THEME["purple"],
+            highlightcolor=STREAM_DESK["purple"],
             highlightthickness=1,
         )
         search_entry.grid(
-            row=2,
+            row=1,
             column=0,
             sticky="ew",
             padx=(0, 12),
@@ -80197,7 +80700,7 @@ class TrackerApp:
         letter_combo.grid(
             row=1,
             column=1,
-            sticky="ew",
+            sticky="nsew",
             pady=(3, 0),
         )
 
@@ -80296,24 +80799,13 @@ class TrackerApp:
             double_click=self._edit_custom_hack,
         )
 
-        def scroll_custom_hacks(*arguments) -> None:
-            tree.yview(*arguments)
-            self._schedule_shared_difficulty_tree_pills(tree)
-
         scrollbar = YellowCanvasScrollbar(
             tree_frame,
             orient="vertical",
-            command=scroll_custom_hacks,
+            command=tree.yview,
             style="Mario.Vertical.TScrollbar",
         )
-
-        def update_custom_hacks_scrollbar(first: str, last: str) -> None:
-            scrollbar.set(first, last)
-            self._schedule_shared_difficulty_tree_pills(tree)
-
-        tree.configure(
-            yscrollcommand=update_custom_hacks_scrollbar
-        )
+        tree.configure(yscrollcommand=scrollbar.set)
         self._install_treeview_cell_grid(tree)
         scrollbar.pack(side="right", fill="y")
         tree.pack(
@@ -80353,8 +80845,8 @@ class TrackerApp:
             command=lambda: self._edit_custom_hack(
                 new_record=True
             ),
-            bg=THEME["green"],
-            active_bg=THEME["green_dark"],
+            bg=STREAM_DESK["green"],
+            active_bg=STREAM_DESK["green_dark"],
             width=22,
             pad_y=5,
         ).pack(side="left")
@@ -80362,8 +80854,8 @@ class TrackerApp:
             button_bar,
             text="Edit Selected",
             command=self._edit_custom_hack,
-            bg=THEME["purple"],
-            active_bg="#6037AA",
+            bg=STREAM_DESK["purple"],
+            active_bg=STREAM_DESK["blue_dark"],
             width=14,
             pad_y=5,
         ).pack(side="left", padx=(8, 0))
@@ -80371,8 +80863,8 @@ class TrackerApp:
             button_bar,
             text="Delete Selected",
             command=self._delete_custom_hack,
-            bg=THEME["red"],
-            active_bg="#B92824",
+            bg=STREAM_DESK["alert"],
+            active_bg=STREAM_DESK["alert_hover"],
             width=15,
             pad_y=5,
         ).pack(side="left", padx=(8, 0))
@@ -80380,8 +80872,8 @@ class TrackerApp:
             button_bar,
             text="Close",
             command=dialog.destroy,
-            bg=THEME["muted"],
-            active_bg="#384D65",
+            bg=STREAM_DESK["surface_alt"],
+            active_bg=STREAM_DESK["selected"],
             width=10,
             pad_y=5,
         ).pack(side="right")
@@ -80562,37 +81054,21 @@ class TrackerApp:
         dialog.grab_set()
         dialog.configure(bg=palette["window"])
 
-        title_bar = tk.Frame(
+        self._create_stream_desk_page_header(
             dialog,
-            bg=THEME["purple"],
-            padx=16,
-            pady=10,
+            kicker="Game Library",
+            title="Add Unmoderated Hack" if new_record else "Edit Unmoderated Hack",
         )
-        title_bar.pack(fill="x")
-        self._add_dialog_window_controls(
-            title_bar,
-            dialog,
-            THEME["purple"],
-        )
-        OutlinedLabel(
-            title_bar,
-            text=(
-                "ADD UNMODERATED HACK"
-                if new_record
-                else "EDIT UNMODERATED HACK"
-            ),
-            font=("Segoe UI", 14, "bold"),
-            fg="white",
-            bg=THEME["purple"],
-        ).pack(side="left", anchor="w")
 
+        viewport = _FormViewport(dialog, bg=palette["panel"], step=self._ui_px(22))
+        viewport.pack(fill="both", expand=True)
         body = tk.Frame(
-            dialog,
+            viewport.canvas,
             bg=palette["panel"],
             padx=0,
             pady=0,
         )
-        body.pack(fill="both", expand=True)
+        viewport.attach(body)
         body.columnconfigure(0, weight=1)
         body.rowconfigure(0, weight=1)
         body.rowconfigure(2, weight=1)
@@ -80704,7 +81180,7 @@ class TrackerApp:
                     insertbackground=palette["text"],
                     relief="flat",
                     highlightbackground=palette["border"],
-                    highlightcolor=THEME["purple"],
+                    highlightcolor=STREAM_DESK["purple"],
                     highlightthickness=1,
                 )
 
@@ -80715,7 +81191,7 @@ class TrackerApp:
             editor_shell,
             text="HACK DETAILS",
             font=("Segoe UI", 13, "bold"),
-            fg=THEME["blue"],
+            fg=STREAM_DESK["purple"],
             bg=palette["panel_alt"],
             anchor="w",
         )
@@ -80723,7 +81199,7 @@ class TrackerApp:
             editor_shell,
             text="SOURCE & LIBRARY DETAILS",
             font=("Segoe UI", 13, "bold"),
-            fg=THEME["orange"],
+            fg=STREAM_DESK["green"],
             bg=palette["panel_alt"],
             anchor="w",
         )
@@ -81121,8 +81597,8 @@ class TrackerApp:
             button_bar,
             text="Cancel",
             command=dialog.destroy,
-            bg=THEME["muted"],
-            active_bg="#384D65",
+            bg=STREAM_DESK["surface_alt"],
+            active_bg=STREAM_DESK["selected"],
             width=10,
             pad_y=5,
         ).pack(side="right")
@@ -81130,8 +81606,8 @@ class TrackerApp:
             button_bar,
             text="Save Unmoderated Hack",
             command=save_custom,
-            bg=THEME["purple"],
-            active_bg="#6037AA",
+            bg=STREAM_DESK["green"],
+            active_bg=STREAM_DESK["green_dark"],
             width=22,
             pad_y=5,
         ).pack(side="right", padx=(0, 8))
@@ -81926,41 +82402,24 @@ class TrackerApp:
         dialog.configure(bg=palette["window"])
         dialog.transient(self.root)
 
-        title_bar = tk.Frame(
-            dialog,
-            bg=THEME["blue"],
-            padx=18,
-            pady=11,
+        dialog.resizable(True, True)
+        self._create_stream_desk_page_header(
+            dialog, kicker="GOOGLE SHEETS", title="Sync from Google Sheets",
         )
-        title_bar.pack(fill="x")
-        self._add_dialog_window_controls(
-            title_bar,
-            dialog,
-            THEME["blue"],
-        )
-        OutlinedLabel(
-            title_bar,
-            text="Sync from Google Sheets",
-            font=("Segoe UI", 17, "bold"),
-            fg="white",
-            bg=THEME["blue"],
-        ).pack(side="left")
 
+        viewport = _FormViewport(dialog, bg=palette["window"], step=self._ui_px(22))
+        viewport.pack(fill="both", expand=True, padx=self._ui_px(14), pady=self._ui_px(12))
         body = tk.Frame(
-            dialog,
+            viewport.canvas,
             bg=palette["panel"],
-            padx=20,
-            pady=18,
+            padx=self._ui_px(20),
+            pady=self._ui_px(18),
+            highlightbackground=palette["border"], highlightthickness=1,
         )
-        body.pack(
-            fill="both",
-            expand=True,
-            padx=14,
-            pady=12,
-        )
+        viewport.attach(body)
         body.columnconfigure(0, weight=1)
 
-        tk.Label(
+        instructions = tk.Label(
             body,
             text=(
                 "Paste the normal sharing link for your Google Sheet. "
@@ -81970,9 +82429,10 @@ class TrackerApp:
             font=("Segoe UI", 10),
             fg=palette["text"],
             bg=palette["panel"],
-            wraplength=740,
-            justify="left",
-        ).grid(
+            anchor="w", justify="left",
+        )
+        self._wrap_to_label_width(instructions)
+        instructions.grid(
             row=0,
             column=0,
             sticky="ew",
@@ -82058,8 +82518,8 @@ class TrackerApp:
             button_bar,
             text="Close",
             command=close_dialog,
-            bg=THEME["muted"],
-            active_bg="#384D65",
+            bg=STREAM_DESK["surface_alt"],
+            active_bg=STREAM_DESK["selected"],
             width=11,
             pad_y=6,
         ).pack(side="right")
@@ -82067,8 +82527,8 @@ class TrackerApp:
             button_bar,
             text="Import Now",
             command=start_import,
-            bg=THEME["green"],
-            active_bg=THEME["green_dark"],
+            bg=STREAM_DESK["green"],
+            active_bg=STREAM_DESK["green_dark"],
             width=16,
             pad_y=6,
         ).pack(side="right", padx=(0, 8))
@@ -82076,8 +82536,8 @@ class TrackerApp:
             button_bar,
             text="Google Sheets Settings...",
             command=self.open_google_sheets_sync,
-            bg=THEME["purple"],
-            active_bg="#6037AA",
+            bg=STREAM_DESK["purple"],
+            active_bg=STREAM_DESK["blue_dark"],
             width=22,
             pad_y=6,
         ).pack(side="left")
@@ -82425,20 +82885,17 @@ class TrackerApp:
         commit_buttons = tk.Frame(button_bar, bg=palette["window"])
         commit_buttons.pack(fill="x")
 
+        viewport = _FormViewport(dialog, bg=palette["window"], step=self._ui_px(22))
+        viewport.pack(fill="both", expand=True, padx=self._ui_px(16), pady=self._ui_px(12))
         body = tk.Frame(
-            dialog,
+            viewport.canvas,
             bg=palette["panel"],
             padx=self._ui_px(20),
             pady=self._ui_px(18),
             highlightbackground=palette["border"],
             highlightthickness=1,
         )
-        body.pack(
-            fill="both",
-            expand=True,
-            padx=self._ui_px(16),
-            pady=self._ui_px(12),
-        )
+        viewport.attach(body)
         body.columnconfigure(1, weight=1)
         body.rowconfigure(6, weight=1)
 
@@ -82475,7 +82932,7 @@ class TrackerApp:
             )
         )
 
-        MarioCheckbutton(
+        sync_toggle = MarioCheckbutton(
             body,
             text=(
                 "Automatically synchronize after tracker changes"
@@ -82486,11 +82943,14 @@ class TrackerApp:
             bg=palette["panel"],
             activebackground=palette["panel"],
             selectcolor=palette["entry"],
-        ).grid(
+            anchor="w", justify="left",
+        )
+        self._wrap_settings_text(sync_toggle)
+        sync_toggle.grid(
             row=0,
             column=0,
             columnspan=2,
-            sticky="w",
+            sticky="ew",
             pady=(0, 10),
         )
 
@@ -82586,7 +83046,7 @@ class TrackerApp:
             pady=4,
         )
 
-        tk.Label(
+        setup_notes = tk.Label(
             body,
             text=(
                 "Setup: open the destination Google Sheet, choose "
@@ -82595,12 +83055,13 @@ class TrackerApp:
                 "Paste the /exec URL above. Keep that URL private because "
                 "it can update the bound sheet."
             ),
-            font=("Segoe UI", 9),
+            font=("Segoe UI", 10),
             fg=palette["muted"],
             bg=palette["panel"],
-            wraplength=820,
-            justify="left",
-        ).grid(
+            anchor="w", justify="left",
+        )
+        self._wrap_to_label_width(setup_notes)
+        setup_notes.grid(
             row=4,
             column=0,
             columnspan=2,
@@ -82626,8 +83087,12 @@ class TrackerApp:
             bg=palette["panel"],
         ).pack(side="left")
 
+        code_area = tk.Frame(body, bg=palette["entry"])
+        code_area.grid(row=6, column=0, columnspan=2, sticky="nsew", pady=(5, 10))
+        code_area.columnconfigure(0, weight=1)
+        code_area.rowconfigure(0, weight=1)
         code_box = tk.Text(
-            body,
+            code_area, width=1, height=8, padx=self._ui_px(8), pady=self._ui_px(5),
             wrap="none",
             font=("Consolas", 9),
             bg=palette["entry"],
@@ -82637,13 +83102,12 @@ class TrackerApp:
             highlightbackground=palette["border"],
             highlightthickness=1,
         )
-        code_box.grid(
-            row=6,
-            column=0,
-            columnspan=2,
-            sticky="nsew",
-            pady=(5, 10),
-        )
+        code_box.grid(row=0, column=0, sticky="nsew")
+        code_y = YellowCanvasScrollbar(code_area, orient="vertical", command=code_box.yview)
+        code_x = YellowCanvasScrollbar(code_area, orient="horizontal", command=code_box.xview)
+        code_y.grid(row=0, column=1, sticky="ns")
+        code_x.grid(row=1, column=0, sticky="ew")
+        code_box.configure(yscrollcommand=code_y.set, xscrollcommand=code_x.set)
         code_box.insert(
             "1.0",
             GOOGLE_SHEETS_APPS_SCRIPT,
@@ -82952,6 +83416,13 @@ class TrackerApp:
             )
             return
 
+        platform_name = self.platform_var.get().strip() or "FXPAK Pro"
+        upload_to_mister = bool(
+            platform_name == "MiSTer"
+            and self.downloader_widgets.get("upload_to_mister_var") is not None
+            and self.downloader_widgets["upload_to_mister_var"].get()
+        )
+        mister_target = self._mister_launch_target() if upload_to_mister else None
         if select_folder:
             selected_folder = filedialog.askdirectory(
                 parent=self.downloader_dialog or self.root,
@@ -82982,16 +83453,15 @@ class TrackerApp:
         if not filenames:
             return
 
-        platform_name = self.platform_var.get().strip() or "FXPAK Pro"
+        if (self.platform_var.get().strip() or "FXPAK Pro") != platform_name:
+            self.status_var.set(self._translate_ui_text(
+                "The console changed or is busy. Check the profile and try again."
+            ))
+            return
         copy_to_sd = bool(
             platform_name == "FXPAK Pro"
             and self.downloader_widgets.get("copy_to_sd_var") is not None
             and self.downloader_widgets["copy_to_sd_var"].get()
-        )
-        upload_to_mister = bool(
-            platform_name == "MiSTer"
-            and self.downloader_widgets.get("upload_to_mister_var") is not None
-            and self.downloader_widgets["upload_to_mister_var"].get()
         )
         sd_root: Path | None = None
         if copy_to_sd:
@@ -83015,13 +83485,10 @@ class TrackerApp:
 
         mister_root = ""
         if upload_to_mister:
+            if not self._mister_transfer_ready(mister_target):
+                return
             try:
-                mister_root = normalize_mister_rom_root(
-                    self.config.get(
-                        "mister_rom_root",
-                        MISTER_DEFAULT_ROM_ROOT,
-                    )
-                )
+                mister_root = normalize_mister_rom_root(mister_target[4])
             except ValueError as error:
                 messagebox.showerror(
                     self._translate_ui_text("Import SNES ROMs"),
@@ -83036,6 +83503,10 @@ class TrackerApp:
                 )
             ):
                 return
+
+            if not self._mister_transfer_ready(mister_target):
+                return
+            mister_password = self.mister_session_password
 
         import_button = self.downloader_widgets.get("import_snes_roms_button")
         folder_import_button = self.downloader_widgets.get(
@@ -83070,30 +83541,26 @@ class TrackerApp:
                 "already_on_mister": 0,
                 "failed": 0,
             }
+            imported_mister_paths: dict[str, str] = {}
+            imported_fxpak_paths: dict[str, str] = {}
+            card_folder = self._fxpak_mounted_rom_folder(sd_root) if sd_root else None
             mister_client = None
             mister_sftp = None
             if mister_root:
                 try:
-                    host = normalize_mister_host(
-                        self.config.get("mister_host", "MiSTer")
-                    )
-                    user = str(
-                        self.config.get("mister_ssh_user", "root")
-                    ).strip() or "root"
-                    try:
-                        port = int(self.config.get("mister_ssh_port", 22))
-                    except (TypeError, ValueError):
-                        port = 22
+                    self._check_mister_target(mister_target)
+                    host, port, user = mister_target[1:4]
                     mister_client = self._open_mister_ssh_client(
                         host,
                         user,
                         port,
-                        self.mister_session_password,
+                        mister_password,
                         timeout=15,
                     )
                     self._verified_mister_peer(mister_client)
+                    self._check_mister_target(mister_target, client=mister_client)
                     mister_sftp = mister_client.open_sftp()
-                    self._mister_sftp_makedirs(mister_sftp, mister_root)
+                    mister_sftp.get_channel().settimeout(15)
                 except Exception as error:
                     errors.append(
                         self._translate_ui_text("MiSTer SD connection failed:")
@@ -83139,11 +83606,15 @@ class TrackerApp:
 
                     if sd_root is not None:
                         try:
-                            _destination, copy_status = rom_builder_copy_rom_to_sd(
+                            destination, copy_status = rom_builder_copy_rom_to_sd(
                                 local_path,
                                 sd_root,
-                                record,
+                                self._fxpak_identity_game(record),
                             )
+                            if record.get("id"):
+                                imported_fxpak_paths[self._catalog_mapping_key(record)] = str(
+                                    card_folder / destination.relative_to(sd_root).as_posix()
+                                )
                             sd_counts[copy_status] = sd_counts.get(copy_status, 0) + 1
                         except Exception as error:
                             sd_counts["failed"] += 1
@@ -83154,7 +83625,8 @@ class TrackerApp:
                             mister_counts["failed"] += 1
                         else:
                             try:
-                                _remote_path, upload_status = (
+                                self._check_mister_target(mister_target)
+                                remote_path, upload_status = (
                                     self._upload_rom_to_mister_sd(
                                         mister_client,
                                         mister_sftp,
@@ -83163,6 +83635,8 @@ class TrackerApp:
                                         record,
                                     )
                                 )
+                                if record.get("id") and upload_status in {"uploaded", "already_on_mister"}:
+                                    imported_mister_paths[self._catalog_mapping_key(record)] = remote_path
                                 mister_counts[upload_status] = (
                                     mister_counts.get(upload_status, 0) + 1
                                 )
@@ -83192,6 +83666,20 @@ class TrackerApp:
                     mister_client.close()
 
             def finish() -> None:
+                if imported_mister_paths:
+                    self._remember_mister_catalog_paths(mister_target, imported_mister_paths)
+                if imported_fxpak_paths:
+                    self._remember_ambiguous_fxpak_names()
+                    self._update_fxpak_card_inventory(imported_fxpak_paths.values())
+                    saved = self.config.get("fxpak_rom_mappings")
+                    mappings = dict(saved) if isinstance(saved, dict) else {}
+                    mappings.update(imported_fxpak_paths)
+                    self.config["fxpak_rom_mappings"] = mappings
+                    self._fxpak_name_index = None
+                    try:
+                        save_config(self.config)
+                    except OSError as error:
+                        errors.append(str(error))
                 for button in import_buttons:
                     button.configure(state="normal")
                 widgets = getattr(self, "game_library_widgets", {})
@@ -83375,13 +83863,13 @@ class TrackerApp:
                 ("selected", palette["selected"]),
             ],
             foreground=[
-                ("selected", "white"),
+                ("selected", STREAM_DESK["text_strong"]),
             ],
         )
         downloader_style.configure(
             "Downloader.Treeview.Heading",
             background=(
-                "#24344D" if dark_mode else "#DCEEFF"
+                STREAM_DESK["surface_alt"]
             ),
             foreground=palette["text"],
             bordercolor=palette["border"],
@@ -83395,16 +83883,16 @@ class TrackerApp:
             background=[
                 (
                     "active",
-                    "#2D4668" if dark_mode else "#C6E2FA",
+                    STREAM_DESK["selected"],
                 ),
             ],
         )
         downloader_style.configure(
             "Downloader.TCombobox",
             fieldbackground=palette["entry"],
-            background=THEME["blue"],
+            background=STREAM_DESK["action"],
             foreground=palette["text"],
-            arrowcolor="white",
+            arrowcolor=STREAM_DESK["purple"],
             bordercolor=palette["border"],
             lightcolor=palette["border"],
             darkcolor=palette["border"],
@@ -83424,7 +83912,7 @@ class TrackerApp:
                 ("readonly", palette["selected"]),
             ],
             selectforeground=[
-                ("readonly", "white"),
+                ("readonly", STREAM_DESK["text_strong"]),
             ],
         )
         downloader_style.configure(
@@ -85834,6 +86322,43 @@ class TrackerApp:
                     pending.append((child, depth + 1))
         return matches
 
+    @staticmethod
+    def _fxpak_firmware_root(folder: Path) -> Path | None:
+        # An older import may have created a second sd2snes/saves directory
+        # next to the ROMs. Prefer the outer firmware directory on this card.
+        root = None
+        for current in (folder, *folder.parents):
+            if (current / "sd2snes").is_dir():
+                root = current
+            if current.is_mount():
+                break
+        return root
+
+    def _fxpak_mounted_rom_folder(self, folder: Path) -> PurePosixPath:
+        """Translate a PC folder to a card path once per copy job."""
+        folder = folder.absolute()
+        root = self._fxpak_firmware_root(folder)
+        if root is None:
+            # A newly formatted card may not have its firmware directory yet.
+            roots = set(self._mounted_fxpak_sd_volume_roots())
+            root = next((p for p in (folder, *folder.parents) if p in roots), None)
+        if root is not None:
+            return PurePosixPath("/") / folder.relative_to(root).as_posix()
+        # Keep the configured virtual root for an unmounted staging folder.
+        return PurePosixPath(self._normalize_fxpak_sd_path(
+            self.config.get("fxpak_sd_root") or "/All_Hacks"
+        ))
+
+    def _fxpak_usb_rom_folder(self) -> str:
+        """Use the selected USB library while retaining older imported settings."""
+        selected = self.config.get("rom_builder_usb_folder")
+        if selected and self._normalize_fxpak_sd_path(selected).casefold() != "/all_hacks":
+            return self._normalize_fxpak_sd_path(selected)
+        return self._normalize_fxpak_sd_path(
+            getattr(self, "fxpak_settings", {}).get("SDRoot")
+            or self.config.get("fxpak_sd_root") or "/All_Hacks"
+        )
+
     def _setup_fxpak_sd_folder(
         self,
         *,
@@ -86304,6 +86829,7 @@ class TrackerApp:
         inventory_key: str,
         index_signature: tuple[tuple[str, int, int], ...],
         deep_scan: bool = False,
+        play_folder: Path | None = None,
     ) -> None:
         """Load a ROM inventory without blocking Tk's window event loop."""
         active_scan = widgets.get("inventory_scan")
@@ -86311,9 +86837,16 @@ class TrackerApp:
             isinstance(active_scan, dict)
             and active_scan.get("key") == inventory_key
             and active_scan.get("index_signature") == index_signature
-            and bool(active_scan.get("deep_scan", False)) == bool(deep_scan)
-            and self.downloader_inventory_thread is not None
-            and self.downloader_inventory_thread.is_alive()
+            # A filter repaint must not supersede a manual scan with the
+            # quick index, even while its completion is queued on Tk.
+            and (
+                not deep_scan
+                or (
+                    active_scan.get("deep_scan")
+                    and self.downloader_inventory_thread is not None
+                    and self.downloader_inventory_thread.is_alive()
+                )
+            )
         ):
             return
 
@@ -86350,7 +86883,8 @@ class TrackerApp:
 
         def worker() -> None:
             resolved_root = library_root
-            existing_by_name: dict[str, Path] = {}
+            scanned_at = None
+            existing_by_name: dict[str, set[Path]] = {}
             existing_by_id: dict[str, Path] = {}
             existing_paths: frozenset[str] = frozenset()
 
@@ -86364,16 +86898,15 @@ class TrackerApp:
                         existing_paths,
                     ) = rom_builder_load_index_inventory_fast(resolved_root)
                 if deep_scan or not existing_paths:
-                    existing_by_name = rom_builder_scan_existing_roms(
-                        resolved_root
-                    )
-                    scanned_paths = frozenset(
-                        os.path.normcase(
-                            os.path.abspath(os.path.expanduser(str(path)))
+                    # Play searches the entire selected folder. The patcher's
+                    # index remains relative to its own Patched ROMs subfolder.
+                    if play_folder is not None:
+                        existing_by_name = rom_builder_scan_existing_roms(
+                            play_folder, suffixes=LOCAL_PLAY_ROM_SUFFIXES,
                         )
-                        for path in existing_by_name.values()
-                        if str(path).strip()
-                    )
+                    else:
+                        existing_by_name = rom_builder_scan_existing_roms(resolved_root)
+                    scanned_paths = rom_builder_inventory_paths(existing_by_name)
                     existing_by_id = rom_builder_load_existing_index(
                         resolved_root,
                         existing_paths=scanned_paths,
@@ -86390,6 +86923,7 @@ class TrackerApp:
                             ),
                         )
                     )
+                    scanned_at = time.monotonic()
             except OSError:
                 resolved_root = None
                 existing_by_name = {}
@@ -86399,6 +86933,8 @@ class TrackerApp:
             inventory_cache = {
                 "schema": 2,
                 "key": inventory_key,
+                "for_play": play_folder is not None,
+                "scanned_at": scanned_at,
                 "index_signature": index_signature,
                 "root": resolved_root,
                 "by_name": existing_by_name,
@@ -86428,6 +86964,12 @@ class TrackerApp:
                 widgets["inventory_scan"] = None
                 widgets["library_inventory_cache"] = inventory_cache
                 self._downloader_library_inventory_cache = inventory_cache
+                if scanned_at is not None:
+                    # Publish the completed walk and discard any decisions
+                    # made from the previous snapshot while it was running.
+                    self._catalog_local_rom_inventory_cache = None
+                    self._catalog_direct_file_cache = {}
+                    self._catalog_playable_filter_cache = None
                 current_progress = widgets.get("progress")
                 if current_progress is not None:
                     try:
@@ -86469,11 +87011,12 @@ class TrackerApp:
         waiting_value: str,
         retroachievements_value: str,
         library_root: Path | None,
-        existing_by_name: dict[str, Path],
+        existing_by_name: dict[str, set[Path]],
         existing_by_id: dict[str, Path],
         existing_paths: frozenset[str],
         inventory_results: dict[str, tuple[bool, str, str]],
         repair_fxpak_emoji_names: bool,
+        include_fxpak_mapping: bool,
     ) -> None:
         """Prepare the large downloader catalog without blocking Tk."""
         active_build = widgets.get("preview_build")
@@ -86585,7 +87128,9 @@ class TrackerApp:
                 ):
                     continue
 
-                display_game = dict(game)
+                display_game = dict(self._distinct_library_game(game))
+                if include_fxpak_mapping:
+                    display_game = self._fxpak_identity_game(display_game)
                 display_game["_downloader_catalog_index"] = catalog_index
                 stable_identity = str(catalog_entry["stable_identity"])
                 display_game["_downloader_row_key"] = (
@@ -86610,13 +87155,14 @@ class TrackerApp:
                             existing_by_id,
                             existing_paths=existing_paths,
                             probe_filesystem=False,
+                            include_fxpak_mapping=include_fxpak_mapping,
                         )
                         inventory_results[game_cache_key] = (
                             bool(exists),
                             str(status),
                             str(found_path),
                         )
-                elif str(display_game.get("rom_path", "")).strip():
+                elif include_fxpak_mapping and str(display_game.get("rom_path", "")).strip():
                     exists = True
                     status = "Already mapped on FXPAK"
                     found_path = str(display_game.get("rom_path", ""))
@@ -86656,12 +87202,14 @@ class TrackerApp:
                         fxpak_alias_repair = True
                         display_game["download_found_path"] = local_found_path
                         display_game["download_status"] = (
-                            "Ready for FXPAK emoji-name repair"
+                            "Ready for FXPAK filename repair"
                         )
                 display_game["download_fxpak_alias_repair"] = (
                     fxpak_alias_repair
                 )
 
+                if status == ROM_BUILDER_AMBIGUOUS:
+                    continue
                 if exists:
                     if fxpak_alias_repair:
                         missing.append(display_game)
@@ -86810,8 +87358,8 @@ class TrackerApp:
 
         selected_folder = (
             str(
-                self.config.get("rom_builder_library_folder", "")
-                or self.config.get("platform_rom_library_folder", "")
+                self.config.get("platform_rom_library_folder", "")
+                or self.config.get("rom_builder_library_folder", "")
             ).strip()
             if catalog_view_only
             else self.downloader_widgets[
@@ -86819,7 +87367,7 @@ class TrackerApp:
             ].get().strip()
         )
         library_root: Path | None = None
-        existing_by_name: dict[str, Path] = {}
+        existing_by_name: dict[str, set[Path]] = {}
         existing_by_id: dict[str, Path] = {}
         existing_paths: frozenset[str] = frozenset()
         inventory_results: dict[str, tuple[bool, str, str]] = {}
@@ -86833,10 +87381,11 @@ class TrackerApp:
             except OSError:
                 library_root = None
 
+            play_folder = Path(selected_folder).expanduser().absolute() if catalog_view_only else None
             inventory_key = os.path.normcase(
                 os.path.abspath(
                     os.path.expanduser(
-                        str(library_root or selected_folder)
+                        str(play_folder or library_root or selected_folder)
                     )
                 )
             )
@@ -86872,6 +87421,7 @@ class TrackerApp:
                 not force_library_scan
                 and isinstance(inventory_cache, dict)
                 and inventory_cache.get("schema") == 2
+                and bool(inventory_cache.get("for_play")) == catalog_view_only
                 and inventory_cache.get("key") == inventory_key
                 and inventory_cache.get("index_signature")
                 == index_signature
@@ -86892,6 +87442,7 @@ class TrackerApp:
                     inventory_key=inventory_key,
                     index_signature=index_signature,
                     deep_scan=force_library_scan,
+                    play_folder=play_folder,
                 )
                 return
 
@@ -86934,14 +87485,17 @@ class TrackerApp:
             and self.downloader_widgets["upload_via_usb_var"].get()
         )
 
+        selected_platform = self.platform_var.get().strip() or "FXPAK Pro"
+        include_fxpak_mapping = selected_platform == "FXPAK Pro"
+        if not include_fxpak_mapping and isinstance(inventory_cache, dict):
+            inventory_results = inventory_cache.setdefault("local_only_results", {})
         catalog_playable_results: dict[str, bool] = {}
         if catalog_view_only:
-            selected_platform = self.platform_var.get().strip() or "FXPAK Pro"
             configured_mappings = self.config.get("fxpak_rom_mappings", {})
             platform_mappings = self.config.get("platform_rom_mappings", {})
             runtime_mappings = getattr(self, "fxpak_path_map", {})
             cache_scope = (
-                selected_platform,
+                platform_mapping_key(self.config, selected_platform),
                 str(self.config.get("platform_rom_library_folder", "")),
                 str(self.config.get("rom_builder_library_folder", "")),
                 len(configured_mappings) if isinstance(configured_mappings, dict) else 0,
@@ -86983,6 +87537,7 @@ class TrackerApp:
         )
         preview_signature = (
             catalog_scope,
+            selected_platform,
             int(getattr(self, "_retroachievements_scan_revision", 0)),
             type_value,
             difficulty_value,
@@ -87035,6 +87590,7 @@ class TrackerApp:
                     existing_paths=existing_paths,
                     inventory_results=inventory_results,
                     repair_fxpak_emoji_names=repair_fxpak_emoji_names,
+                    include_fxpak_mapping=include_fxpak_mapping,
                 )
                 return
             filtered = list(prepared_preview.get("filtered", ()))
@@ -87107,7 +87663,9 @@ class TrackerApp:
             ):
                 continue
 
-            display_game = dict(game)
+            display_game = dict(self._distinct_library_game(game))
+            if include_fxpak_mapping:
+                display_game = self._fxpak_identity_game(display_game)
             display_game["_downloader_catalog_index"] = catalog_index
             stable_identity = str(catalog_entry["stable_identity"])
             display_game["_downloader_row_key"] = (
@@ -87123,7 +87681,13 @@ class TrackerApp:
             # cannot incorrectly donate its check mark to another row.
             game_cache_key = str(display_game["_downloader_row_key"])
 
-            if catalog_view_only and library_root is not None:
+            if (catalog_view_only and include_fxpak_mapping
+                    and getattr(self, "_fxpak_card_inventory", None) is not None):
+                # The previous local-only preview may predate a card rescan.
+                exists = self._catalog_game_has_downloaded_rom(display_game, probe_direct_paths=False)
+                status = self._translate_ui_text("Playable" if exists else "Not downloaded")
+                found_path = ""
+            elif catalog_view_only and library_root is not None:
                 if game_cache_key and game_cache_key in inventory_results:
                     exists, _inventory_status, found_path = inventory_results[
                         game_cache_key
@@ -87136,6 +87700,7 @@ class TrackerApp:
                         existing_by_id,
                         existing_paths=existing_paths,
                         probe_filesystem=False,
+                        include_fxpak_mapping=include_fxpak_mapping,
                     )
                     if game_cache_key:
                         inventory_results[game_cache_key] = (
@@ -87143,9 +87708,7 @@ class TrackerApp:
                             str(_inventory_status),
                             str(found_path),
                         )
-                # A ROM may live outside the configured library or be mapped
-                # for the other supported platform.  Inventory lookup alone
-                # therefore cannot decide the Downloaded check mark.
+                # Include files outside the local library and paths on this console.
                 if not exists:
                     exists = self._catalog_game_has_downloaded_rom(
                         display_game,
@@ -87185,6 +87748,7 @@ class TrackerApp:
                         existing_by_id,
                         existing_paths=existing_paths,
                         probe_filesystem=False,
+                        include_fxpak_mapping=include_fxpak_mapping,
                     )
                     if game_cache_key:
                         inventory_results[game_cache_key] = (
@@ -87192,7 +87756,7 @@ class TrackerApp:
                             str(status),
                             str(found_path),
                         )
-            elif str(
+            elif include_fxpak_mapping and str(
                 display_game.get(
                     "rom_path",
                     "",
@@ -87252,11 +87816,11 @@ class TrackerApp:
                     fxpak_alias_repair = True
                     display_game["download_found_path"] = local_found_path
                     display_game["download_status"] = self._translate_ui_text(
-                        "Ready for FXPAK emoji-name repair"
+                        "Ready for FXPAK filename repair"
                     )
             display_game["download_fxpak_alias_repair"] = fxpak_alias_repair
 
-            if catalog_view_only:
+            if catalog_view_only or status == ROM_BUILDER_AMBIGUOUS:
                 pass
             elif exists:
                 if fxpak_alias_repair:
@@ -88640,6 +89204,18 @@ class TrackerApp:
             self._schedule_downloader_difficulty_overlays()
         return "break"
 
+    def _mister_transfer_ready(self, target: tuple) -> bool:
+        """A profile selection can change while a file or confirmation dialog is open."""
+        try:
+            self._check_mister_target(target)
+            return True
+        except RuntimeError as error:
+            self._show_localized_info(
+                "MiSTer", str(error), kind="warning",
+                parent=self.downloader_dialog or self.root,
+            )
+            return False
+
     def _start_filtered_hack_download(
         self,
         games_override: list[dict[str, Any]] | None = None,
@@ -88692,14 +89268,10 @@ class TrackerApp:
                 "upload_to_mister_var"
             ].get()
         )
+        mister_target = self._mister_launch_target() if upload_to_mister else None
         try:
             mister_root = (
-                normalize_mister_rom_root(
-                    self.config.get(
-                        "mister_rom_root",
-                        MISTER_DEFAULT_ROM_ROOT,
-                    )
-                )
+                normalize_mister_rom_root(mister_target[4])
                 if upload_to_mister
                 else ""
             )
@@ -88857,6 +89429,8 @@ class TrackerApp:
                         pass
                 self._resume_tracker_bridge_after_fxpak_files(paused_worker)
 
+        if upload_to_mister and not self._mister_transfer_ready(mister_target):
+            return
         if (
             upload_to_mister
             and not self.mister_session_credentials_confirmed
@@ -88940,11 +89514,13 @@ class TrackerApp:
                 + f"\n{usb_root}"
             )
         if upload_to_mister:
+            if not self._mister_transfer_ready(mister_target):
+                return
             confirmation_parts.append(
                 self._translate_ui_text(
                     "Also upload each completed ROM to the MiSTer SD card:"
                 )
-                + f"\n{mister_root}"
+                + f"\n{mister_target[0]} · {mister_target[1]}\n{mister_root}"
             )
         if any(
             bool(game.get("download_fxpak_alias_repair", False))
@@ -88952,8 +89528,8 @@ class TrackerApp:
         ):
             confirmation_parts.append(
                 self._translate_ui_text(
-                    "Existing local ROMs with emoji titles are included for "
-                    "FXPAK upload. Other existing games are skipped."
+                    "Existing local ROMs that need a different FXPAK filename "
+                    "are included. Other existing games are skipped."
                 )
             )
         else:
@@ -88971,6 +89547,8 @@ class TrackerApp:
         )
 
         if not confirmed:
+            return
+        if upload_to_mister and not self._mister_transfer_ready(mister_target):
             return
 
         self.config[
@@ -89038,6 +89616,9 @@ class TrackerApp:
                 websocket_url,
                 preferred_device,
                 mister_root,
+                mister_target,
+                self.mister_session_password if mister_target else "",
+                fxpak_selected,
             ),
             daemon=True,
         )
@@ -89107,6 +89688,9 @@ class TrackerApp:
         websocket_url: str,
         preferred_device: str,
         mister_root: str = "",
+        mister_target: tuple | None = None,
+        mister_password: str = "",
+        include_fxpak_mapping: bool = True,
     ) -> None:
         results: list[dict[str, str]] = []
         built_paths: dict[str, str] = {}
@@ -89122,27 +89706,20 @@ class TrackerApp:
 
         try:
             if mister_root:
-                host = normalize_mister_host(
-                    self.config.get("mister_host", "MiSTer")
-                )
-                user = str(
-                    self.config.get("mister_ssh_user", "root")
-                ).strip() or "root"
-                try:
-                    port = int(self.config.get("mister_ssh_port", 22))
-                except (TypeError, ValueError):
-                    port = 22
+                self._check_mister_target(mister_target)
+                host, port, user = mister_target[1:4]
                 try:
                     mister_client = self._open_mister_ssh_client(
                         host,
                         user,
                         port,
-                        self.mister_session_password,
+                        mister_password,
                         timeout=15,
                     )
                     self._verified_mister_peer(mister_client)
+                    self._check_mister_target(mister_target, client=mister_client)
                     mister_sftp = mister_client.open_sftp()
-                    self._mister_sftp_makedirs(mister_sftp, mister_root)
+                    mister_sftp.get_channel().settimeout(15)
                 except Exception as error:
                     mister_connection_error = str(error)
                     if mister_sftp is not None:
@@ -89155,6 +89732,7 @@ class TrackerApp:
                         mister_client.close()
                         mister_client = None
 
+            card_folder = self._fxpak_mounted_rom_folder(sd_root) if sd_root else None
             base_rom = base_rom_path.read_bytes()
             cache_root = (
                 library_root
@@ -89180,13 +89758,7 @@ class TrackerApp:
                     library_root
                 )
             )
-            existing_path_keys = frozenset(
-                os.path.normcase(
-                    os.path.abspath(os.path.expanduser(str(path)))
-                )
-                for path in existing_by_name.values()
-                if str(path).strip()
-            )
+            existing_path_keys = rom_builder_inventory_paths(existing_by_name)
             existing_by_id = (
                 rom_builder_load_existing_index(
                     library_root,
@@ -89214,6 +89786,9 @@ class TrackerApp:
                 if self.downloader_cancel_event.is_set():
                     raise RomBuilderCancelled()
 
+                game = self._distinct_library_game(game)
+                if sd_root is not None or usb_root:
+                    game = self._fxpak_identity_game(game)
                 title = str(
                     game.get(
                         "title",
@@ -89236,21 +89811,24 @@ class TrackerApp:
                         library_root,
                         existing_by_name,
                         existing_by_id,
+                        include_fxpak_mapping=include_fxpak_mapping and not mister_root,
                     )
                 )
 
-                if exists:
-                    (
-                        local_exists,
-                        _local_status,
-                        local_existing_path,
-                    ) = rom_builder_existing_game(
+                local_exists, local_status, local_existing_path = exists, existing_status, existing_path
+                if exists and include_fxpak_mapping and not mister_root and str(game.get("rom_path", "")).strip():
+                    local_exists, local_status, local_existing_path = rom_builder_existing_game(
                         game,
                         library_root,
                         existing_by_name,
                         existing_by_id,
                         include_fxpak_mapping=False,
                     )
+                if local_status == ROM_BUILDER_AMBIGUOUS:
+                    results.append(dict(status="failed", title=title, smwc_id=smwc_id, message=local_status))
+                    self._post_downloader_progress(current, total, f"{title} — {local_status}")
+                    continue
+                if exists:
                     usb_upload_status = ""
                     usb_upload_error = ""
                     sd_copy_status = ""
@@ -89270,6 +89848,7 @@ class TrackerApp:
                                 )
                             )
                             sd_output_path = str(copied_path)
+                            fxpak_path = str(card_folder / copied_path.relative_to(sd_root).as_posix())
                         except Exception as error:
                             sd_copy_status = "failed"
                             sd_copy_error = str(error)
@@ -89312,7 +89891,7 @@ class TrackerApp:
                                     game
                                 ).as_posix()
                             )
-                            fxpak_path = self._normalize_fxpak_sd_path(
+                            usb_fxpak_path = self._normalize_fxpak_sd_path(
                                 usb_root.rstrip("/")
                                 + "/"
                                 + relative_rom_path
@@ -89321,14 +89900,14 @@ class TrackerApp:
                                 self._upload_catalog_rom_to_fxpak_usb(
                                     usb_ws,
                                     Path(local_existing_path),
-                                    fxpak_path,
+                                    usb_fxpak_path,
                                     game,
                                 )
                             )
+                            fxpak_path = usb_fxpak_path
                         except Exception as error:
                             usb_upload_status = "failed"
                             usb_upload_error = str(error)
-                            fxpak_path = ""
                             if usb_ws is not None:
                                 try:
                                     usb_ws.close()
@@ -89360,6 +89939,7 @@ class TrackerApp:
                                     raise RuntimeError(
                                         "The MiSTer SD-card connection is not ready."
                                     )
+                                self._check_mister_target(mister_target)
                                 (
                                     mister_upload_path,
                                     mister_upload_status,
@@ -89547,16 +90127,17 @@ class TrackerApp:
                                 output_path
                             )
 
-                            title_key = (
-                                rom_builder_normalized_name(
-                                    output_path.stem
-                                )
-                            )
+                            # This worker already holds the finished local ROM.
+                            # Prepare fingerprints once, before any card copy.
+                            preindex(patched_rom)
+                            try:
+                                from smw_music_credits import cache_credits
+                                cache_credits(patched_rom, zip_path)
+                            except (OSError, ValueError, zipfile.BadZipFile, RuntimeError):
+                                # Optional music credits cannot invalidate a completed build.
+                                pass
 
-                            if title_key:
-                                existing_by_name[
-                                    title_key
-                                ] = output_path
+                            existing_by_name.setdefault(rom_builder_exact_filename_key(output_path.stem), set()).add(output_path)
 
                             if smwc_id:
                                 existing_by_id[
@@ -89595,22 +90176,7 @@ class TrackerApp:
                                         game,
                                     )
                                     sd_output_path = str(copied_path)
-                                    relative_sd_path = copied_path.relative_to(
-                                        sd_root
-                                    ).as_posix()
-                                    virtual_root = self._normalize_fxpak_sd_path(
-                                        str(
-                                            self.config.get(
-                                                "fxpak_sd_root",
-                                                "/All_Hacks",
-                                            )
-                                        )
-                                    )
-                                    fxpak_path = self._normalize_fxpak_sd_path(
-                                        virtual_root.rstrip("/")
-                                        + "/"
-                                        + relative_sd_path
-                                    )
+                                    fxpak_path = str(card_folder / copied_path.relative_to(sd_root).as_posix())
                                 except Exception as error:
                                     sd_copy_status = "failed"
                                     sd_copy_error = str(error)
@@ -89703,6 +90269,7 @@ class TrackerApp:
                                             "The MiSTer SD-card connection "
                                             "is not ready."
                                         )
+                                    self._check_mister_target(mister_target)
                                     (
                                         mister_upload_path,
                                         mister_upload_status,
@@ -89754,11 +90321,7 @@ class TrackerApp:
                             break
 
                         except FileExistsError:
-                            existing_by_name[
-                                rom_builder_normalized_name(
-                                    output_path.stem
-                                )
-                            ] = output_path
+                            existing_by_name.setdefault(rom_builder_exact_filename_key(output_path.stem), set()).add(output_path)
                             results.append(
                                 {
                                     "status": "already_exists",
@@ -89863,6 +90426,7 @@ class TrackerApp:
                 sd_root,
                 usb_root,
                 mister_root,
+                mister_target,
             ),
         )
 
@@ -89876,7 +90440,17 @@ class TrackerApp:
         sd_root: Path | None,
         usb_root: str,
         mister_root: str = "",
+        mister_target: tuple | None = None,
     ) -> None:
+        if mister_target:
+            uploaded = {
+                self._catalog_mapping_key(item): item["mister_upload_path"]
+                for item in results
+                if item.get("mister_upload_status") in {"uploaded", "already_on_mister"}
+                and item.get("mister_upload_path")
+            }
+            if uploaded:
+                self._remember_mister_catalog_paths(mister_target, uploaded)
         if not self.downloader_widgets:
             return
 
@@ -89899,6 +90473,8 @@ class TrackerApp:
             if str(result.get("smwc_id", "")).strip()
             and str(result.get("fxpak_path", "")).strip()
         }
+        if sd_paths_by_id:
+            self._remember_ambiguous_fxpak_names()
         saved_mappings = self.config.get(
             "fxpak_rom_mappings",
             {},
@@ -89932,11 +90508,7 @@ class TrackerApp:
             if smwc_id in sd_paths_by_id:
                 fxpak_path = sd_paths_by_id[smwc_id]
                 game["rom_path"] = fxpak_path
-                mapping_key = str(
-                    game.get("mapping_key", "")
-                ).casefold().strip()
-                if not mapping_key:
-                    mapping_key = self._catalog_mapping_key(game).casefold()
+                mapping_key = self._catalog_mapping_key(game).casefold()
                 saved_mappings[mapping_key] = fxpak_path
                 runtime_mappings[mapping_key] = fxpak_path
                 mappings_changed = True
@@ -89956,7 +90528,9 @@ class TrackerApp:
                     )
 
         if mappings_changed:
+            self._update_fxpak_card_inventory(sd_paths_by_id.values())
             self.fxpak_path_map = runtime_mappings
+            self._fxpak_name_index = None
             self.config[
                 "fxpak_rom_mappings"
             ] = saved_mappings
@@ -90211,53 +90785,8 @@ class TrackerApp:
         subtitle: str = "",
     ) -> tk.Frame:
         """Build the compact responsive heading shared by modern pages."""
-        palette = self._library_palette()
-        panel = tk.Frame(
-            parent,
-            bg=palette["panel"],
-            padx=self._ui_px(28),
-            pady=self._ui_px(18),
-            highlightbackground=palette["border"],
-            highlightthickness=1,
-        )
-        panel.pack(fill="x")
-        tk.Label(
-            panel,
-            text=self._translate_ui_text(kicker).upper(),
-            font=("Segoe UI", 9, "bold"),
-            fg=STREAM_DESK["yellow"],
-            bg=palette["panel"],
-            anchor="w",
-        ).pack(fill="x")
-        title_label = tk.Label(
-            panel,
-            text=self._translate_ui_text(title),
-            font=("Segoe UI", 23, "bold"),
-            fg=palette["text"],
-            bg=palette["panel"],
-            anchor="w",
-            justify="left",
-        )
-        title_label.pack(fill="x", pady=(self._ui_px(3), 0))
-        self._wrap_to_label_width(title_label)
-        if subtitle:
-            subtitle_label = tk.Label(
-                panel,
-                text=self._translate_ui_text(subtitle),
-                font=("Segoe UI", 10),
-                fg=palette["muted"],
-                bg=palette["panel"],
-                anchor="w",
-                justify="left",
-            )
-            subtitle_label.pack(fill="x", pady=(self._ui_px(5), 0))
-            self._wrap_to_label_width(subtitle_label)
-        tk.Frame(
-            panel,
-            bg=STREAM_DESK["green"],
-            height=self._ui_px(3),
-        ).pack(fill="x", pady=(self._ui_px(14), 0))
-        return panel
+        from smw_star_shell import heading
+        return heading(self, parent, STREAM_DESK, kicker=kicker, title=title, subtitle=subtitle)
 
     @staticmethod
     def _title_without_leading_article(title: object) -> str:
@@ -90372,14 +90901,7 @@ class TrackerApp:
             return False
 
         if not self._filter_value_is_any(type_value):
-            game_types = {
-                token.strip().casefold()
-                for token in str(
-                    game.get("hack_type", "")
-                ).split(",")
-                if token.strip()
-            }
-            if type_value.casefold() not in game_types:
+            if type_value.casefold() not in catalog_hack_types(game):
                 return False
 
         if (
@@ -90690,66 +91212,8 @@ class TrackerApp:
             center_x = 0
             center_y = 0
 
-        if sys.platform == "win32":
-            try:
-                class Point(ctypes.Structure):
-                    _fields_ = [
-                        ("x", ctypes.c_long),
-                        ("y", ctypes.c_long),
-                    ]
-
-                class Rect(ctypes.Structure):
-                    _fields_ = [
-                        ("left", ctypes.c_long),
-                        ("top", ctypes.c_long),
-                        ("right", ctypes.c_long),
-                        ("bottom", ctypes.c_long),
-                    ]
-
-                class MonitorInfo(ctypes.Structure):
-                    _fields_ = [
-                        ("cbSize", ctypes.c_ulong),
-                        ("rcMonitor", Rect),
-                        ("rcWork", Rect),
-                        ("dwFlags", ctypes.c_ulong),
-                    ]
-
-                user32 = ctypes.windll.user32
-                monitor_from_point = user32.MonitorFromPoint
-                monitor_from_point.argtypes = [Point, ctypes.c_ulong]
-                monitor_from_point.restype = ctypes.c_void_p
-                get_monitor_info = user32.GetMonitorInfoW
-                get_monitor_info.argtypes = [
-                    ctypes.c_void_p,
-                    ctypes.POINTER(MonitorInfo),
-                ]
-                get_monitor_info.restype = ctypes.c_int
-                monitor = monitor_from_point(
-                    Point(center_x, center_y),
-                    2,
-                )
-                info = MonitorInfo()
-                info.cbSize = ctypes.sizeof(MonitorInfo)
-                if monitor and get_monitor_info(
-                    monitor,
-                    ctypes.byref(info),
-                ):
-                    return (
-                        int(info.rcWork.left),
-                        int(info.rcWork.top),
-                        int(info.rcWork.right),
-                        int(info.rcWork.bottom),
-                    )
-            except (AttributeError, OSError, ValueError):
-                pass
-
         try:
-            return (
-                0,
-                0,
-                int(widget.winfo_screenwidth()),
-                int(widget.winfo_screenheight()),
-            )
+            return star_menu.work_area(widget, center_x, center_y)
         except tk.TclError:
             return (0, 0, 1920, 1080)
 
@@ -91517,12 +91981,214 @@ class TrackerApp:
         self._launch_catalog_game(game)
         return "break" if event is not None else None
 
+    @staticmethod
+    def _mister_catalog_rom_path(value: object) -> bool:
+        path = str(value or "").strip().replace("\\", "/")
+        return bool(
+            re.fullmatch(r"/media/(?:fat|usb[0-3])/games/SNES/.+\.(?:sfc|smc|fig|bin)", path, re.I)
+            and path.isprintable() and ".." not in PurePosixPath(path).parts
+        )
+
+    def _mister_name_owners(self, catalog=None):
+        """Index by stem, since MiSTer strips both folders and extensions for SRAM."""
+        if catalog is None:
+            catalog = getattr(self, "hack_catalog", None) or ()
+        imported = getattr(self, "non_smw_rom_library", None) or ()
+        config = getattr(self, "config", {})
+        mappings = config.get("platform_rom_mappings")
+        saved = platform_mapping(config, mappings, "MiSTer") if isinstance(mappings, dict) else {}
+        saved = saved or None
+        conflicts = config.get("mister_ambiguous_sram_stems")
+        blocked = (conflicts.get(platform_mapping_key(config, "MiSTer"))
+                   if isinstance(conflicts, dict) and conflicts else None)
+        cache = getattr(self, "_mister_name_index", None)
+        counts = (len(catalog), len(imported), len(saved or {}))
+        if (cache and cache[0] is catalog and cache[1] is imported
+                and cache[2] is saved and cache[3] == counts and cache[5] is blocked):
+            return cache[4]
+        names, assigned = {}, {}
+        for group in (catalog, imported):
+            for entry in group:
+                if not isinstance(entry, dict) or not entry.get("title"):
+                    continue
+                key = self._catalog_mapping_key(entry)
+                stem = mister_safe_rom_filename(entry)[:-4].casefold()
+                names.setdefault(stem, set()).add(key)
+                for candidate in (entry.get("rom_path"), entry.get("path")):
+                    if candidate and self._mister_catalog_rom_path(candidate):
+                        name = PurePosixPath(str(candidate).replace("\\", "/")).stem.casefold()
+                        assigned.setdefault(name, set()).add(key)
+        for key, value in (saved or {}).items():
+            if self._mister_catalog_rom_path(value):
+                name = PurePosixPath(str(value).replace("\\", "/")).stem.casefold()
+                assigned.setdefault(name, set()).add(key)
+        if isinstance(blocked, list):
+            for stem in blocked:
+                assigned.setdefault(str(stem), set()).add("unknown")
+        index = names, assigned
+        self._mister_name_index = (catalog, imported, saved, counts, index, blocked)
+        return index
+
+    def _keep_distinct_mister_mappings(self, saved: dict[str, str]) -> None:
+        """A partial repair cannot prove who owns a previously shared cartridge."""
+        _, assigned = self._mister_name_owners()
+        blocked = {stem for stem, owners in assigned.items() if len(owners) > 1 or "unknown" in owners}
+        owners = {}
+        for key, path in saved.items():
+            if self._mister_catalog_rom_path(path):
+                stem = PurePosixPath(str(path).replace("\\", "/")).stem.casefold()
+                if owners.setdefault(stem, key) != key:
+                    blocked.add(stem)
+        if not blocked:
+            return
+
+        # Keep the physical ROM and SRAM untouched. Remove only unsafe hints
+        # from this console so tracking, Play and save import agree on the ID.
+        conflicts = self.config.get("mister_ambiguous_sram_stems")
+        conflicts = dict(conflicts) if isinstance(conflicts, dict) else {}
+        conflicts[platform_mapping_key(self.config, "MiSTer")] = sorted(blocked)
+        self.config["mister_ambiguous_sram_stems"] = conflicts
+        for key, path in list(saved.items()):
+            if self._mister_catalog_rom_path(path) and PurePosixPath(str(path).replace("\\", "/")).stem.casefold() in blocked:
+                del saved[key]
+
+    def _mister_rom_filename(self, game, suffix=".sfc", *, catalog=None) -> str:
+        """Honor one known legacy owner. Never guess the owner of a shared basename."""
+        filename = mister_safe_rom_filename(game, suffix)
+        stem = filename[:-4].casefold()
+        names, assigned = self._mister_name_owners(catalog)
+        key = self._catalog_mapping_key(game)
+        owners = assigned.get(stem) or names.get(stem)
+        if not owners or owners == {key}:
+            return filename
+        distinct = mister_distinct_rom_stem(game)
+        return distinct + filename[-4:]
+
+    def _mister_path_belongs_to_game(self, game, path, *, catalog=None) -> bool:
+        stem = PurePosixPath(str(path).replace("\\", "/")).stem.casefold()
+        names, assigned = self._mister_name_owners(catalog)
+        owners = assigned.get(stem) or names.get(stem)
+        return not owners or owners == {self._catalog_mapping_key(game)}
+
+    def _distinct_library_game(self, game):
+        """Use a tagged local filename if the bare stem cannot identify this game."""
+        names, _assigned = self._mister_name_owners()
+        owners = names.get(mister_safe_rom_filename(game)[:-4].casefold())
+        if owners and owners != {self._catalog_mapping_key(game)}:
+            return dict(game, _distinct_rom_stem=mister_distinct_rom_stem(game))
+        return game
+
+    def _remember_mister_catalog_paths(self, target: tuple, paths: dict[str, str]) -> None:
+        """Merge one completed scan or transfer on the UI thread, only for its console."""
+        if not paths or target != self._mister_launch_target():
+            return
+        mappings = self.config.get("platform_rom_mappings", {})
+        mappings = dict(mappings) if isinstance(mappings, dict) else {}
+        previous = platform_mapping(self.config, mappings, "MiSTer")
+        saved = dict(previous)
+        # A direct catalog path can outlive its mapping. Remember negative results
+        # too, scoped to the selected console, until a new scan or upload succeeds.
+        missing = getattr(self, "_mister_missing_paths", set())
+        for key, path in paths.items():
+            if self._mister_catalog_rom_path(path):
+                saved[key] = path
+                missing.discard((target, key))
+            elif not path:
+                missing.add((target, key))
+                if self._mister_catalog_rom_path(saved.get(key)):
+                    saved.pop(key)
+        self._mister_missing_paths = missing
+        self._catalog_playable_filter_cache = None
+        if saved == previous:
+            return
+        self._keep_distinct_mister_mappings(saved)
+        mappings[platform_mapping_key(self.config, "MiSTer")] = saved
+        self.config["platform_rom_mappings"] = mappings
+        if getattr(self, "worker", None):
+            self.worker.config["platform_rom_mappings"] = dict(mappings)
+        try:
+            save_config(self.config)
+        except OSError as error:
+            append_error_log("Saving MiSTer ROM inventory", str(error))
+
+    def _scan_mister_catalog_paths(
+        self, target: tuple, catalog: list[dict[str, Any]], password: str,
+    ) -> dict[str, str]:
+        """Read each tracker folder once, regardless of the number of catalog rows."""
+        self._check_mister_target(target)
+        host, port, user = target[1:4]
+        client = self._open_mister_ssh_client(
+            host, user, port, password, timeout=4, remember_host=False,
+        )
+        directories: dict[str, dict[str, list[str]]] = {}
+        with _mister_transfer(client):
+            self._verified_mister_peer(client)
+            self._check_mister_target(target, client=client)
+            sftp = client.open_sftp()
+            try:
+                sftp.get_channel().settimeout(6)
+                active_storage = mister_storage_root(sftp)
+                roots = mister_rom_search_roots(normalize_mister_rom_root(target[4]), active_storage)
+                for root in roots:
+                    files = directories[root] = {}
+                    try:
+                        entries = sftp.listdir_attr(root)
+                    except FileNotFoundError:
+                        continue
+                    for entry in entries:
+                        name = entry.filename
+                        stem, _, ext = name.rpartition(".")
+                        if (not stem or ext.casefold() not in {"sfc", "smc", "bin", "fig"}
+                                or "/" in name or "\\" in name or not name.isprintable()
+                                or not stat.S_ISREG(entry.st_mode or 0) or not entry.st_size):
+                            continue
+                        files.setdefault(stem.casefold(), []).append(root + "/" + name)
+            finally:
+                sftp.close()
+        self._check_mister_target(target)
+        mappings = self.config.get("platform_rom_mappings", {})
+        saved = platform_mapping(self.config, mappings, "MiSTer") if isinstance(mappings, dict) else {}
+        found = {}
+        for game in catalog:
+            if not str(game.get("title") or "").strip():
+                continue
+            key = self._catalog_mapping_key(game)
+            # Honour a specific game variant when the selected console has it.
+            for candidate in (game.get("rom_path"), game.get("path"), saved.get(key)):
+                if not self._mister_catalog_rom_path(candidate):
+                    continue
+                path = PurePosixPath(str(candidate).strip().replace("\\", "/"))
+                folder = str(path.parent)
+                inactive_usb = str(path).startswith("/media/usb") and not str(path).startswith(active_storage + "/")
+                if inactive_usb or not self._mister_path_belongs_to_game(game, path, catalog=catalog):
+                    found[key] = ""
+                    continue
+                if folder not in directories:
+                    continue
+                matches = directories[folder].get(path.stem.casefold(), ())
+                exact = [item for item in matches if item.casefold() == str(path).casefold()]
+                if len(exact) == 1:
+                    found[key] = exact[0]
+                    break
+                found[key] = ""  # A successful listing disproved this old hint.
+            if found.get(key):
+                continue
+            stem = self._mister_rom_filename(game, catalog=catalog)[:-4].casefold()
+            for files in directories.values():
+                matches = files.get(stem, ())
+                if matches:
+                    if len(matches) == 1:
+                        found[key] = matches[0]
+                    break
+        return found
+
     def _catalog_game_has_downloaded_rom(
         self,
         game: dict[str, Any],
         platform: str | None = None,
         *,
         probe_direct_paths: bool = True,
+        mister_paths: dict[str, str] | None = None,
     ) -> bool:
         """Return whether a catalog game has a known launchable ROM."""
         selected_platform = (
@@ -91531,10 +92197,37 @@ class TrackerApp:
             or "FXPAK Pro"
         )
 
-        # Remote FXPAK paths do not require a Windows filesystem probe.
+        # A remote path belongs to its console. Never let an FXPAK-only game
+        # enter a MiSTer random selection, or vice versa.
+        missing_on_card = False
         direct_path = str(game.get("rom_path", "")).strip()
-        if direct_path.startswith("/"):
-            return True
+        mapping_key = self._catalog_mapping_key(game)
+        all_mappings = self.config.get("platform_rom_mappings", {})
+        active_mappings = (platform_mapping(self.config, all_mappings, selected_platform)
+                           if isinstance(all_mappings, dict) else {})
+        mapped_text = str(active_mappings.get(mapping_key, "")).strip()
+        if selected_platform == "MiSTer":
+            if mister_paths is not None and mapping_key in mister_paths:
+                if mister_paths[mapping_key]:
+                    return True
+            else:
+                missing = getattr(self, "_mister_missing_paths", None)
+                if not missing or (self._mister_launch_target(), mapping_key) not in missing:
+                    for value in (direct_path, game.get("path"), mapped_text):
+                        if self._mister_catalog_rom_path(value) and self._mister_path_belongs_to_game(game, value):
+                            return True
+        elif selected_platform == "FXPAK Pro":
+            identity = self._fxpak_identity_game(game)
+            missing_on_card = self._fxpak_missing_from_scan(identity)
+            if missing_on_card:
+                # Only the alias-repair launcher can supply a missing hack
+                # from the PC. Normal Play requires a file on the card.
+                if not rom_builder_fxpak_title_requires_alias(identity):
+                    return False
+            elif identity["rom_path"]:
+                return True
+            if direct_path.startswith("/"):
+                direct_path = ""
 
         # Most downloaded games live under the configured ROM library.  Use
         # its shared inventory first so opening or filtering a 2,700+ row
@@ -91582,35 +92275,30 @@ class TrackerApp:
             direct_file_cache[cache_key] = (now, bool(exists))
             return bool(exists)
 
-        for field_name in ("local_rom_path", "rom_path"):
-            path_text = str(game.get(field_name, "")).strip()
-            if (
-                path_text
-                and not path_text.startswith("/")
-                and not probe_direct_paths
-            ):
+        for path_text in (str(game.get("local_rom_path", "")).strip(), direct_path, mapped_text):
+            if not path_text or (path_text.startswith("/") and (
+                    os.name == "nt" or path_text.startswith("/media/") or not probe_direct_paths)):
+                continue
+            if not probe_direct_paths:
+                # A stored path inside the scanned folder can outlive its ROM.
+                # Keep external mappings without probing each one during paint.
+                inventory = getattr(self, "_downloader_library_inventory_cache", None)
+                if (
+                    isinstance(inventory, dict)
+                    and inventory.get("scanned_at") is not None
+                    and time.monotonic() - inventory["scanned_at"] < 300.0
+                    and path_text.lower().endswith(LOCAL_PLAY_ROM_SUFFIXES if inventory.get("for_play") else (".sfc", ".smc"))
+                ):
+                    key = os.path.normcase(os.path.abspath(os.path.expanduser(path_text)))
+                    if (Path(key).is_relative_to(inventory["key"])
+                            and key not in inventory["paths"]):
+                        continue
                 return True
-            if probe_direct_paths and direct_file_exists(path_text):
+            if direct_file_exists(path_text):
                 return True
 
-        # Downloaded status is platform-independent.  Check every emulator's
-        # saved mapping rather than only the platform currently selected.
-        all_mappings = self.config.get(
-            "platform_rom_mappings",
-            {},
-        )
-        mapping_key = self._catalog_mapping_key(game)
-        if isinstance(all_mappings, dict):
-            for platform_mappings in all_mappings.values():
-                if not isinstance(platform_mappings, dict):
-                    continue
-                mapped_text = str(
-                    platform_mappings.get(mapping_key, "")
-                ).strip()
-                if mapped_text and not probe_direct_paths:
-                    return True
-                if probe_direct_paths and direct_file_exists(mapped_text):
-                    return True
+        if selected_platform != "FXPAK Pro" or missing_on_card or identity.get("_fxpak_rom_stem"):
+            return False
 
         # FXPAK paths are remote POSIX-style paths. A local Windows filename
         # is not considered launchable unless it has also been copied/mapped
@@ -91678,10 +92366,15 @@ class TrackerApp:
         self,
         game: dict[str, Any],
     ) -> bool:
-        """Recognize a saved readable FXPAK filename for an emoji title."""
+        """Recognize a saved, unambiguous card name before scheduling a repair."""
+        game = self._fxpak_identity_game(game)
+        if self._fxpak_missing_from_scan(game):
+            return False
         expected_filename = rom_builder_fxpak_relative_rom_path(
             game
         ).name.casefold()
+        if game.get("_fxpak_rom_stem"):
+            return PurePosixPath(game["rom_path"]).name.casefold() == expected_filename
         mapping_keys = {
             str(game.get("mapping_key", "")).casefold().strip(),
             self._catalog_mapping_key(game).casefold().strip(),
@@ -91751,16 +92444,9 @@ class TrackerApp:
                 and shared_cache.get("key") == library_key
             ):
                 return False
-            cache = {
-                "key": library_key,
-                "root": str(shared_cache.get("root", library_text)),
-                "created": now,
-                "by_name": shared_cache.get("by_name", {}),
-                "by_id": shared_cache.get("by_id", {}),
-                "paths": shared_cache.get("paths", frozenset()),
-                "results": shared_cache.setdefault("results", {}),
-            }
-            self._catalog_local_rom_inventory_cache = cache
+            # Preview entries may come from an index that hasn't been
+            # checked against disk. Keep them out of Random Hack's cache.
+            cache = shared_cache
             cache_matches = True
         if not cache_matches:
             try:
@@ -91772,9 +92458,6 @@ class TrackerApp:
             if not library_root.is_dir():
                 return False
 
-            resolved_key = os.path.normcase(
-                os.path.abspath(str(library_root.resolve(strict=False)))
-            )
             shared_cache = getattr(
                 self,
                 "_downloader_library_inventory_cache",
@@ -91782,45 +92465,37 @@ class TrackerApp:
             )
             shared_matches = (
                 isinstance(shared_cache, dict)
-                and shared_cache.get("key")
-                == resolved_key
+                and shared_cache.get("for_play")
+                and shared_cache.get("key") == library_key
+                and shared_cache.get("scanned_at") is not None
+                and now - shared_cache["scanned_at"] < 300.0
             )
             if shared_matches:
                 shared_by_name = shared_cache.get("by_name", {})
                 shared_by_id = shared_cache.get("by_id", {})
                 shared_paths = shared_cache.get("paths")
                 if not isinstance(shared_paths, (set, frozenset)):
-                    shared_paths = frozenset(
+                    shared_paths = rom_builder_inventory_paths(shared_by_name) | frozenset(
                         os.path.normcase(
                             os.path.abspath(os.path.expanduser(str(path)))
                         )
-                        for path in (
-                            *shared_by_name.values(),
-                            *shared_by_id.values(),
-                        )
+                        for path in shared_by_id.values()
                         if str(path).strip()
                     )
                 cache = {
                     "key": library_key,
                     "root": str(library_root),
-                    "created": now,
+                    "created": shared_cache["scanned_at"],
                     "by_name": shared_by_name,
                     "by_id": shared_by_id,
                     "paths": shared_paths,
-                    "results": {},
                 }
             else:
                 try:
                     scanned_by_name = rom_builder_scan_existing_roms(
-                        library_root
+                        Path(library_text).expanduser().absolute(), suffixes=LOCAL_PLAY_ROM_SUFFIXES,
                     )
-                    scanned_paths = frozenset(
-                        os.path.normcase(
-                            os.path.abspath(os.path.expanduser(str(path)))
-                        )
-                        for path in scanned_by_name.values()
-                        if str(path).strip()
-                    )
+                    scanned_paths = rom_builder_inventory_paths(scanned_by_name)
                     scanned_by_id = rom_builder_load_existing_index(
                         library_root,
                         existing_paths=scanned_paths,
@@ -91840,11 +92515,13 @@ class TrackerApp:
                                 if str(path).strip()
                             ))
                         ),
-                        "results": {},
                     }
                 except OSError:
                     return False
-            self._catalog_local_rom_inventory_cache = cache
+            # Game Library also scans on a background thread. A completed
+            # refresh takes precedence over its older, still pending walk.
+            if shared_cache is getattr(self, "_downloader_library_inventory_cache", None):
+                self._catalog_local_rom_inventory_cache = cache
         else:
             library_root = Path(str(cache.get("root", library_text)))
 
@@ -91858,11 +92535,12 @@ class TrackerApp:
             .strip()
             .casefold()
         )
-        cached_results = cache.setdefault("results", {})
+        # Downloader row results contain tuples. Store local booleans separately.
+        cached_results = cache.setdefault("local_matches", {})
         if result_key and result_key in cached_results:
             return bool(cached_results[result_key])
 
-        probe_game = dict(game)
+        probe_game = dict(self._distinct_library_game(game))
         # A remote FXPAK path is handled separately above; do not let the
         # general library helper mistake it for a local file.
         probe_game["rom_path"] = ""
@@ -92004,8 +92682,16 @@ class TrackerApp:
 
         tr = self._translate_ui_text
         ordered_indexes = list(range(len(mode_definitions)))
-        selected_definition_index = ordered_indexes[0]
+        # A theme change rebuilds the page. Keep the preview and Start Mode
+        # pointing at the same choice without launching or saving a game.
+        previous_key = getattr(self, "_game_mode_preview_key", None)
+        selected_definition_index = next(
+            (i for i in ordered_indexes if mode_definitions[i][7] == previous_key),
+            ordered_indexes[0],
+        )
 
+        MenuBanner(page, self, bundled_resource_path(), STREAM_DESK,
+                   "game_modes", "Eight ways to play your hacks")
         layout = tk.Frame(page, bg=STREAM_DESK["window"], bd=0)
         layout.pack(fill="both", expand=True)
         layout.columnconfigure(0, weight=0, minsize=self._ui_px(290))
@@ -92042,16 +92728,6 @@ class TrackerApp:
         symbol_var = tk.StringVar(master=page)
         stat_value_vars = [tk.StringVar(master=page) for _ in range(4)]
 
-        eyebrow = tk.Label(
-            detail,
-            textvariable=counter_var,
-            font=("Segoe UI", 10, "bold"),
-            fg=STREAM_DESK["yellow"],
-            bg=STREAM_DESK["window"],
-            anchor="w",
-        )
-        eyebrow.grid(row=0, column=0, sticky="ew", pady=(0, self._ui_px(9)))
-
         hero = tk.Frame(
             detail,
             bg=STREAM_DESK["surface"],
@@ -92068,6 +92744,11 @@ class TrackerApp:
 
         hero_copy = tk.Frame(hero, bg=STREAM_DESK["surface"], bd=0)
         hero_copy.grid(row=0, column=0, sticky="ew", padx=(0, self._ui_px(30)))
+        eyebrow = tk.Label(
+            hero_copy, textvariable=counter_var, font=("Segoe UI", 10, "bold"),
+            fg=STREAM_DESK["green"], bg=STREAM_DESK["surface"], anchor="w",
+        )
+        eyebrow.pack(fill="x", anchor="w", pady=(0, self._ui_px(9)))
         hero_title_label = tk.Label(
             hero_copy,
             textvariable=title_var,
@@ -92163,12 +92844,16 @@ class TrackerApp:
         for column, (label_text, variable) in enumerate(
             zip(stat_labels, stat_value_vars)
         ):
-            stat_cards.append(
-                self._stream_desk_stat(stats, column, tr(label_text), variable)
-            )
+            card = self._stream_desk_stat(stats, column, tr(label_text), variable)
+            card.configure(bg=STREAM_DESK["surface_alt"])
+            for label in card.winfo_children():
+                label.configure(bg=STREAM_DESK["surface_alt"], justify="left")
+                self._wrap_to_label_width(label)
+            stat_cards.append(card)
 
         mode_buttons: list[tk.Button] = []
         mode_button_rows: list[tk.Frame] = []
+        mode_indicators: list[tk.Frame] = []
         mode_icon_canvases: list[tk.Canvas] = []
 
         def draw_symbol(accent: str) -> None:
@@ -92179,7 +92864,9 @@ class TrackerApp:
                     int(float(symbol_canvas.cget("width"))),
                 )
                 if symbol_var.get() in GAME_MODE_ICON_IMAGE_FILES:
-                    asset_inset = max(self._ui_px(7), round(size * 0.055))
+                    from smw_star_shell import mode_emblem
+                    mode_emblem(symbol_canvas, size, STREAM_DESK)
+                    asset_inset = max(self._ui_px(7), round(size * .17))
                     self._draw_stream_desk_icon(
                         symbol_canvas,
                         symbol_var.get(),
@@ -92239,31 +92926,45 @@ class TrackerApp:
                     if selected
                     else STREAM_DESK["surface_deep"]
                 )
-                mode_button_rows[button_position].configure(bg=row_background)
+                mode_button_rows[button_position].configure(
+                    bg=row_background,
+                    highlightbackground=STREAM_DESK["border_strong"] if selected else row_background,
+                )
+                mode_indicators[button_position].configure(
+                    bg=STREAM_DESK["green"] if selected else row_background,
+                )
                 mode_icon_canvases[button_position].configure(bg=row_background)
                 button.configure(
                     bg=row_background,
                     fg=(STREAM_DESK["text_strong"] if selected else STREAM_DESK["muted"]),
-                    activebackground=STREAM_DESK["selected"],
+                    activebackground=STREAM_DESK["selected"] if selected else STREAM_DESK["surface_alt"],
                     activeforeground=STREAM_DESK["text_strong"],
+                    highlightbackground=row_background,
+                    highlightcolor=STREAM_DESK["purple"],
                 )
                 icon_canvas = mode_icon_canvases[button_position]
-                icon_canvas.delete("all")
                 icon_key = str(mode_definitions[definition_index][6])
                 accent = str(mode_definitions[definition_index][4])
                 canvas_size = max(
                     self._ui_px(24),
                     int(float(icon_canvas.cget("width"))),
                 )
+                # Redrawing the menu on a click shouldn't reopen eight PNGs.
+                icon_color = accent if selected else STREAM_DESK["muted_dim"]
+                icon_state = (icon_key, canvas_size, icon_color)
+                if getattr(icon_canvas, "_icon_state", None) == icon_state:
+                    continue
+                icon_canvas.delete("all")
                 icon_inset = max(self._ui_px(3), round(canvas_size * 0.10))
                 self._draw_stream_desk_icon(
                     icon_canvas,
                     icon_key,
-                    accent if selected else STREAM_DESK["muted_dim"],
+                    icon_color,
                     size=canvas_size - (icon_inset * 2),
                     origin_x=icon_inset,
                     origin_y=icon_inset,
                 )
+                icon_canvas._icon_state = icon_state
 
         def select_mode(definition_index: int) -> None:
             nonlocal selected_definition_index
@@ -92278,6 +92979,7 @@ class TrackerApp:
                 symbol,
                 animation_key,
             ) = mode_definitions[definition_index]
+            self._game_mode_preview_key = animation_key
             position = ordered_indexes.index(definition_index) + 1
             counter_var.set(
                 f"{tr('GAME MODE')}  {position:02d} / {len(mode_definitions):02d}"
@@ -92310,6 +93012,8 @@ class TrackerApp:
                 menu,
                 bg=STREAM_DESK["surface_deep"],
                 bd=0,
+                highlightthickness=1,
+                cursor="hand2",
             )
             row.grid(
                 row=button_position,
@@ -92317,6 +93021,10 @@ class TrackerApp:
                 sticky="nsew",
                 pady=self._ui_px(3),
             )
+            indicator = tk.Frame(row, width=self._ui_px(4), bg=STREAM_DESK["surface_deep"], bd=0)
+            indicator.pack(side="left", fill="y", pady=self._ui_px(7))
+            indicator.bind("<Button-1>", lambda _event, index=definition_index: select_mode(index))
+            mode_indicators.append(indicator)
             icon_canvas = tk.Canvas(
                 row,
                 width=self._ui_px(36),
@@ -92346,6 +93054,7 @@ class TrackerApp:
                 takefocus=True,
             )
             button.pack(side="left", fill="both", expand=True)
+            button.bind("<Return>", lambda _event, index=definition_index: select_mode(index))
             icon_canvas.bind(
                 "<Button-1>",
                 lambda _event, index=definition_index: select_mode(index),
@@ -92457,6 +93166,8 @@ class TrackerApp:
                         font=("Segoe UI", menu_font_size),
                         padx=self._ui_px(10 if menu_font_size >= 11 else 7),
                         pady=button_pad_y,
+                        wraplength=max(self._ui_px(104), menu_width - 2*menu_pad
+                                       - menu_icon_size - self._ui_px(43)),
                     )
                     icon_canvas.configure(
                         width=menu_icon_size,
@@ -92513,6 +93224,7 @@ class TrackerApp:
         select_mode(selected_definition_index)
         page.bind("<Configure>", apply_responsive_layout, add="+")
         page.after_idle(apply_responsive_layout)
+        page.add_prepaint_callback(refresh_button_styles)
         self.game_modes_widgets = {
             "layout": layout,
             "menu": menu,
@@ -92527,20 +93239,9 @@ class TrackerApp:
             "apply_responsive_layout": apply_responsive_layout,
         }
 
-    def _open_game_modes_page(self) -> None:
-        page_bg = STREAM_DESK["window"]
-        selector_bg = STREAM_DESK["surface"]
-        details_bg = STREAM_DESK["surface"]
-        details_inner_bg = STREAM_DESK["surface_deep"]
-        page = self._open_in_app_page(
-            "game_modes",
-            "Game Modes",
-            home_text="Back",
-        )
-        page.title(self._translate_ui_text("Game Modes"))
-        page.configure(bg=page_bg)
-
-        mode_definitions = (
+    def _game_mode_definitions(self) -> tuple[tuple[Any, ...], ...]:
+        """Use the same names, artwork and launchers on both dashboard and menu."""
+        return (
             (
                 "Hot Potato",
                 "Rotate through several hard hacks after a set number of deaths.",
@@ -92623,6 +93324,27 @@ class TrackerApp:
             ),
         )
 
+    def _dashboard_game_modes(self):
+        return tuple(
+            (key, title, GAME_MODE_ICON_IMAGE_FILES[icon],
+             lambda name=title, start=command: self._request_game_mode_start(name, start))
+            for title, _, _, command, _, _, icon, key in self._game_mode_definitions()
+        )
+
+    def _open_game_modes_page(self) -> None:
+        page_bg = STREAM_DESK["window"]
+        selector_bg = STREAM_DESK["surface"]
+        details_bg = STREAM_DESK["surface"]
+        details_inner_bg = STREAM_DESK["surface_deep"]
+        page = self._open_in_app_page(
+            "game_modes",
+            "Game Modes",
+            home_text="Back",
+        )
+        page.title(self._translate_ui_text("Game Modes"))
+        page.configure(bg=page_bg)
+
+        mode_definitions = self._game_mode_definitions()
         self._build_stream_desk_game_modes(page, mode_definitions)
         return
 
@@ -94584,7 +95306,7 @@ class TrackerApp:
 
         topbar = tk.Frame(
             dialog,
-            bg=palette["window"],
+            bg=palette["panel"],
             padx=self._ui_px(20),
             pady=self._ui_px(13),
             bd=0,
@@ -94592,25 +95314,30 @@ class TrackerApp:
             highlightthickness=1,
         )
         topbar.pack(fill="x")
-        self._add_dialog_window_controls(topbar, dialog, palette["window"])
-        topbar_copy = tk.Frame(topbar, bg=palette["window"], bd=0)
+        self._add_dialog_window_controls(topbar, dialog, palette["panel"])
+        topbar_copy = tk.Frame(topbar, bg=palette["panel"], bd=0)
         topbar_copy.pack(side="left", fill="x", expand=True)
-        tk.Label(
+        category_label = tk.Label(
             topbar_copy,
             text=self._translate_ui_text("GAME MODES"),
             font=("Segoe UI", 8, "bold"),
-            fg=STREAM_DESK["yellow"],
-            bg=palette["window"],
+            fg=STREAM_DESK["green"],
+            bg=palette["panel"],
             anchor="w",
-        ).pack(anchor="w")
-        tk.Label(
+        )
+        category_label.pack(anchor="w")
+        title_label = tk.Label(
             topbar_copy,
             text=self._translate_ui_text(title),
             font=("Segoe UI", 15, "bold"),
-            fg=palette["text"],
-            bg=palette["window"],
+            fg=palette["text_strong"],
+            bg=palette["panel"],
             anchor="w",
-        ).pack(anchor="w", pady=(self._ui_px(2), 0))
+            justify="left",
+        )
+        title_label.pack(fill="x", pady=(self._ui_px(2), 0))
+        self._wrap_to_label_width(title_label)
+        star_theme.constellation(self, topbar_copy, [category_label, title_label])
 
         # Keep the same full-width Mario banner used by the rest of the new
         # UI. It owns its resize callback and photo reference so rebuilding or
@@ -94618,7 +95345,7 @@ class TrackerApp:
         dialog_banner_height = self._ui_px(86)
         dialog_banner_frame = tk.Frame(
             dialog,
-            bg=STREAM_DESK["surface_deep"],
+            bg=palette["window"],
             height=dialog_banner_height,
             bd=0,
             highlightthickness=0,
@@ -94627,7 +95354,7 @@ class TrackerApp:
         dialog_banner_frame.pack_propagate(False)
         dialog_banner_label = tk.Label(
             dialog_banner_frame,
-            bg=STREAM_DESK["surface_deep"],
+            bg=palette["window"],
             bd=0,
             highlightthickness=0,
         )
@@ -94656,7 +95383,7 @@ class TrackerApp:
                 )
                 if composed is None:
                     return
-                photo = ImageTk.PhotoImage(composed)
+                photo = ImageTk.PhotoImage(composed, master=dialog_banner_label)
                 dialog_banner_label.configure(image=photo)
                 dialog_banner_label._game_mode_banner_photo = photo
                 dialog_banner_state["size"] = banner_size
@@ -94697,7 +95424,7 @@ class TrackerApp:
         hero.pack(
             fill="x",
             padx=self._ui_px(20),
-            pady=(self._ui_px(18), self._ui_px(12)),
+            pady=(self._ui_px(6), self._ui_px(12)),
         )
         icon_canvas = tk.Canvas(
             hero,
@@ -94719,14 +95446,17 @@ class TrackerApp:
         )
         hero_copy = tk.Frame(hero, bg=palette["panel"], bd=0)
         hero_copy.pack(side="left", fill="both", expand=True)
-        tk.Label(
+        mode_label = tk.Label(
             hero_copy,
             text=self._translate_ui_text(heading),
             font=("Segoe UI", 20, "bold"),
-            fg=palette["text"],
+            fg=STREAM_DESK["purple"],
             bg=palette["panel"],
             anchor="w",
-        ).pack(fill="x", anchor="w")
+            justify="left",
+        )
+        mode_label.pack(fill="x", anchor="w")
+        self._wrap_to_label_width(mode_label)
         description_label = tk.Label(
             hero_copy,
             text=self._translate_ui_text(description),
@@ -94744,7 +95474,7 @@ class TrackerApp:
         )
         body_shell = tk.Frame(
             dialog,
-            bg=palette.get("panel_alt", palette["panel"]),
+            bg=palette["panel"],
             highlightbackground=palette["border"],
             highlightthickness=1,
             padx=self._ui_px(20),
@@ -96519,6 +97249,9 @@ class TrackerApp:
             )
 
         def render_preset_selection(*_args) -> None:
+            # The open dialog can outlive a theme change. Read the selected
+            # theme directly since its Tk variable changes before the palette.
+            colors = STREAM_DESK_DARK if self.appearance_var.get() == "dark" else STREAM_DESK_LIGHT
             selected_target = int(target_var.get())
             for (
                 target_levels,
@@ -96527,12 +97260,8 @@ class TrackerApp:
                 preset_label,
             ) in preset_cards:
                 selected = target_levels == selected_target
-                card_bg = (
-                    palette["selected"] if selected else palette["entry"]
-                )
-                outline = (
-                    STREAM_DESK["green"] if selected else palette["border"]
-                )
+                card_bg = colors["selected"] if selected else colors["surface_deep"]
+                outline = colors["green"] if selected else colors["border"]
                 preset_card.configure(
                     bg=card_bg,
                     highlightbackground=outline,
@@ -96542,9 +97271,9 @@ class TrackerApp:
                 preset_label.configure(
                     bg=card_bg,
                     fg=(
-                        palette["text"]
+                        colors["text"]
                         if selected or not active
-                        else palette["muted"]
+                        else colors["muted"]
                     ),
                 )
                 preset_indicator.delete("all")
@@ -96568,7 +97297,7 @@ class TrackerApp:
                         dot_inset,
                         indicator_size - dot_inset,
                         indicator_size - dot_inset,
-                        fill=STREAM_DESK["green"],
+                        fill=colors["green"],
                         outline="",
                     )
 
@@ -96609,6 +97338,12 @@ class TrackerApp:
                 return
 
         target_var.trace_add("write", render_preset_selection)
+        theme_trace = self.appearance_var.trace_add("write", render_preset_selection)
+        preset_frame.bind(
+            "<Destroy>",
+            lambda _event: self.appearance_var.trace_remove("write", theme_trace),
+            add="+",
+        )
         preset_frame.bind("<Configure>", layout_preset_cards, add="+")
         render_preset_selection()
         preset_frame.after_idle(layout_preset_cards)
@@ -97713,7 +98448,7 @@ class TrackerApp:
             body,
             textvariable=match_count_var,
             font=("Segoe UI", 11, "bold"),
-            fg=THEME["yellow"],
+            fg=STREAM_DESK["yellow"],
             bg=palette["panel"],
             pady=self._ui_px(18),
         ).grid(
@@ -98655,7 +99390,7 @@ class TrackerApp:
             options_frame,
             textvariable=match_count_var,
             font=("Segoe UI", 10, "bold"),
-            fg=THEME["yellow"],
+            fg=STREAM_DESK["yellow"],
             bg=palette["panel"],
         ).grid(
             row=10,
@@ -99784,7 +100519,7 @@ class TrackerApp:
                 hash_library = self._cached_retroachievements_snes_hash_library()
             except (OSError, HTTPError, URLError, UnicodeError, ValueError):
                 return
-            existing_by_name: dict[str, Path] = {}
+            existing_by_name: dict[str, set[Path]] = {}
             existing_by_id: dict[str, Path] = {}
             existing_paths: frozenset[str] = frozenset()
             library_root: Path | None = None
@@ -99797,12 +100532,7 @@ class TrackerApp:
                         existing_by_name = rom_builder_scan_existing_roms(
                             library_root
                         )
-                        existing_paths = frozenset(
-                            os.path.normcase(
-                                os.path.abspath(os.path.expanduser(str(path)))
-                            )
-                            for path in existing_by_name.values()
-                        )
+                        existing_paths = rom_builder_inventory_paths(existing_by_name)
                         existing_by_id = rom_builder_load_existing_index(
                             library_root,
                             existing_paths=existing_paths,
@@ -99864,7 +100594,7 @@ class TrackerApp:
                             return candidate
                 if library_root is None:
                     return None
-                probe = dict(game)
+                probe = dict(self._distinct_library_game(game))
                 probe["rom_path"] = ""
                 exists, _status, found_path = rom_builder_existing_game(
                     probe,
@@ -99968,6 +100698,7 @@ class TrackerApp:
         viewport.pack(fill="both", expand=True)
         cards = tk.Frame(viewport.canvas, bg=STREAM_DESK["window"], bd=0)
         viewport.attach(cards)
+        cards.library_viewport = viewport
         return cards
 
     def _build_stream_desk_game_library(
@@ -100028,43 +100759,7 @@ class TrackerApp:
 
         ready_games = games_ready_for_platform(platform_name)
 
-        header = tk.Frame(
-            dialog,
-            bg=STREAM_DESK["window"],
-            padx=self._ui_px(22),
-            pady=self._ui_px(16),
-            bd=0,
-            highlightbackground=STREAM_DESK["border"],
-            highlightthickness=1,
-        )
-        header.pack(fill="x")
-        self._add_dialog_window_controls(
-            header,
-            dialog,
-            STREAM_DESK["window"],
-        )
-        copy = tk.Frame(header, bg=STREAM_DESK["window"], bd=0)
-        copy.pack(side="left", fill="x", expand=True)
-        platform_eyebrow_var = tk.StringVar(
-            master=dialog,
-            value=f"{platform_name.upper()} · {tr('LOCAL ROMS')}",
-        )
-        tk.Label(
-            copy,
-            textvariable=platform_eyebrow_var,
-            font=("Segoe UI", 8, "bold"),
-            fg=STREAM_DESK["yellow"],
-            bg=STREAM_DESK["window"],
-            anchor="w",
-        ).pack(anchor="w")
-        tk.Label(
-            copy,
-            text=tr("Game Library"),
-            font=("Segoe UI", 20, "bold"),
-            fg=STREAM_DESK["text_strong"],
-            bg=STREAM_DESK["window"],
-            anchor="w",
-        ).pack(anchor="w", pady=(self._ui_px(3), 0))
+        platform_var = tk.StringVar(master=dialog, value=platform_name)
         count_var = self._localized_string_var(
             value=self._format_ui_text(
                 "{count} ready-to-play hacks",
@@ -100073,24 +100768,22 @@ class TrackerApp:
             master=dialog,
         )
         self.game_library_count_var = count_var
-        tk.Label(
-            copy,
-            textvariable=count_var,
-            font=("Segoe UI", 9),
-            fg=STREAM_DESK["muted"],
-            bg=STREAM_DESK["window"],
-            anchor="w",
-        ).pack(anchor="w", pady=(self._ui_px(3), 0))
+        header = MenuBanner(dialog, self, bundled_resource_path(), STREAM_DESK,
+                            "platform_game_library", count_var, platform=platform_var)
 
         library_tab_style = ttk.Style(dialog)
         library_tab_style.configure(
             "StreamDesk.TNotebook",
+            bordercolor=STREAM_DESK["border"],
+            lightcolor=STREAM_DESK["window"], darkcolor=STREAM_DESK["window"],
             background=STREAM_DESK["window"],
             borderwidth=0,
             tabmargins=(self._ui_px(22), self._ui_px(8), 0, 0),
         )
         library_tab_style.configure(
             "StreamDesk.TNotebook.Tab",
+            lightcolor=STREAM_DESK["border"], darkcolor=STREAM_DESK["border"],
+            bordercolor=STREAM_DESK["border"],
             background=STREAM_DESK["surface_alt"],
             foreground=STREAM_DESK["muted"],
             padding=(self._ui_px(22), self._ui_px(11)),
@@ -100098,7 +100791,10 @@ class TrackerApp:
         )
         library_tab_style.map(
             "StreamDesk.TNotebook.Tab",
-            background=[("selected", STREAM_DESK["selected"])],
+            lightcolor=[("selected", STREAM_DESK["selected"]), ("!selected", STREAM_DESK["surface_alt"])],
+            darkcolor=[("selected", STREAM_DESK["selected"]), ("!selected", STREAM_DESK["surface_alt"])],
+            bordercolor=[("selected", STREAM_DESK["purple"]), ("!selected", STREAM_DESK["border"])],
+            background=[("selected", STREAM_DESK["selected"]), ("active", STREAM_DESK["action"])],
             foreground=[("selected", STREAM_DESK["text_strong"])],
             padding=[
                 ("selected", (self._ui_px(28), self._ui_px(14))),
@@ -100141,42 +100837,11 @@ class TrackerApp:
             if active_game:
                 self._launch_catalog_game(dict(active_game))
 
-        header_actions = tk.Frame(header, bg=STREAM_DESK["window"], bd=0)
-        header_actions.pack(side="right", padx=(self._ui_px(12), 0))
-        self._make_action_button(
-            header_actions,
-            tr("Scan folder"),
-            self._open_settings_dialog,
-            STREAM_DESK["surface_alt"],
-            active_bg=STREAM_DESK["selected"],
-            width=13,
-            font_size=9,
-            pad_y=6,
-        ).pack(side="left", padx=(0, self._ui_px(8)))
-        self.game_library_download_button = self._make_action_button(
-            header_actions,
-            tr("Download & Patch Missing Hacks"),
-            self.open_hack_downloader,
-            STREAM_DESK["surface_alt"],
-            active_bg=STREAM_DESK["selected"],
-            width=28,
-            font_size=9,
-            pad_y=6,
+        header.add_action(tr("Launch selected"), launch_selected, primary=True)
+        header.add_action(tr("Scan folder"), self._open_settings_dialog)
+        self.game_library_download_button = header.add_action(
+            tr("Download & Patch Missing Hacks"), self.open_hack_downloader
         )
-        self.game_library_download_button.pack(
-            side="left",
-            padx=(0, self._ui_px(8)),
-        )
-        self._make_action_button(
-            header_actions,
-            tr("Launch selected"),
-            launch_selected,
-            STREAM_DESK["green"],
-            active_bg=STREAM_DESK["green_dark"],
-            width=15,
-            font_size=9,
-            pad_y=6,
-        ).pack(side="left")
 
         body = tk.Frame(
             smw_library_tab,
@@ -100208,9 +100873,9 @@ class TrackerApp:
             filter_bar.columnconfigure(column, weight=1)
 
         search_var = tk.StringVar(master=dialog)
+        type_var = tk.StringVar(master=dialog, value=tr("All"))
         difficulty_var = tk.StringVar(master=dialog, value="Any")
         sort_var = tk.StringVar(master=dialog, value="Title (A-Z)")
-        platform_var = tk.StringVar(master=dialog, value=platform_name)
         released_values = tuple(
             label for label, _period in self._released_filter_options()
         )
@@ -100278,7 +100943,7 @@ class TrackerApp:
             (
                 "Sort",
                 sort_var,
-                ("Title (A-Z)", "Released (Newest)", "Released (Oldest)"),
+                ("Title (A-Z)", tr("Type"), "Released (Newest)", "Released (Oldest)"),
             ),
         )
         combo_widgets: list[ttk.Combobox] = []
@@ -100361,8 +101026,26 @@ class TrackerApp:
             pad_y=5,
         )
         advanced_filters_button.pack(side="left")
+        tk.Label(
+            advanced_filters_row,
+            text=tr("Type"),
+            font=("Segoe UI", 9, "bold"),
+            fg=STREAM_DESK["text_strong"],
+            bg=STREAM_DESK["window"],
+        ).pack(side="left", padx=(self._ui_px(18), self._ui_px(8)))
+        type_combo = ttk.Combobox(
+            advanced_filters_row,
+            textvariable=type_var,
+            values=(tr("All"), *LIBRARY_HACK_TYPES),
+            state="readonly",
+            justify="center",
+            width=17,
+            style="MyTracker.TCombobox",
+        )
+        type_combo.pack(side="left")
 
         panels = self._library_card_viewport(body)
+        details_expanded = False
         panels.columnconfigure(0, weight=3, uniform="library_panels")
         panels.columnconfigure(1, weight=2, uniform="library_panels")
         panels.rowconfigure(0, weight=1)
@@ -100506,13 +101189,16 @@ class TrackerApp:
         ready_tree = ttk.Treeview(
             list_shell,
             height=5,
-            columns=("creator", "difficulty", "new_status", "added"),
+            columns=("creator", "difficulty", "new_status", "added", "type"),
+            displaycolumns=("creator", "difficulty", "new_status", "added"),
             show="tree headings",
             selectmode="browse",
             style="StreamDeskLibrary.Treeview",
         )
         ready_tree.heading("#0", text=tr("ROM Hack Title"), anchor="center")
         ready_tree.heading("creator", text=tr("Created By"), anchor="center")
+        ready_tree.heading("type", text=tr("Type"), anchor="center")
+        ready_tree.column("type", width=self._ui_px(124), minwidth=self._ui_px(112), stretch=False, anchor="center")
         ready_tree.heading("difficulty", text=tr("Difficulty"), anchor="center")
         ready_tree.heading("new_status", text=tr("New"), anchor="center")
         ready_tree.heading("added", text=tr("Added"), anchor="center")
@@ -100553,24 +101239,12 @@ class TrackerApp:
             self._show_game_library_row_context_menu
         )
 
-        def scroll_ready_tree(*arguments) -> None:
-            ready_tree.yview(*arguments)
-            self._schedule_shared_difficulty_tree_pills(ready_tree)
-            self._schedule_game_title_tree_overlay(ready_tree)
-
-        def update_ready_scrollbar(first: str, last: str) -> None:
-            ready_scrollbar.set(first, last)
-            self._schedule_shared_difficulty_tree_pills(ready_tree)
-            self._schedule_game_title_tree_overlay(ready_tree)
-
-        ready_scrollbar._command = scroll_ready_tree
-        ready_tree.configure(yscrollcommand=update_ready_scrollbar)
-
         selected_title_var = tk.StringVar(master=dialog, value="—")
         selected_author_var = tk.StringVar(master=dialog, value="")
         selected_difficulty_var = tk.StringVar(master=dialog, value="Unknown")
         selected_exits_var = tk.StringVar(master=dialog, value="")
         detail_values = {
+            "Type": tk.StringVar(master=dialog, value="—"),
             "Progress": tk.StringVar(master=dialog, value="—"),
             "Playtime": tk.StringVar(master=dialog, value="—"),
             "My rating": tk.StringVar(master=dialog, value="—"),
@@ -100647,9 +101321,11 @@ class TrackerApp:
             fg=STREAM_DESK["muted"],
             bg=STREAM_DESK["surface"],
         ).pack(side="left")
+        detail_summary = tk.Frame(detail_body, bg=STREAM_DESK["surface"], bd=0)
+        detail_summary.pack(fill="x")
         for label_text, variable in detail_values.items():
             row = tk.Frame(
-                detail_body,
+                detail_summary,
                 bg=STREAM_DESK["surface"],
                 pady=self._ui_px(10),
                 bd=0,
@@ -100668,9 +101344,11 @@ class TrackerApp:
                 font=("Segoe UI", 9, "bold"),
                 fg=STREAM_DESK["text_strong"],
                 bg=STREAM_DESK["surface"],
+                wraplength=self._ui_px(260),
+                justify="right",
             ).pack(side="right")
             tk.Frame(
-                detail_body,
+                detail_summary,
                 bg=STREAM_DESK["border"],
                 height=1,
                 bd=0,
@@ -100694,7 +101372,7 @@ class TrackerApp:
             value="▶",
         )
         selected_achievement_panel = tk.Frame(
-            detail_body,
+            detail_summary,
             bg=STREAM_DESK["surface_alt"],
             highlightbackground=STREAM_DESK["yellow"],
             highlightthickness=1,
@@ -100914,7 +101592,7 @@ class TrackerApp:
         )
 
         detail_actions = tk.Frame(
-            detail_body,
+            detail_summary,
             bg=STREAM_DESK["surface"],
             bd=0,
         )
@@ -100941,7 +101619,7 @@ class TrackerApp:
         ).pack(side="left", padx=(self._ui_px(8), 0))
 
         detail_divider = tk.Frame(
-            detail_body,
+            detail_summary,
             bg=STREAM_DESK["border"],
             height=1,
             bd=0,
@@ -100950,18 +101628,29 @@ class TrackerApp:
             fill="x",
             pady=(self._ui_px(14), self._ui_px(10)),
         )
+        detail_heading = tk.Frame(detail_body, bg=STREAM_DESK["surface"], bd=0)
+        detail_heading.pack(fill="x", pady=(0, self._ui_px(7)))
+        detail_expand_button = self._make_action_button(
+            detail_heading,
+            text=tr("Expand"),
+            command=lambda: set_details_expanded(not details_expanded),
+            bg=STREAM_DESK["surface_alt"],
+            active_bg=STREAM_DESK["selected"],
+            image=self._stream_action_button_icon("Expand", STREAM_DESK["text_strong"]),
+            width=10,
+            font_size=9,
+            pad_y=4,
+        )
+        detail_expand_button.pack(side="right")
         detail_heading_label = tk.Label(
-            detail_body,
+            detail_heading,
             text=tr("Hack Details"),
             font=("Segoe UI", 11, "bold"),
             fg=STREAM_DESK["text_strong"],
             bg=STREAM_DESK["surface"],
             anchor="w",
         )
-        detail_heading_label.pack(
-            fill="x",
-            pady=(0, self._ui_px(7)),
-        )
+        detail_heading_label.pack(side="left", fill="x", expand=True)
 
         detail_scroll_shell = tk.Frame(
             detail_body,
@@ -101039,7 +101728,7 @@ class TrackerApp:
             pady=self._ui_px(8),
         )
         detail_description_label.grid(row=2, column=0, sticky="ew")
-        tk.Label(
+        detail_tags_label = tk.Label(
             detail_content,
             textvariable=detail_tags_var,
             font=("Segoe UI", 8),
@@ -101047,7 +101736,8 @@ class TrackerApp:
             bg=STREAM_DESK["surface"],
             anchor="w",
             justify="left",
-        ).grid(row=3, column=0, sticky="ew", pady=(self._ui_px(7), self._ui_px(10)))
+        )
+        detail_tags_label.grid(row=3, column=0, sticky="ew", pady=(self._ui_px(7), self._ui_px(10)))
         tk.Label(
             detail_content,
             text=tr("Screenshots").upper(),
@@ -101065,14 +101755,42 @@ class TrackerApp:
         )
         detail_gallery.columnconfigure(0, weight=1)
         detail_gallery.columnconfigure(1, weight=1)
+        detail_previews = []
+
+        def fit_detail_previews(width: int) -> None:
+            # Reuse the decoded previews when switching views. Only the original
+            # screenshot viewer needs the full image data.
+            if not detail_previews or width < self._ui_px(100):
+                return
+            cell = (width - self._ui_px(74)) // 2
+            max_width = min(self._ui_px(420 if details_expanded else 260), cell)
+            max_height = self._ui_px(300 if details_expanded else 185)
+            resampling = getattr(Image, "Resampling", Image)
+            for label, preview in detail_previews:
+                scale = min(max_width / preview.width, max_height / preview.height)
+                if not details_expanded:
+                    scale = min(scale, 1)
+                size = (max(1, round(preview.width * scale)), max(1, round(preview.height * scale)))
+                if getattr(label, "_preview_size", None) == size:
+                    continue
+                resized = preview.resize(size, getattr(resampling, "LANCZOS", 1))
+                label.image = ImageTk.PhotoImage(resized, master=dialog)
+                label.configure(image=label.image)
+                label._preview_size = size
 
         def fit_detail_content(event=None) -> None:
             try:
-                width = max(1, int(detail_canvas.winfo_width()))
+                available = max(1, int(detail_canvas.winfo_width()))
+                width = min(available, self._ui_px(940)) if details_expanded else available
+                detail_canvas.coords(detail_content_window, (available - width) // 2, 0)
                 detail_canvas.itemconfigure(detail_content_window, width=width)
-                detail_description_label.configure(
-                    wraplength=max(self._ui_px(220), width - self._ui_px(48))
+                wrap = max(self._ui_px(120), width - self._ui_px(48))
+                for label in (detail_description_label, detail_metadata_status, detail_tags_label):
+                    label.configure(wraplength=wrap)
+                selected_title_label.configure(
+                    wraplength=max(self._ui_px(120), available - self._ui_px(40))
                 )
+                fit_detail_previews(width)
                 detail_canvas.configure(scrollregion=detail_canvas.bbox("all"))
             except (AttributeError, tk.TclError, TypeError, ValueError):
                 pass
@@ -101084,7 +101802,6 @@ class TrackerApp:
         )
         detail_canvas.bind("<Configure>", fit_detail_content, add="+")
         detail_generation = {"value": 0}
-        dialog._game_library_detail_photos = []
 
         def scroll_selected_achievement_list(event) -> str:
             units = self._fast_scroll_units(event, rows_per_notch=2)
@@ -101306,9 +102023,10 @@ class TrackerApp:
             selected_achievement_expanded["value"] = expanded
             selected_achievement_expand_var.set("▼" if expanded else "▶")
             if expanded:
+                detail_summary.pack_configure(fill="both", expand=True)
                 detail_actions.pack_forget()
                 detail_divider.pack_forget()
-                detail_heading_label.pack_forget()
+                detail_heading.pack_forget()
                 detail_scroll_shell.pack_forget()
                 selected_achievement_panel.pack_configure(
                     fill="both",
@@ -101321,6 +102039,7 @@ class TrackerApp:
                 )
                 render_selected_achievement_list()
             else:
+                detail_summary.pack_configure(fill="x", expand=False)
                 selected_achievement_expanded_shell.pack_forget()
                 selected_achievement_panel.pack_configure(
                     fill="x",
@@ -101334,7 +102053,7 @@ class TrackerApp:
                     fill="x",
                     pady=(self._ui_px(14), self._ui_px(10)),
                 )
-                detail_heading_label.pack(
+                detail_heading.pack(
                     fill="x",
                     pady=(0, self._ui_px(7)),
                 )
@@ -101514,7 +102233,7 @@ class TrackerApp:
                     status_parts.append(tr("All achievements unlocked!"))
                 selected_achievement_next_var.set(
                     "  ·  ".join(status_parts)
-                    or str(summary.get("message", ""))
+                    or (str(summary.get("message", "")) if visible else "")
                 )
                 draw_selected_achievement_progress()
                 if selected_achievement_expanded["value"]:
@@ -101561,8 +102280,10 @@ class TrackerApp:
 
         def bind_detail_wheel(widget: tk.Widget) -> None:
             try:
-                for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
-                    widget.bind(sequence, scroll_detail, add="+")
+                if not getattr(widget, "_detail_wheel_bound", False):
+                    for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                        widget.bind(sequence, scroll_detail, add="+")
+                    widget._detail_wheel_bound = True
                 children = widget.winfo_children()
             except (AttributeError, tk.TclError):
                 return
@@ -101570,12 +102291,12 @@ class TrackerApp:
                 bind_detail_wheel(child)
 
         def reset_detail_gallery(status_text: str) -> tk.Label:
+            detail_previews.clear()
             for child in detail_gallery.winfo_children():
                 try:
                     child.destroy()
                 except tk.TclError:
                     pass
-            dialog._game_library_detail_photos = []
             status = tk.Label(
                 detail_gallery,
                 text=status_text,
@@ -101610,7 +102331,7 @@ class TrackerApp:
                     return
                 for child in detail_gallery.winfo_children():
                     child.destroy()
-                dialog._game_library_detail_photos = []
+                detail_previews.clear()
                 if not loaded:
                     reset_detail_gallery(
                         tr("No screenshots are available for this hack.")
@@ -101634,11 +102355,9 @@ class TrackerApp:
                     image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
                     resampling = getattr(Image, "Resampling", Image)
                     image.thumbnail(
-                        (self._ui_px(260), self._ui_px(185)),
+                        (self._ui_px(420), self._ui_px(300)),
                         getattr(resampling, "LANCZOS", 1),
                     )
-                    photo = ImageTk.PhotoImage(image, master=dialog)
-                    dialog._game_library_detail_photos.append(photo)
                     card = tk.Frame(
                         detail_gallery,
                         bg=STREAM_DESK["surface_alt"],
@@ -101657,10 +102376,10 @@ class TrackerApp:
                     )
                     image_label = tk.Label(
                         card,
-                        image=photo,
                         bg=STREAM_DESK["surface_alt"],
                         cursor="hand2",
                     )
+                    detail_previews.append((image_label, image))
                     image_label.pack()
                     viewer_index = index
                     open_viewer = lambda _event=None, chosen=viewer_index: (
@@ -101777,6 +102496,7 @@ class TrackerApp:
                         lambda loaded, failures: show_detail_screenshots(
                             resolved, generation, loaded, failures
                         ),
+                        game=resolved,
                     )
                 if load_metadata:
                     self._start_hack_feature_metadata_fetch(
@@ -101799,6 +102519,9 @@ class TrackerApp:
             resolved = self._resolved_hack_details_record(game)
             selected_game.clear()
             selected_game.update(resolved)
+            if details_expanded and not resolved:
+                set_details_expanded(False)
+            detail_expand_button.configure(state="normal" if resolved else "disabled")
             title = str(resolved.get("title") or "—")
             author = str(
                 resolved.get("authors") or resolved.get("author") or "Unknown"
@@ -101838,6 +102561,7 @@ class TrackerApp:
             selected_author_var.set(author)
             selected_difficulty_var.set(difficulty)
             selected_exits_var.set(f"{exits} {tr('exits')}")
+            detail_values["Type"].set(str(resolved.get("hack_type") or "—"))
             tracked = tracked_by_key.get(str(resolved.get("catalog_key") or ""), {})
             completed_exits = int(tracked.get("completed_exits") or 0)
             total_exits = int(tracked.get("total_exits") or 0)
@@ -101881,13 +102605,26 @@ class TrackerApp:
             ):
                 select_game(game, sync_tree=False)
 
-        def refresh_rows(*_args) -> None:
+        def update_hack_count() -> None:
+            if library_tabs.select() == str(smw_library_tab):
+                count_var.set(
+                    self._format_ui_text(
+                        "{count} ready-to-play hacks",
+                        count=f"{len(filtered_games):,}",
+                    )
+                )
+
+        def refresh_rows(*_args, keep_view=False) -> None:
+            scroll_position = ready_tree.yview()[0] if keep_view and tree_item_games else None
             tree_refreshing["value"] = True
             existing_items = ready_tree.get_children("")
             if existing_items:
                 ready_tree.delete(*existing_items)
             tree_item_games.clear()
             query = search_var.get().strip().casefold()
+            type_filter = type_var.get().strip().casefold()
+            if type_filter == tr("All").casefold():
+                type_filter = ""
             difficulty_filter = difficulty_var.get().strip()
             released_filter = released_var.get()
             hall_of_fame_filter = hall_of_fame_var.get()
@@ -101904,6 +102641,7 @@ class TrackerApp:
                     or query in str(game.get("title") or "").casefold()
                     or query in str(game.get("authors") or game.get("author") or "").casefold()
                 )
+                and (not type_filter or type_filter in catalog_hack_types(game))
                 and (
                     difficulty_filter in ("", "Any")
                     or str(game.get("difficulty") or "") == difficulty_filter
@@ -101932,8 +102670,14 @@ class TrackerApp:
                     new_since_filter,
                 )
             ]
-            reverse = sort_var.get() == "Released (Newest)"
-            if sort_var.get().startswith("Released"):
+            sort_by = sort_var.get()
+            group_by_type = sort_by == tr("Type")
+            columns = ("creator", "difficulty", "new_status", "added")
+            if group_by_type:
+                columns = ("type", *columns)
+            if tuple(ready_tree["displaycolumns"]) != columns:
+                ready_tree.configure(displaycolumns=columns)
+            if sort_by.startswith("Released"):
                 candidates.sort(
                     key=lambda item: str(
                         item.get("added_date")
@@ -101941,17 +102685,14 @@ class TrackerApp:
                         or item.get("released")
                         or ""
                     ),
-                    reverse=reverse,
+                    reverse=sort_by == "Released (Newest)",
                 )
             else:
                 candidates.sort(key=lambda item: str(item.get("title") or "").casefold())
+                if group_by_type:
+                    candidates.sort(key=library_type_group)
             filtered_games[:] = candidates
-            count_var.set(
-                self._format_ui_text(
-                    "{count} ready-to-play hacks",
-                    count=f"{len(candidates):,}",
-                )
-            )
+            update_hack_count()
             selected_identity = game_identity(selected_game)
             selected_item = ""
             moderated_keys = set(
@@ -101960,7 +102701,8 @@ class TrackerApp:
             waiting_keys = set(
                 getattr(self, "catalog_new_waiting_keys", set())
             )
-            for index, game in enumerate(candidates):
+            group_labels = (*LIBRARY_HACK_TYPES, "—")
+            for game in candidates:
                 title = str(game.get("title") or "Unknown")
                 author = str(game.get("authors") or game.get("author") or "Unknown")
                 difficulty = str(game.get("difficulty") or "Unknown")
@@ -101986,6 +102728,7 @@ class TrackerApp:
                         difficulty,
                         new_status,
                         format_display_date(game.get("added_date", "")),
+                        group_labels[library_type_group(game)] if group_by_type else "",
                     ),
                 )
                 tree_item_games[item_id] = game
@@ -101997,15 +102740,21 @@ class TrackerApp:
             if selected_item:
                 ready_tree.selection_set(selected_item)
                 ready_tree.focus(selected_item)
-                ready_tree.see(selected_item)
+                if scroll_position is None:
+                    ready_tree.see(selected_item)
+                else:
+                    ready_tree.yview_moveto(scroll_position)
                 selected = tree_item_games.get(selected_item)
                 if selected is not None:
                     select_game(selected, sync_tree=False)
             else:
-                # A filter can remove the last row while its preview is pending.
-                detail_generation["value"] += 1
+                # Invalidate the old preview and prevent launching a filtered-out game.
+                select_game({}, sync_tree=False)
             self._schedule_shared_difficulty_tree_pills(ready_tree)
             self._schedule_game_title_tree_overlay(ready_tree)
+
+        def refresh_after_scan() -> None:
+            refresh_rows(keep_view=True)
 
         def refresh_catalog_rows() -> None:
             self._reload_catalog_new_since_refresh_state()
@@ -102027,7 +102776,7 @@ class TrackerApp:
                 outline=STREAM_DESK["text_strong"],
                 outline_width=max(1, self._ui_px(1)),
             )
-            refresh_rows()
+            refresh_after_scan()
             self._refresh_catalog_notification_badges()
 
         library_scan_state = {"token": None}
@@ -102039,9 +102788,18 @@ class TrackerApp:
             scan_token = object()
             library_scan_state["token"] = scan_token
             catalog_snapshot = list(self.hack_catalog)
+            target = self._mister_launch_target() if selected_platform == "MiSTer" else None
+            password = self.mister_session_password if target else ""
             count_var.set(tr("Scanning the complete game library…"))
 
             def worker() -> None:
+                card_paths = None
+                if target:
+                    try:
+                        card_paths = self._scan_mister_catalog_paths(target, catalog_snapshot, password)
+                    except Exception as error:
+                        # Never clear saved mappings just because a console is offline.
+                        append_error_log("MiSTer game library scan", str(error))
                 available = [
                     game
                     for game in catalog_snapshot
@@ -102050,6 +102808,7 @@ class TrackerApp:
                         game,
                         selected_platform,
                         probe_direct_paths=True,
+                        mister_paths=card_paths,
                     )
                 ]
                 if available:
@@ -102085,11 +102844,22 @@ class TrackerApp:
                         return
                     if platform_name != selected_platform:
                         return
+                    if target:
+                        if self.platform_var.get().strip() != "MiSTer":
+                            return
+                        if target != self._mister_launch_target():
+                            refresh_ready_games_from_disk(selected_platform)
+                            return
+                        self._remember_mister_catalog_paths(target, card_paths or {})
+                    if ready_games == complete_snapshot:
+                        # The initial rows and achievement scan are already current.
+                        update_hack_count()
+                        return
                     ready_games[:] = complete_snapshot
-                    refresh_rows()
+                    refresh_after_scan()
                     self._start_game_library_retroachievements_scan(
                         ready_games,
-                        refresh_rows,
+                        refresh_after_scan,
                     )
 
                 try:
@@ -102103,28 +102873,28 @@ class TrackerApp:
                 daemon=True,
             ).start()
 
-        def select_library_platform(_event=None) -> None:
+        def show_library_platform(selected_platform) -> None:
             nonlocal platform_name
-            selected_platform = platform_var.get().strip()
-            if selected_platform not in PLATFORM_OPTIONS:
-                platform_var.set(platform_name)
-                return
-            if selected_platform == platform_name:
+            if not dialog.winfo_exists():
                 return
             platform_name = selected_platform
-            platform_eyebrow_var.set(
-                f"{selected_platform.upper()} · {tr('LOCAL ROMS')}"
-            )
-            self.platform_var.set(selected_platform)
-            self._on_platform_selected()
+            platform_var.set(selected_platform)
             ready_games[:] = games_ready_for_platform(selected_platform)
             selected_game.clear()
             refresh_rows()
             self._start_game_library_retroachievements_scan(
                 ready_games,
-                refresh_rows,
+                refresh_after_scan,
             )
             refresh_ready_games_from_disk(selected_platform)
+
+        def select_library_platform(_event=None) -> None:
+            selected_platform = platform_var.get().strip()
+            platform_var.set(platform_name)
+            if selected_platform not in PLATFORM_OPTIONS or selected_platform == platform_name:
+                return
+            self.platform_var.set(selected_platform)
+            self._on_platform_selected(on_selected=show_library_platform)
 
         ready_tree.bind("<<TreeviewSelect>>", on_tree_selection, add="+")
         ready_tree.bind("<Double-1>", lambda _event: launch_selected(), add="+")
@@ -102139,6 +102909,7 @@ class TrackerApp:
         )
 
         search_var.trace_add("write", refresh_rows)
+        type_var.trace_add("write", refresh_rows)
         difficulty_var.trace_add("write", refresh_rows)
         sort_var.trace_add("write", refresh_rows)
         released_var.trace_add("write", refresh_rows)
@@ -102147,6 +102918,8 @@ class TrackerApp:
         new_since_filter_var.trace_add("write", refresh_rows)
         self.game_library_widgets = {
             "search_var": search_var,
+            "type_var": type_var,
+            "type_combo": type_combo,
             "difficulty_var": difficulty_var,
             "sort_var": sort_var,
             "released_var": released_var,
@@ -102172,6 +102945,7 @@ class TrackerApp:
             "ready_scrollbar": ready_scrollbar,
             "detail_canvas": detail_canvas,
             "detail_scrollbar": detail_scrollbar,
+            "detail_expand_button": detail_expand_button,
             "download_button": self.game_library_download_button,
             "new_since_var": new_since_var,
             "refresh_catalog_rows": refresh_catalog_rows,
@@ -102181,6 +102955,8 @@ class TrackerApp:
         library_layout_state = {"stacked": None}
 
         def resize_library_panels(_event=None) -> None:
+            if details_expanded:
+                return
             try:
                 stacked = int(panels.winfo_width()) < self._ui_px(1080)
                 if library_layout_state["stacked"] == stacked:
@@ -102227,13 +103003,74 @@ class TrackerApp:
             except (AttributeError, tk.TclError, TypeError, ValueError):
                 pass
 
+        def set_details_expanded(expand: bool) -> None:
+            """Give the existing details canvas the whole tab without reloading the game."""
+            nonlocal details_expanded
+            if expand == details_expanded or (expand and not selected_game):
+                return
+            details_expanded = expand
+            viewport = panels.library_viewport
+            if expand:
+                library_layout_state.update(
+                    filters=bool(filter_bar.winfo_manager()),
+                    top=viewport.canvas.yview()[0],
+                    tree_top=ready_tree.yview()[0],
+                )
+                advanced_filters_row.pack_forget()
+                filter_bar.pack_forget()
+                list_body.stream_card.grid_remove()
+                panels.rowconfigure(0, weight=1, minsize=0)
+                panels.rowconfigure(1, weight=0, minsize=0)
+                detail_body.stream_card.grid_configure(row=0, column=0, columnspan=2, padx=0, pady=0)
+                detail_body.stream_header.pack_forget()
+                detail_summary.pack_forget()
+                viewport.canvas.yview_moveto(0)
+                detail_canvas.focus_set()
+            else:
+                advanced_filters_row.pack(fill="x", pady=(0, self._ui_px(12)), before=viewport)
+                if library_layout_state["filters"]:
+                    filter_bar.pack(fill="x", pady=(0, self._ui_px(12)), before=viewport)
+                header = detail_body.stream_header
+                header.pack(fill="x", before=detail_body.stream_card.pack_slaves()[0])
+                detail_summary.pack(fill="x", before=detail_heading)
+                list_body.stream_card.grid()
+                library_layout_state["stacked"] = None
+                resize_library_panels()
+                ready_tree.focus_set()
+
+                def restore_position():
+                    if details_expanded or not viewport.winfo_exists():
+                        return
+                    viewport.sync()
+                    viewport.canvas.yview_moveto(library_layout_state["top"])
+                    ready_tree.yview_moveto(library_layout_state["tree_top"])
+
+                viewport.after_idle(restore_position)
+
+            detail_expand_button.configure(
+                text=tr("Back to library" if expand else "Expand"),
+                image=self._stream_action_button_icon("Back" if expand else "Expand", STREAM_DESK["text_strong"]),
+            )
+            detail_description_label.configure(font=("Segoe UI", 11 if expand else 9))
+            detail_tags_label.configure(font=("Segoe UI", 10 if expand else 8))
+            detail_canvas.yview_moveto(0)
+            fit_detail_content()
+
+        def back_from_details(_event):
+            if details_expanded:
+                set_details_expanded(False)
+                return "break"
+
+        detail_canvas.bind("<Escape>", back_from_details)
+        detail_expand_button.bind("<Escape>", back_from_details)
+        detail_heading_label.bind("<Double-1>", lambda _event: set_details_expanded(not details_expanded))
         panels.bind("<Configure>", resize_library_panels, add="+")
         panels.after_idle(resize_library_panels)
         bind_detail_wheel(detail_content)
         refresh_rows()
         self._start_game_library_retroachievements_scan(
             ready_games,
-            refresh_rows,
+            refresh_after_scan,
         )
         refresh_ready_games_from_disk(platform_name)
 
@@ -102250,9 +103087,6 @@ class TrackerApp:
                 library_tabs.select() == str(non_smw_library_tab)
             )
             if showing_non_smw:
-                platform_eyebrow_var.set(
-                    f"{platform_var.get().upper()} · {tr('SNES ROMS')}"
-                )
                 count_var.set(
                     self._format_ui_text(
                         "{count} imported ROMs",
@@ -102260,15 +103094,7 @@ class TrackerApp:
                     )
                 )
             else:
-                platform_eyebrow_var.set(
-                    f"{platform_var.get().upper()} · {tr('LOCAL ROMS')}"
-                )
-                count_var.set(
-                    self._format_ui_text(
-                        "{count} ready-to-play hacks",
-                        count=f"{len(filtered_games):,}",
-                    )
-                )
+                update_hack_count()
 
         library_tabs.bind(
             "<<NotebookTabChanged>>",
@@ -103143,7 +103969,7 @@ class TrackerApp:
                     status_parts.append(tr("All achievements unlocked!"))
                 achievement_status_var.set(
                     "  ·  ".join(status_parts)
-                    or str(summary.get("message", ""))
+                    or (str(summary.get("message", "")) if visible else "")
                 )
                 draw_achievement_progress()
                 if achievement_expanded["value"]:
@@ -103545,24 +104371,34 @@ class TrackerApp:
         if not isinstance(widgets, dict):
             return
         difficulty_filter = widgets.get("difficulty_var")
+        type_filter = widgets.get("type_var")
+        new_since_filter = widgets.get("new_since_filter_var")
         released_filter = widgets.get("released_var")
         hall_of_fame_filter = widgets.get("hall_of_fame_var")
         retroachievements_filter = widgets.get("retroachievements_var")
         search_variable = widgets.get("search_var")
         try:
-            if difficulty_filter is not None:
+            # Narrow the list first so clearing filters doesn't repeatedly
+            # rebuild every row in a large catalog.
+            if search_variable is not None:
+                search_variable.set(str(record.get("title") or "").strip())
+            all_types = self._translate_ui_text("All")
+            if type_filter is not None and type_filter.get() != all_types:
+                type_filter.set(all_types)
+            if difficulty_filter is not None and difficulty_filter.get() != "Any":
                 difficulty_filter.set("Any")
             released_options = self._released_filter_options()
-            if released_filter is not None and released_options:
+            if (
+                released_filter is not None
+                and released_options
+                and released_filter.get() != released_options[0][0]
+            ):
                 released_filter.set(released_options[0][0])
             boolean_options = self._boolean_filter_options()
             if boolean_options:
-                if hall_of_fame_filter is not None:
-                    hall_of_fame_filter.set(boolean_options[0])
-                if retroachievements_filter is not None:
-                    retroachievements_filter.set(boolean_options[0])
-            if search_variable is not None:
-                search_variable.set(str(record.get("title") or "").strip())
+                for variable in (new_since_filter, hall_of_fame_filter, retroachievements_filter):
+                    if variable is not None and variable.get() != boolean_options[0]:
+                        variable.set(boolean_options[0])
         except (AttributeError, tk.TclError):
             pass
         select_game = widgets.get("select_game")
@@ -103686,7 +104522,7 @@ class TrackerApp:
             textvariable=self.game_library_count_var,
             font=("Segoe UI", 9, "bold"),
             fg="#9EE7B7",
-            bg="#172A20",
+            bg=STREAM_DESK["surface_alt"],
             padx=self._ui_px(11),
             pady=self._ui_px(6),
         ).pack(side="right")
@@ -104072,7 +104908,7 @@ class TrackerApp:
         style.map(
             "GameLibrary.Treeview",
             background=[("selected", palette["selected"])],
-            foreground=[("selected", "white")],
+            foreground=[("selected", STREAM_DESK["text_strong"])],
         )
         style.configure(
             "GameLibrary.Treeview.Heading",
@@ -105688,11 +106524,86 @@ class TrackerApp:
             self._align_main_hack_selector_text(selected_label)
         self._launch_catalog_game(game)
 
+    def _mister_launch_target(self) -> tuple:
+        """Capture all routing fields before a dialog or background operation."""
+        return self._mister_target_from_settings(self.config.copy())
+
+    @staticmethod
+    def _mister_target_from_settings(settings: dict) -> tuple:
+        try:
+            port = int(settings.get("mister_ssh_port") or 22)
+        except (TypeError, ValueError):
+            port = 22
+        return (
+            str(settings.get("active_mister_profile") or "MiSTer").strip().casefold(),
+            normalize_mister_host(settings.get("mister_host", "MiSTer")).casefold(),
+            port,
+            str(settings.get("mister_ssh_user") or "root").strip(),
+            str(settings.get("mister_rom_root") or MISTER_DEFAULT_ROM_ROOT).rstrip("/"),
+            str(settings.get("mister_menu_root") or "/media/fat/_SMW Stream Tracker").rstrip("/"),
+            str(settings.get("mister_ssh_fingerprint") or "").strip(),
+        )
+
+    def _check_mister_target(self, expected_target: tuple, *, client=None) -> None:
+        if (self.config.get("selected_platform", "MiSTer") != "MiSTer"
+                or expected_target != self._mister_launch_target()):
+            raise RuntimeError("The selected MiSTer changed. Check the profile and try again.")
+        fingerprint = expected_target[-1]
+        if client is not None and fingerprint and self._mister_host_key_fingerprint(client) != fingerprint:
+            raise RuntimeError("This MiSTer does not match the saved console. Check the profile in MiSTer Setup.")
+
+    def _mister_save_receipts(self) -> set[Future]:
+        return {item for owner in (self, getattr(self, "worker", None))
+                if isinstance(item := getattr(owner, "mister_sram_receipt", None), Future)}
+
+    def _mister_operation_busy(self) -> bool:
+        return (getattr(self, "_mister_exit_pending", False)
+                or getattr(self, "game_library_launching", False)
+                or getattr(self, "save_file_import_thread", None) is not None
+                or any(not receipt.done() for receipt in self._mister_save_receipts()))
+
+    def _pause_for_mister_switch(self, target: tuple, *, completed_before=None) -> TrackerWorker | None:
+        """Wait off the UI thread. An SRAM flush needs the live bridge to verify memory."""
+        deadline = time.monotonic() + 45
+        waiting = False
+
+        # A previous, already reported failure should not permanently lock Play.
+        finished = (completed_before if completed_before is not None
+                    else {item for item in self._mister_save_receipts() if item.done()})
+        while time.monotonic() < deadline:
+            self._check_mister_target(target)
+            current = self._mister_save_receipts()
+            if any(not item.done() for item in current):
+                if not waiting:
+                    self.root.after(0, lambda: self.status_var.set(
+                        self._translate_ui_text("Waiting for MiSTer to finish saving SRAM…")
+                    ))
+                    waiting = True
+                time.sleep(0.05)
+                continue
+            if any(not item.result() for item in current - finished):
+                raise RuntimeError("MiSTer could not verify the pending SRAM save. Check your progress before retrying.")
+            paused = self._pause_tracker_bridge_for_fxpak_files()
+            try:
+                self._check_mister_target(target)
+                # A final gameplay sample may have queued a checkpoint between
+                # the first check and the bridge releasing its connection.
+                if self._mister_save_receipts() == current:
+                    return paused
+            except Exception:
+                self._resume_tracker_bridge_after_fxpak_files(paused)
+                raise
+            self._resume_tracker_bridge_after_fxpak_files(paused)
+        raise RuntimeError("MiSTer is still saving SRAM. Wait for the dashboard to confirm the save and try again.")
+
     def _launch_catalog_game(
         self,
         game: dict[str, Any],
     ) -> bool:
+        if getattr(self, "_mister_exit_pending", False) or getattr(self, "_mister_setup_busy", False):
+            return False
         selected_platform = self.platform_var.get().strip() or "FXPAK Pro"
+        target = self._mister_launch_target() if selected_platform == "MiSTer" else None
         game = dict(game)
         title = str(game.get("title", "Unknown"))
         current_title = str(
@@ -105761,10 +106672,16 @@ class TrackerApp:
             game["_mister_use_retroachievements_core"] = bool(
                 launch_with_achievements
             )
-        if self.game_library_launching:
+        if (self.platform_var.get().strip() or "FXPAK Pro") != selected_platform or (
+                target and target != self._mister_launch_target()):
+            self.status_var.set("The selected console changed. Check the profile and press Play again.")
+            return False
+        if (self.game_library_launching or getattr(self, "_mister_exit_pending", False)
+                or getattr(self, "_mister_setup_busy", False)
+                or getattr(self, "save_file_import_thread", None) is not None):
             messagebox.showinfo(
                 selected_platform,
-                "A game launch is already in progress.",
+                "A game launch or save import is already in progress.",
                 parent=self.game_library_dialog or self.root,
             )
             return False
@@ -105780,7 +106697,7 @@ class TrackerApp:
 
         launch_thread = threading.Thread(
             target=self._launch_catalog_game_thread,
-            args=(dict(game),),
+            args=(dict(game), selected_platform, target),
             daemon=True,
         )
         launch_thread.start()
@@ -105798,6 +106715,10 @@ class TrackerApp:
         ):
             return None
         if not worker.pause_connection(timeout=15.0):
+            if self.config.get("selected_platform") == "MiSTer":
+                raise RuntimeError(
+                    "MiSTer tracking did not pause in time. Select Refresh and try again."
+                )
             raise RuntimeError(
                 self._translate_ui_text(
                     "The live tracker could not release the FXPAK Pro "
@@ -105843,8 +106764,11 @@ class TrackerApp:
     def _launch_catalog_game_thread(
         self,
         game: dict[str, Any],
+        selected_platform: str | None = None,
+        expected_target: tuple | None = None,
     ) -> None:
         paused_worker: TrackerWorker | None = None
+        resume_on_ui = False
         try:
             guard_retroarch_input = bool(
                 game.pop("_guard_retroarch_launch_input", False)
@@ -105852,31 +106776,40 @@ class TrackerApp:
             force_fresh_retroarch = bool(
                 game.pop("_retroarch_force_fresh_process", False)
             )
-            selected_platform = (
-                self.platform_var.get().strip() or "FXPAK Pro"
-            )
+            selected_platform = selected_platform or self.platform_var.get().strip() or "FXPAK Pro"
             if guard_retroarch_input and selected_platform == "RetroArch":
                 self._wait_for_retroarch_launch_input_release()
             if force_fresh_retroarch and selected_platform == "RetroArch":
                 game["_retroarch_force_fresh_process"] = True
-            if (self.platform_var.get().strip() or "FXPAK Pro") in {
-                "FXPAK Pro",
-                "MiSTer",
-            }:
+            if selected_platform == "MiSTer":
+                expected_target = expected_target or self._mister_launch_target()
+                paused_worker = self._pause_for_mister_switch(expected_target)
+            elif selected_platform == "FXPAK Pro":
                 paused_worker = self._pause_tracker_bridge_for_fxpak_files()
-            result = self._run_fxpak_game_launch(game)
-            self.root.after(
-                0,
-                lambda: self._finish_catalog_game_launch(
-                    game,
-                    result,
-                    None,
-                ),
-            )
+            result = self._run_fxpak_game_launch(game, selected_platform, expected_target)
+            if result:
+                result["launch_platform"] = selected_platform
+                if expected_target:
+                    result["target"] = expected_target
+
+            def finish() -> None:
+                try:
+                    self._finish_catalog_game_launch(game, result, None)
+                finally:
+                    if expected_target:
+                        self._resume_tracker_bridge_after_fxpak_files(paused_worker)
+
+            self.root.after(0, finish)
+            resume_on_ui = expected_target is not None
         except Exception as error:
+            detail = str(error).strip() or type(error).__name__
+            if selected_platform == "MiSTer":
+                if isinstance(error, (EOFError, TimeoutError)):
+                    detail = "The MiSTer connection closed or timed out. Check the console and retry."
+                append_error_log("MiSTer game launch", detail)
             self.root.after(
                 0,
-                lambda launch_error=str(error): (
+                lambda launch_error=detail: (
                     self._finish_catalog_game_launch(
                         game,
                         None,
@@ -105885,18 +106818,36 @@ class TrackerApp:
                 ),
             )
         finally:
-            self._resume_tracker_bridge_after_fxpak_files(paused_worker)
+            if not resume_on_ui:
+                self._resume_tracker_bridge_after_fxpak_files(paused_worker)
 
     def _finish_catalog_game_launch(
         self,
         game: dict[str, Any],
-        result: dict[str, str] | None,
+        result: dict[str, Any] | None,
         error: str | None,
     ) -> None:
-        self.game_library_launching = False
+        try:
+            self._apply_catalog_game_launch(game, result, error)
+        finally:
+            self.game_library_launching = False
+
+    def _apply_catalog_game_launch(self, game, result, error) -> None:
         title = str(game.get("title", "Unknown"))
 
-        if error:
+        if result:
+            # A USB device's reported name need not be the platform name.
+            origin = result.get("launch_platform") or result.get("device")
+            if origin in PLATFORM_OPTIONS and (
+                origin != self.platform_var.get().strip()
+                or origin != self.config.get("selected_platform", origin)
+            ):
+                if not game.get("_non_smw_rom"):
+                    self._finish_hot_potato_launch(game, "The platform changed during launch.")
+                return
+
+        if error is not None or not result:
+            error = error or "The launcher returned no result. Check the connection and try again."
             message = f'Could not launch "{title}": {error}'
             if hasattr(self, "game_library_status_var"):
                 self.game_library_status_var.set(message)
@@ -105910,9 +106861,68 @@ class TrackerApp:
                 self._finish_hot_potato_launch(game, error)
             return
 
-        result = result or {}
+        if result.get("device") == "MiSTer":
+            target = result.get("target") or self._mister_launch_target()
+
+            def changed() -> bool:
+                tracking_config = getattr(self.worker, "config", None)
+                same_tracker = (not isinstance(tracking_config, dict)
+                                or tracking_config.get("selected_platform") != "MiSTer"
+                                or platform_mapping_key(tracking_config, "MiSTer")
+                                == platform_mapping_key(self.config, "MiSTer"))
+                if (self.platform_var.get().strip() == "MiSTer"
+                        and same_tracker
+                        and self.config.get("selected_platform", "MiSTer") == "MiSTer"
+                        and target == self._mister_launch_target()
+                        and result.get("host") == normalize_mister_host(self.config.get("mister_host", "MiSTer"))):
+                    return False
+                reason = "The selected console changed during the launch. Check MiSTer."
+                self.status_var.set(reason)
+                if hasattr(self, "game_library_status_var"):
+                    self.game_library_status_var.set(reason)
+                if not game.get("_non_smw_rom"):
+                    self._finish_hot_potato_launch(game, reason)
+                return True
+
+            if changed():
+                return
+            if result.get("confirmation") == "core":
+                # Stock Main may have file logging disabled. Never use the
+                # previous game's hint as proof that the new one opened.
+                hints = dict(self.config.get("platform_last_roms") or {})
+                hints.pop("MiSTer", None)
+                hints.pop(platform_mapping_key(self.config, "MiSTer"), None)
+                self.config["platform_last_roms"] = hints
+                if self.worker:
+                    self.worker.config["platform_last_roms"] = dict(hints)
+                details = ""
+                if result.get("core") and result.get("slot") in (0, 1):
+                    details = f'{result["core"]} · Slot {result["slot"]}\n\n'
+                confirmed = self._ask_localized_yes_no(
+                    "MiSTer",
+                    f'The SNES core opened, but MiSTer did not report a game.\n\n'
+                    f'{details}'
+                    f'Is "{title}" running on your TV?',
+                    parent=self.game_library_dialog or self.root,
+                )
+                if changed():
+                    return
+                if not confirmed:
+                    message = (
+                        f'MiSTer could not confirm "{title}". '
+                        "Try opening the ROM directly from the SNES core."
+                    )
+                    if hasattr(self, "game_library_status_var"):
+                        self.game_library_status_var.set(message)
+                    self.status_var.set(message)
+                    if not bool(game.get("_non_smw_rom")):
+                        self._finish_hot_potato_launch(game, message)
+                    return
+
         rom_path = str(result.get("path", ""))
         method = str(result.get("method", "platform launcher"))
+        if result.get("core"):
+            method += f' ({result["core"]})'
         message = (
             f'Launched "{title}" from {rom_path or "the selected platform"}.'
         )
@@ -105959,7 +106969,9 @@ class TrackerApp:
             last_roms = self.config.get("platform_last_roms", {})
             if not isinstance(last_roms, dict):
                 last_roms = {}
-            last_roms[selected_platform] = {
+            if selected_platform == "MiSTer":
+                last_roms.pop("MiSTer", None)
+            last_roms[platform_mapping_key(self.config, selected_platform)] = {
                 "title": title,
                 "path": rom_path,
                 "updated": datetime.now(timezone.utc).isoformat(),
@@ -105979,6 +106991,8 @@ class TrackerApp:
         self,
         game: dict[str, Any],
     ) -> str:
+        if game.get("_non_smw_rom") and game.get("id"):
+            return "rom:" + str(game["id"])
         smwc_id = str(game.get("smwc_id", "")).strip()
         if smwc_id:
             return "smwc:" + smwc_id
@@ -105993,12 +107007,17 @@ class TrackerApp:
         all_mappings = self.config.get("platform_rom_mappings", {})
         if not isinstance(all_mappings, dict):
             all_mappings = {}
-        platform_mappings = all_mappings.get(platform, {})
-        if not isinstance(platform_mappings, dict):
-            platform_mappings = {}
+        platform_mappings = dict(platform_mapping(self.config, all_mappings, platform))
         platform_mappings[self._catalog_mapping_key(game)] = rom_path
-        all_mappings[platform] = platform_mappings
+        if platform == "MiSTer":
+            self._keep_distinct_mister_mappings(platform_mappings)
+            getattr(self, "_mister_missing_paths", set()).discard(
+                (self._mister_launch_target(), self._catalog_mapping_key(game))
+            )
+        all_mappings[platform_mapping_key(self.config, platform)] = platform_mappings
         self.config["platform_rom_mappings"] = all_mappings
+        if getattr(self, "worker", None):
+            self.worker.config["platform_rom_mappings"] = dict(all_mappings)
         try:
             save_config(self.config)
         except OSError:
@@ -106011,7 +107030,7 @@ class TrackerApp:
     ) -> tuple[Path, str]:
         all_mappings = self.config.get("platform_rom_mappings", {})
         if isinstance(all_mappings, dict):
-            platform_mappings = all_mappings.get(platform, {})
+            platform_mappings = platform_mapping(self.config, all_mappings, platform)
             if isinstance(platform_mappings, dict):
                 mapped_text = str(
                     platform_mappings.get(
@@ -106046,41 +107065,34 @@ class TrackerApp:
                 "Set the local ROM library folder in Settings first."
             )
 
-        target_title = str(game.get("title", ""))
-        target_key = normalize_title(target_title)
-        target_exact_key = unicodedata.normalize(
-            "NFKC",
-            target_title,
-        ).strip().casefold()
-        best_path: Path | None = None
-        best_score = 0.0
+        target_title = str(game.get("title") or "").strip()
+        number = str(game.get("smwc_id") or "").strip()
+        if number:
+            # Only probe the selected entry. Checking every indexed OneDrive file on
+            # every launch can take minutes on a large library.
+            root = rom_builder_detect_library_root(library_folder)
+            indexed = rom_builder_load_existing_index(root, only_id=number).get(number)
+            if (indexed and indexed.suffix.casefold() in LOCAL_PLAY_ROM_SUFFIXES
+                    and indexed.is_file()):
+                return indexed, "SMW Central ID in library index"
+        # A near match can boot a sequel under the requested cartridge's save name.
+        # Keep region/revision suffixes and punctuation significant for file operations.
+        game = self._distinct_library_game(game)
+        allowed = rom_builder_local_filename_keys(game)
+        matches = []
         for candidate in library_folder.rglob("*"):
-            if (
-                not candidate.is_file()
-                or candidate.suffix.casefold()
-                not in {".sfc", ".smc", ".fig", ".bin"}
-            ):
-                continue
-            candidate_exact_key = unicodedata.normalize(
-                "NFKC",
-                candidate.stem,
-            ).strip().casefold()
-            if target_exact_key and candidate_exact_key == target_exact_key:
-                return candidate, "exact local filename match"
-            candidate_key = normalize_title(
-                clean_rom_filename(candidate.name)
+            if (candidate.suffix.casefold() in LOCAL_PLAY_ROM_SUFFIXES
+                    and rom_builder_exact_filename_key(candidate.stem) in allowed
+                    and candidate.is_file()):
+                matches.append(candidate)
+        if len(matches) == 1:
+            return matches[0], "exact local filename match"
+        if len(matches) > 1:
+            raise RuntimeError(f'Multiple ROMs match "{target_title}". Keep one copy or select a specific ROM.')
+        if game.get("_distinct_rom_stem"):
+            raise FileNotFoundError(
+                f'Multiple games share this filename. Name the correct local ROM "{game["_distinct_rom_stem"]}.sfc" and retry.'
             )
-            if not candidate_key:
-                continue
-            if candidate_key == target_key:
-                return candidate, "exact local filename match"
-            score = SequenceMatcher(None, target_key, candidate_key).ratio()
-            if score > best_score:
-                best_score = score
-                best_path = candidate
-
-        if best_path is not None and best_score >= 0.72:
-            return best_path, f"closest local filename match ({best_score:.0%})"
         raise FileNotFoundError(
             f'No local ROM matching "{game.get("title", "Unknown")}" '
             f"was found under {library_folder}."
@@ -106119,50 +107131,6 @@ class TrackerApp:
             "yes",
             "on",
         }
-
-    @staticmethod
-    def _existing_named_save(
-        root: Path,
-        rom_stem: str,
-    ) -> Path | None:
-        """Find an existing save without allowing an unbounded drive scan."""
-        if not root.is_dir():
-            return None
-        wanted = str(rom_stem).casefold()
-        matches: list[Path] = []
-        visited = 0
-        pending: list[Path] = [root]
-        while pending and visited < 20000:
-            folder = pending.pop(0)
-            try:
-                entries = list(folder.iterdir())
-            except OSError:
-                continue
-            for entry in entries:
-                visited += 1
-                if visited >= 20000:
-                    break
-                try:
-                    if entry.is_dir() and not entry.is_symlink():
-                        pending.append(entry)
-                    elif (
-                        entry.is_file()
-                        and entry.suffix.casefold() in {".srm", ".sav"}
-                        and entry.stem.casefold() == wanted
-                    ):
-                        matches.append(entry)
-                except OSError:
-                    continue
-        if not matches:
-            return None
-        return min(
-            matches,
-            key=lambda path: (
-                0 if path.suffix.casefold() == ".srm" else 1,
-                len(path.parts),
-                str(path).casefold(),
-            ),
-        )
 
     def _retroarch_core_save_folder_name(
         self,
@@ -106216,7 +107184,7 @@ class TrackerApp:
             values,
             "savefiles_in_content_dir",
         ):
-            save_root = rom_path.parent
+            return rom_path.with_suffix(".srm"), match_method
         else:
             configured_root = str(
                 values.get("savefile_directory", "")
@@ -106236,10 +107204,8 @@ class TrackerApp:
                     else rom_path.parent
                 )
 
-        existing = self._existing_named_save(save_root, rom_path.stem)
-        if existing is not None:
-            return existing, match_method
-
+        # Same-named saves in sibling content or core folders belong to
+        # different games. Only the selected ROM's configured path is valid.
         destination_folder = save_root
         if self._retroarch_setting_enabled(
             values,
@@ -106269,12 +107235,34 @@ class TrackerApp:
             suffix += 1
         return candidate
 
+    @staticmethod
+    def _check_import_size(payload: bytes, expected: int, source: str = "existing save") -> None:
+        if len(payload) != expected:
+            raise ValueError(
+                f"The imported save contains {len(payload):,} bytes. The {source} "
+                f"uses {expected:,} bytes. These sizes differ, possibly due to "
+                "padding or a different game version. No save was replaced."
+            )
+
+    @staticmethod
+    def _write_verified_save_copy(path: Path, data: bytes) -> None:
+        with path.open("xb") as output:
+            output.write(data)
+            output.flush()
+            os.fsync(output.fileno())
+        if path.read_bytes() != data:
+            raise RuntimeError(f"Could not verify the save copy at {path}. No save was replaced.")
+
     @classmethod
     def _install_local_save_file(
         cls,
         source: Path,
         destination: Path,
+        *,
+        payload: bytes | None = None,
     ) -> Path | None:
+        if payload is None:
+            payload, _ = cls._normalized_snes_save_payload(source)
         destination.parent.mkdir(parents=True, exist_ok=True)
         try:
             same_file = source.resolve() == destination.resolve()
@@ -106285,37 +107273,146 @@ class TrackerApp:
                 "The selected file is already the save file used by this hack."
             )
         backup: Path | None = None
-        if destination.is_file():
+        try:
+            expected = destination.stat().st_size
+        except FileNotFoundError:
+            expected = None
+        if expected is not None:
+            cls._check_import_size(payload, expected)
+            existing = destination.read_bytes()
+            cls._check_import_size(payload, len(existing))
             backup = cls._save_import_backup_path(destination)
-            shutil.copy2(destination, backup)
+            cls._write_verified_save_copy(backup, existing)
         temporary = destination.with_name(
-            f".{destination.name}.{os.getpid()}.smw-import.tmp"
+            f".{secrets.token_hex(12)}.smw-import.tmp"
         )
         try:
-            shutil.copyfile(source, temporary)
+            cls._write_verified_save_copy(temporary, payload)
+            if backup is not None:
+                if destination.read_bytes() != existing:
+                    raise RuntimeError("The original save changed during import. No save was replaced.")
+            elif destination.exists():
+                raise RuntimeError("A save appeared during import. No save was replaced.")
             os.replace(temporary, destination)
         finally:
             temporary.unlink(missing_ok=True)
         return backup
 
+    def _fxpak_name_owners(self):
+        """Index SRAM stems once per catalog, including legacy ID mappings on this card."""
+        catalog = getattr(self, "hack_catalog", None) or ()
+        imported = getattr(self, "non_smw_rom_library", None) or ()
+        runtime = getattr(self, "fxpak_path_map", None)
+        saved = getattr(self, "config", {}).get("fxpak_rom_mappings")
+        sources = (catalog, imported, runtime, saved)
+        counts = tuple(len(source or ()) for source in sources)
+        cache = getattr(self, "_fxpak_name_index", None)
+        if cache and cache[1] == counts and all(a is b for a, b in zip(cache[0], sources)):
+            return cache[2]
+
+        names, assigned, paths = {}, {}, {}
+        for group in (catalog, imported):
+            for entry in group:
+                if not isinstance(entry, dict) or not entry.get("title"):
+                    continue
+                key = self._catalog_mapping_key(entry)
+                stem = PurePosixPath(rom_builder_fxpak_filename(entry)).stem.casefold()
+                names.setdefault(stem, set()).add(key)
+                path = str(entry.get("rom_path") or "").strip()
+                if path.startswith("/") and not self._mister_catalog_rom_path(path):
+                    paths[key] = path
+        for mappings in (runtime, saved):
+            if isinstance(mappings, dict):
+                for key, value in mappings.items():
+                    key = str(key).casefold().strip()
+                    path = str(value or "").strip()
+                    # The database also emits weak title/normalized aliases for the same ROM.
+                    if key.startswith(("smwc:", "rom:")) and path and not self._mister_catalog_rom_path(path):
+                        paths[key] = self._normalize_fxpak_sd_path(path)
+        for key, path in paths.items():
+            assigned.setdefault(PurePosixPath(path).stem.casefold(), set()).add(key)
+        ambiguous = getattr(self, "config", {}).get("fxpak_ambiguous_sram_stems")
+        if isinstance(ambiguous, list):
+            for stem in ambiguous:
+                assigned.setdefault(str(stem), set()).add("unknown")
+        index = names, assigned, paths
+        self._fxpak_name_index = (sources, counts, index)
+        return index
+
+    def _remember_ambiguous_fxpak_names(self):
+        # Repairing one mapping must not turn the remaining claimant into a
+        # trusted owner of a previously shared ROM on the next launch/restart.
+        _, assigned, _ = self._fxpak_name_owners()
+        self.config["fxpak_ambiguous_sram_stems"] = sorted(
+            stem for stem, owners in assigned.items() if len(owners) > 1 or "unknown" in owners
+        )
+
+    def _fxpak_identity_game(self, game):
+        """Keep a single legacy owner, but never guess which shared ROM or save to use."""
+        names, assigned, paths = self._fxpak_name_owners()
+        key = self._catalog_mapping_key(game)
+        bare = PurePosixPath(rom_builder_fxpak_filename(game)).stem
+        stem = bare.casefold()
+        owners = assigned.get(stem) or names.get(stem)
+        distinct = bool(owners and owners != {key})
+        rejected = False
+        mapped = paths.get(key) or str(game.get("rom_path") or game.get("path") or "").strip()
+        if self._mister_catalog_rom_path(mapped) or not mapped.startswith("/"):
+            mapped = ""
+        if mapped:
+            mapped_stem = PurePosixPath(mapped).stem.casefold()
+            mapped_owners = assigned.get(mapped_stem) or names.get(mapped_stem)
+            tag = re.search(r"\[smwc #?(\d+)\]$", mapped_stem)
+            if ((mapped_owners and mapped_owners != {key})
+                    or (tag and key != "smwc:" + tag.group(1))):
+                rejected = True
+                mapped = ""
+            elif tag and mapped_stem == mister_distinct_rom_stem(game).casefold():
+                distinct = True
+
+        result = dict(game, rom_path=mapped)
+        result.pop("_fxpak_rom_stem", None)
+        if distinct:
+            result["_fxpak_rom_stem"] = mister_distinct_rom_stem(game)
+        elif rejected or names.get(stem, set()) - {key} or game.get("_distinct_rom_stem"):
+            # A bare path already assigned to this ID keeps its original SRAM.
+            result["_fxpak_rom_stem"] = bare
+        if not result["rom_path"]:
+            result["rom_path"] = self._fxpak_scanned_path(result)
+        return result
+
+    def _fxpak_scanned_path(self, game: dict[str, Any]) -> str:
+        """Return only a unique card file with this game's current safe name."""
+        inventory = getattr(self, "_fxpak_card_inventory", None)
+        if inventory is None or not game.get("smwc_id"):
+            return ""
+        return inventory.unique_path(rom_builder_fxpak_relative_rom_path(game).name)
+
+    def _fxpak_missing_from_scan(self, identity: dict[str, Any]) -> bool:
+        """A successful scan overrides old hints without forgetting their save names."""
+        inventory = getattr(self, "_fxpak_card_inventory", None)
+        if inventory is None or not identity.get("smwc_id"):
+            return False
+        path = identity["rom_path"]
+        if path:
+            return inventory.excludes(path) and not self._fxpak_scanned_path(identity)
+        expected = rom_builder_fxpak_relative_rom_path(identity)
+        return inventory.excludes(str(PurePosixPath(self._fxpak_usb_rom_folder()) / expected))
+
+    def _update_fxpak_card_inventory(self, paths: Iterable[str], *, removed: bool = False) -> None:
+        inventory = getattr(self, "_fxpak_card_inventory", None)
+        if inventory is not None:
+            inventory.update(paths, removed=removed)
+        self._catalog_playable_filter_cache = None
+
     def _fxpak_remote_rom_path_for_game(
         self,
         game: dict[str, Any],
     ) -> str:
-        for key in ("rom_path", "path"):
-            candidate = str(game.get(key, "")).strip()
-            if candidate.startswith("/"):
-                return self._normalize_fxpak_sd_path(candidate)
-        mappings = self.config.get("fxpak_rom_mappings", {})
-        if isinstance(mappings, dict):
-            mapped = str(
-                mappings.get(self._catalog_mapping_key(game), "")
-            ).strip()
-            if mapped:
-                return self._normalize_fxpak_sd_path(mapped)
-        sd_root = self._normalize_fxpak_sd_path(
-            str(self.config.get("fxpak_sd_root", "/All_Hacks"))
-        )
+        game = self._fxpak_identity_game(game)
+        if game["rom_path"]:
+            return self._normalize_fxpak_sd_path(game["rom_path"])
+        sd_root = self._fxpak_usb_rom_folder()
         relative = rom_builder_fxpak_relative_rom_path(game).as_posix()
         return self._normalize_fxpak_sd_path(
             sd_root.rstrip("/") + "/" + relative
@@ -106333,15 +107430,7 @@ class TrackerApp:
         hack_folder = Path(folder_text)
         if not hack_folder.is_dir():
             return None
-        card_root: Path | None = None
-        current = hack_folder
-        for _level in range(5):
-            if (current / "sd2snes").is_dir():
-                card_root = current
-                break
-            if current.parent == current:
-                break
-            current = current.parent
+        card_root = self._fxpak_firmware_root(hack_folder)
         if card_root is None:
             normalized_name = re.sub(
                 r"[^a-z0-9]+",
@@ -106354,62 +107443,116 @@ class TrackerApp:
             return None
         return card_root / "sd2snes" / "saves" / save_name
 
+    def _read_fxpak_save(self, ws: websocket.WebSocket, path: str) -> bytes:
+        """USB2SNES GetFile returns a hexadecimal length, then binary frames."""
+        self._fxpak_request(ws, "GetFile", [path])
+        result = json.loads(ws.recv()).get("Results")
+        if (not isinstance(result, list) or len(result) != 1
+                or not re.fullmatch(r"(?:0[xX])?[0-9a-fA-F]{1,8}", str(result[0]))):
+            raise RuntimeError("FXPAK Pro did not report a valid save length.")
+        size = int(str(result[0]), 16)
+        if not 0 < size <= (1024 * 1024) + 512:
+            raise RuntimeError(f"Cannot verify an FXPAK Pro save of {size:,} bytes.")
+        data = bytearray()
+        while len(data) < size:
+            frame = ws.recv()
+            if not isinstance(frame, bytes) or not frame or len(data) + len(frame) > size:
+                raise RuntimeError("FXPAK Pro returned an incomplete or invalid save.")
+            data.extend(frame)
+        return bytes(data)
+
     def _put_fxpak_save_file(
         self,
         ws: websocket.WebSocket,
         source: Path,
         remote_path: str,
-    ) -> bool:
-        """Replace one small save through QUsb2Snes; return whether it existed."""
-        normalized = self._normalize_fxpak_sd_path(remote_path)
-        parent = self._normalize_fxpak_sd_path(
-            str(PurePosixPath(normalized).parent)
-        )
-        filename = PurePosixPath(normalized).name
+        *,
+        payload: bytes | None = None,
+    ) -> Path | None:
+        """Back up to the PC and verify a staged save before changing the card."""
+        if payload is None:
+            payload, _ = self._normalized_snes_save_payload(source)
+        destination = self._normalize_fxpak_sd_path(remote_path)
+        parent = str(PurePosixPath(destination).parent)
+        filename = PurePosixPath(destination).name
+        if (parent != "/sd2snes/saves" or len(destination.encode()) >= 256
+                or not filename.isprintable() or not filename.casefold().endswith(".srm")):
+            raise ValueError("The FXPAK save path is invalid or too long.")
+        tag = secrets.token_hex(8)
+        staged = f"{parent}/new-{tag}.tmp"
+        previous = f"{parent}/old-{tag}.tmp"
         self._ensure_fxpak_usb_folder(ws, parent)
-        entries = self._fxpak_directory_entries(ws, parent)
-        existed = any(
-            not is_directory and name.casefold() == filename.casefold()
-            for name, is_directory in entries
-        )
-        if existed:
-            self._fxpak_request(ws, "Remove", [normalized])
-            self._fxpak_request(ws, "Info")
-            confirmation = json.loads(ws.recv())
-            if not isinstance(confirmation.get("Results"), list):
-                raise RuntimeError(
-                    "QUsb2Snes did not confirm removal of the old save."
-                )
-        file_size = int(source.stat().st_size)
-        self._fxpak_request(
-            ws,
-            "PutFile",
-            [normalized, format(file_size, "x")],
-        )
-        with source.open("rb") as source_file:
-            for chunk in iter(lambda: source_file.read(1024), b""):
-                ws.send_binary(chunk)
-        self._fxpak_request(ws, "Info")
-        confirmation = json.loads(ws.recv())
-        if not isinstance(confirmation.get("Results"), list):
+
+        def inventory() -> set[str]:
+            entries = self._fxpak_directory_entries(ws, parent)
+            if any(is_dir and name.casefold() == filename.casefold() for name, is_dir in entries):
+                raise RuntimeError("The FXPAK save path points to a folder.")
+            return {name.casefold() for name, _ in entries}
+
+        def rename(path: str, new_path: str) -> None:
+            # FXPAK Rename takes a path and a new basename in the same folder.
+            self._fxpak_request(ws, "Rename", [path, PurePosixPath(new_path).name])
+            files = inventory()
+            if (PurePosixPath(new_path).name.casefold() not in files
+                    or PurePosixPath(path).name.casefold() in files):
+                raise RuntimeError("The FXPAK bridge could not confirm the file rename.")
+
+        backup = None
+        original = None
+        files = inventory()
+        if filename.casefold() in files:
+            original = self._read_fxpak_save(ws, destination)
+            self._check_import_size(payload, len(original))
+            directory = APP_DATA_DIR / "FXPAK SRAM Backups"
+            directory.mkdir(parents=True, exist_ok=True)
+            safe_name = re.sub(r'[<>:"/\\|?*]', "_", PurePosixPath(filename).stem)[:80]
+            backup = directory / f"{datetime.now():%Y%m%d-%H%M%S}-{tag}-{safe_name}.srm"
+            self._write_verified_save_copy(backup, original)
+        if any(PurePosixPath(path).name.casefold() in files for path in (staged, previous)):
+            raise RuntimeError("A temporary save path is in use. Retry the import.")
+
+        try:
+            self._fxpak_request(ws, "PutFile", [staged, format(len(payload), "x")])
+            for offset in range(0, len(payload), 1024):
+                ws.send_binary(payload[offset:offset + 1024])
+            if self._read_fxpak_save(ws, staged) != payload:
+                raise RuntimeError("The staged FXPAK save failed verification.")
+            if original is not None:
+                if self._read_fxpak_save(ws, destination) != original:
+                    raise RuntimeError("The existing FXPAK save changed during import.")
+                rename(destination, previous)
+            elif filename.casefold() in inventory():
+                raise RuntimeError("A save appeared during import. No save was replaced.")
+            rename(staged, destination)
+            if self._read_fxpak_save(ws, destination) != payload:
+                raise RuntimeError("The imported FXPAK save failed verification.")
+        except Exception as error:
+            # Never retry an ambiguous write or rename. The bridge may be out
+            # of sync, or the console may already have switched to another card.
+            detail = f" Original save backed up at {backup}." if backup else ""
             raise RuntimeError(
-                "QUsb2Snes did not confirm the imported save file."
-            )
-        entries = self._fxpak_directory_entries(ws, parent)
-        if not any(
-            not is_directory and name.casefold() == filename.casefold()
-            for name, is_directory in entries
-        ):
-            raise RuntimeError(
-                "The FXPAK Pro did not show the imported save on its SD card."
-            )
-        return existed
+                f"{str(error) or type(error).__name__}{detail} "
+                "Check the card before retrying. If USB file access is limited, "
+                "mount the FXPAK SD card on this PC to import."
+            ) from error
+        if original is not None:
+            # The live save has never been removed. Both it and the PC backup
+            # were read back successfully. Only the temporary copy is disposable.
+            try:
+                if self._read_fxpak_save(ws, previous) == original:
+                    self._fxpak_request(ws, "Remove", [previous])
+            except Exception:
+                pass
+        return backup
 
     def _perform_fxpak_save_import(
         self,
         game: dict[str, Any],
         source: Path,
+        *,
+        prepared: tuple[bytes, bool] | None = None,
     ) -> dict[str, str]:
+        payload, normalized = prepared or self._normalized_snes_save_payload(source)
         remote_rom = self._fxpak_remote_rom_path_for_game(game)
         save_name = PurePosixPath(remote_rom).stem + ".srm"
         mounted_destination = self._fxpak_mounted_save_destination(save_name)
@@ -106417,10 +107560,12 @@ class TrackerApp:
             backup = self._install_local_save_file(
                 source,
                 mounted_destination,
+                payload=payload,
             )
             return {
                 "destination": str(mounted_destination),
                 "backup": str(backup or ""),
+                "normalized": "true" if normalized else "",
             }
 
         websocket_url = str(
@@ -106436,23 +107581,33 @@ class TrackerApp:
             "FXPAK Pro",
         )
         remote_save = "/sd2snes/saves/" + save_name
+        # The websocket also has a per-read timeout. Bound the total time that
+        # slow transfers can keep the live tracker paused.
+        watchdog = threading.Timer(90, ws.shutdown)
+        watchdog.daemon = True
         try:
-            self._put_fxpak_save_file(ws, source, remote_save)
+            watchdog.start()
+            backup = self._put_fxpak_save_file(ws, source, remote_save, payload=payload)
         finally:
+            watchdog.cancel()
             try:
                 ws.close()
             except Exception:
                 pass
-        return {"destination": remote_save, "backup": ""}
+        return {"destination": remote_save, "backup": str(backup or ""),
+                "normalized": "true" if normalized else ""}
 
     def _mister_save_destination(
         self,
         game: dict[str, Any],
+        *,
+        storage_root: str = "/media/fat",
+        local_rom: Path | None = None,
     ) -> str:
         remote_rom = ""
         for key in ("rom_path", "path"):
             candidate = str(game.get(key, "")).strip().replace("\\", "/")
-            if candidate.startswith("/media/fat/games/SNES/"):
+            if re.match(r"^/media/(?:fat|usb[0-3])/games/SNES/", candidate):
                 remote_rom = candidate
                 break
         if not remote_rom:
@@ -106462,19 +107617,21 @@ class TrackerApp:
                     "/media/fat/games/SNES/SMW Stream Tracker",
                 )
             ).rstrip("/")
-            local_rom, _method = self._resolve_local_rom_path(game, "MiSTer")
+            if local_rom is None:
+                local_rom, _method = self._resolve_local_rom_path(game, "MiSTer")
             remote_rom = str(
                 PurePosixPath(remote_root)
-                / mister_safe_rom_filename(game, local_rom.suffix)
+                / self._mister_rom_filename(game, local_rom.suffix)
             )
         # MiSTer Main's FileGenerateSavePath intentionally strips every ROM
         # subfolder and uses only the ROM basename below saves/SNES.
-        return mister_sram_save_destination_for_rom_path(remote_rom)
+        return mister_sram_save_destination_for_rom_path(remote_rom, storage_root=storage_root)
 
     @staticmethod
     def _normalized_snes_save_payload(source: Path) -> tuple[bytes, bool]:
         """Return raw SNES SRAM bytes and whether a copier header was removed."""
-        payload = source.read_bytes()
+        with source.open("rb") as input_file:
+            payload = input_file.read((1024 * 1024) + 513)
         valid_sizes = {1 << exponent for exponent in range(7, 21)}
         if len(payload) in valid_sizes:
             return payload, False
@@ -106491,104 +107648,213 @@ class TrackerApp:
             "Save states are not supported."
         )
 
-    def _release_mister_save_for_import(self, client) -> None:
+    def _mister_import_menu_ready(self, sftp) -> bool:
+        core = self._mister_launch_marker(sftp, "/tmp/CORENAME")[1]
+        if core.casefold() != "menu":
+            return False
+        # Tracker builds remove this marker on unload. Stock Main never creates it.
+        try:
+            sftp.lstat("/tmp/smw_sram_session")
+        except FileNotFoundError:
+            return True
+        return False
+
+    def _release_mister_save_for_import(self, client, sftp, target) -> None:
         """Unload the active core so it cannot overwrite the imported SRAM."""
-        command = "load_core menu.rbf"
-        self._mister_run_checked(
-            client,
-            f"printf '%s\\n' {shlex.quote(command)} > /dev/MiSTer_cmd",
-            "MiSTer did not return to its menu before importing the save file.",
-        )
-        # Core shutdown can flush SRAM slightly after MiSTer accepts the menu
-        # command. Give it time to finish, then commit that write to storage.
-        time.sleep(2.0)
+        if not self._mister_import_menu_ready(sftp):
+            self._check_mister_target(target)
+            self._mister_run_checked(
+                client,
+                "test -p /dev/MiSTer_cmd && printf '%s\\n' "
+                "'load_core menu.rbf' 1<>/dev/MiSTer_cmd",
+                "MiSTer did not accept the command to return to its menu.",
+            )
+            deadline = time.monotonic() + 10
+            while not self._mister_import_menu_ready(sftp):
+                self._check_mister_target(target)
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(
+                        "Could not confirm that MiSTer returned to the menu. "
+                        "No save was replaced."
+                    )
+                time.sleep(0.2)
+        self._check_mister_target(target)
         self._mister_run_checked(
             client,
             "sync",
             "MiSTer could not flush the active save before importing it.",
         )
 
+    def _read_mister_import_destination(self, sftp, destination: str) -> bytes | None:
+        # Only an absent directory entry means a first import. If we found a
+        # file, even ENOENT during the read is a concurrent change, not a new save.
+        try:
+            info = sftp.lstat(destination)
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(info.st_mode):
+            raise RuntimeError(f"MiSTer save is not a regular file: {destination}")
+        return self._mister_sftp_read(
+            sftp, destination, maximum_bytes=MISTER_SRAM_SAVE_MAX_BYTES
+        )
+
+    def _replace_mister_import(self, client, sftp, staged, destination, target) -> None:
+        # Standard SFTP rename cannot replace an existing file. Never remove
+        # the current save to make room. Both paths are on the same filesystem.
+        replace = getattr(sftp, "posix_rename", None)
+        if replace is not None:
+            try:
+                replace(staged, destination)
+                return
+            except OSError as error:
+                # Paramiko can report SSH_FX_OP_UNSUPPORTED without an errno.
+                unsupported = error.errno in (errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP)
+                if error.errno is None:
+                    unsupported = str(error).strip().casefold() in (
+                        "operation unsupported", "operation not supported"
+                    )
+                if not unsupported:
+                    raise
+        self._check_mister_target(target)
+        self._mister_run_checked(
+            client,
+            f"mv -f {shlex.quote(staged)} {shlex.quote(destination)}",
+            "MiSTer could not replace the save file.",
+        )
+
     def _perform_mister_save_import(
         self,
         game: dict[str, Any],
         source: Path,
-    ) -> dict[str, str]:
-        payload, normalized = self._normalized_snes_save_payload(source)
-        destination = self._mister_save_destination(game)
-        host = normalize_mister_host(self.config.get("mister_host", "MiSTer"))
-        user = str(self.config.get("mister_ssh_user", "root")).strip() or "root"
+        *,
+        expected_target=None,
+        prepared: tuple[bytes, bool] | None = None,
+    ) -> dict[str, Any]:
+        target = expected_target if expected_target is not None else self._mister_launch_target()
+        self._check_mister_target(target)
+        payload, normalized = prepared or self._normalized_snes_save_payload(source)
+        game = dict(game)
+        connection = self.config.copy()
+        password = self.mister_session_password
+        host = normalize_mister_host(connection.get("mister_host", "MiSTer"))
+        user = str(connection.get("mister_ssh_user", "root")).strip() or "root"
         try:
-            port = int(self.config.get("mister_ssh_port", 22))
+            port = int(connection.get("mister_ssh_port", 22))
         except (TypeError, ValueError):
             port = 22
-        client = self._open_mister_ssh_client(
-            host,
-            user,
-            port,
-            self.mister_session_password,
-        )
+        self._check_mister_target(target)
+        client = self._open_mister_ssh_client(host, user, port, password)
         backup = ""
-        staged = destination + f".{os.getpid()}.smw-import.tmp"
-        try:
+        with _mister_transfer(client):
             self._verified_mister_peer(client)
-            self._release_mister_save_for_import(client)
+            self._check_mister_target(target, client=client)
             sftp = client.open_sftp()
+            pending = ""
             try:
-                self._mister_sftp_makedirs(
-                    sftp,
-                    str(PurePosixPath(destination).parent),
+                sftp.get_channel().settimeout(10)
+                storage_root = mister_storage_root(sftp)
+                remote_rom = self._mister_rom_on_card(sftp, game, storage_root=storage_root)
+                local_rom = None
+                if remote_rom:
+                    game["rom_path"] = remote_rom
+                else:
+                    # A stale remote path must never select a different save
+                    # from the one the local ROM will use on relaunch.
+                    for field in ("rom_path", "path"):
+                        if str(game.get(field) or "").replace("\\", "/").startswith("/media/"):
+                            game.pop(field)
+                    local_rom, _method = self._resolve_local_rom_path(game, "MiSTer")
+                destination = self._mister_save_destination(
+                    game, storage_root=storage_root, local_rom=local_rom,
                 )
-                try:
-                    existing = self._mister_sftp_read(
-                        sftp,
-                        destination,
-                        maximum_bytes=8 * 1024 * 1024,
-                    )
-                except OSError:
-                    existing = b""
-                if existing:
+                directory = PurePosixPath(destination).parent
+                tag = secrets.token_hex(6)
+                staged = str(directory / f".smw-import-{tag}.tmp")
+                self._check_mister_target(target)
+                self._release_mister_save_for_import(client, sftp, target)
+                self._check_mister_target(target)
+                if mister_storage_root(sftp) != storage_root:
+                    raise RuntimeError("MiSTer storage changed while returning to the menu. No save was replaced.")
+                self._mister_sftp_makedirs(sftp, str(directory))
+                existing = self._read_mister_import_destination(sftp, destination)
+                if existing is not None:
+                    self._check_import_size(payload, len(existing))
                     timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-                    backup = destination + f".backup-{timestamp}"
-                    self._mister_sftp_write(sftp, backup, existing)
-                self._mister_sftp_write(sftp, staged, payload)
-                try:
-                    sftp.remove(destination)
-                except OSError:
-                    pass
-                sftp.rename(staged, destination)
-                uploaded_payload = self._mister_sftp_read(
-                    sftp,
-                    destination,
-                    maximum_bytes=1024 * 1024,
-                )
-                if uploaded_payload != payload:
-                    raise RuntimeError(
-                        "MiSTer did not store the imported save file correctly."
+                    backup = destination + f".backup-{timestamp}-{tag}"
+                    self._check_mister_target(target)
+                    pending = str(directory / f".smw.backup-{tag}.part")
+                    self._mister_sftp_write(sftp, pending, existing)
+                    if self._mister_sftp_read(sftp, pending, maximum_bytes=len(existing)) != existing:
+                        raise RuntimeError("MiSTer could not verify the backup. No save was replaced.")
+                    self._check_mister_target(target)
+                    sftp.rename(pending, backup)
+                    pending = ""
+                else:
+                    # A first launch uploads the local ROM after importing its
+                    # save. Validate against that same cartridge before writing.
+                    expected_size = (
+                        mister_live_sram_size(None, local_rom, unknown=None)
+                        if local_rom is not None
+                        else mister_live_sram_size(sftp, remote_rom, unknown=None)
                     )
-            finally:
+                    if expected_size is not None:
+                        self._check_import_size(payload, expected_size, "game cartridge")
+                self._check_mister_target(target)
+                pending = staged
+                self._mister_sftp_write(sftp, staged, payload)
+                if self._mister_sftp_read(sftp, staged, maximum_bytes=len(payload)) != payload:
+                    raise RuntimeError("MiSTer could not verify the upload. No save was replaced.")
+                self._mister_run_checked(
+                    client, "sync", "MiSTer could not flush the upload and backup."
+                )
+                if self._read_mister_import_destination(sftp, destination) != existing:
+                    raise RuntimeError("The MiSTer save changed during import. No save was replaced.")
+                if not self._mister_import_menu_ready(sftp):
+                    raise RuntimeError("MiSTer left the menu during import. No save was replaced.")
+                if mister_storage_root(sftp) != storage_root:
+                    raise RuntimeError("MiSTer storage changed during import. No save was replaced.")
+                self._check_mister_target(target)
                 try:
-                    sftp.remove(staged)
-                except (OSError, UnboundLocalError):
-                    pass
+                    if existing is None:
+                        sftp.rename(staged, destination)
+                    else:
+                        self._replace_mister_import(client, sftp, staged, destination, target)
+                    pending = ""
+                    self._mister_run_checked(
+                        client, "sync", "MiSTer could not commit the imported save file."
+                    )
+                    if self._read_mister_import_destination(sftp, destination) != payload:
+                        raise RuntimeError("MiSTer did not store the imported save file correctly.")
+                except Exception as error:
+                    if backup:
+                        raise RuntimeError(f"{error} Original save backed up at {backup}.") from error
+                    raise
+            finally:
+                if pending:
+                    try:
+                        sftp.remove(pending)
+                    except Exception:
+                        # A dropped connection must not hide the original error
+                        # or the location of a completed recovery backup.
+                        pass
                 sftp.close()
-            self._mister_run_checked(
-                client,
-                "sync",
-                "MiSTer could not commit the imported save file.",
-            )
-        finally:
-            client.close()
         launch_error = ""
         try:
-            self._run_mister_game_launch(dict(game))
+            self._check_mister_target(target)
+            launch = self._run_mister_game_launch(
+                game, expected_target=target, expected_storage_root=storage_root,
+            )
+            if launch.get("confirmation") == "core":
+                launch_error = "MiSTer started the SNES core but could not confirm the game."
         except Exception as error:
-            launch_error = str(error)
+            launch_error = str(error).strip() or type(error).__name__
         return {
             "destination": destination,
             "backup": backup,
             "normalized": "true" if normalized else "",
             "relaunched": "true" if not launch_error else "",
             "launch_error": launch_error,
+            "launch": launch if not launch_error else None,
         }
 
     def _perform_save_file_import(
@@ -106596,17 +107862,23 @@ class TrackerApp:
         game: dict[str, Any],
         source: Path,
         platform: str,
+        *,
+        expected_target: tuple | None = None,
+        prepared: tuple[bytes, bool] | None = None,
     ) -> dict[str, str]:
+        prepared = prepared or self._normalized_snes_save_payload(source)
         if platform == "RetroArch":
             destination, _method = self._retroarch_save_destination(game)
-            backup = self._install_local_save_file(source, destination)
+            backup = self._install_local_save_file(source, destination, payload=prepared[0])
             return {
                 "destination": str(destination),
                 "backup": str(backup or ""),
+                "normalized": "true" if prepared[1] else "",
             }
         if platform == "MiSTer":
-            return self._perform_mister_save_import(game, source)
-        return self._perform_fxpak_save_import(game, source)
+            return self._perform_mister_save_import(game, source, expected_target=expected_target,
+                                                    prepared=prepared)
+        return self._perform_fxpak_save_import(game, source, prepared=prepared)
 
     def _import_save_file_for_game(
         self,
@@ -106615,14 +107887,17 @@ class TrackerApp:
         if not isinstance(game, dict):
             return
         active_thread = getattr(self, "save_file_import_thread", None)
-        if active_thread is not None and active_thread.is_alive():
+        if (active_thread is not None or getattr(self, "game_library_launching", False)
+                or getattr(self, "_mister_exit_pending", False)):
             self._show_localized_info(
                 "Import Save File",
-                "Another save-file import is already in progress.",
+                "A game launch or save import is already in progress.",
                 parent=self.root,
                 kind="warning",
             )
             return
+        platform = self.platform_var.get().strip() or "FXPAK Pro"
+        target = self._mister_launch_target() if platform == "MiSTer" else None
         selected_path = filedialog.askopenfilename(
             parent=self.root,
             title=self._translate_ui_text("Select Save File"),
@@ -106658,7 +107933,9 @@ class TrackerApp:
             )
             return
         try:
-            self._normalized_snes_save_payload(source)
+            # Keep the exact bytes the user approves even if the source file
+            # is moved, synced or modified while the confirmation is open.
+            prepared = self._normalized_snes_save_payload(source)
         except (OSError, ValueError) as error:
             self._show_localized_info(
                 "Save File Import Failed",
@@ -106683,7 +107960,6 @@ class TrackerApp:
             )
             record = merged
         title = str(record.get("title", "Unknown")).strip() or "Unknown"
-        platform = self.platform_var.get().strip() or "FXPAK Pro"
         warning = self._translate_ui_text(
             'Import the selected save for "{title}" on {platform}?\n\n'
             "Before continuing:\n"
@@ -106692,29 +107968,56 @@ class TrackerApp:
             "The imported file will be renamed to match this hack. If the app "
             "can access an existing save, it will also create an automatic "
             "backup before replacing it."
-        ).format(title=title, platform=platform)
+        ).format(title=title, platform=(f"MiSTer ({target[0]} · {target[1]})" if target else platform))
+        warning += "\n\n" + self._translate_ui_text(
+            "The imported save contains {size} bytes. Check that it matches the game version. "
+            "Without a previous save, the expected size may be unknown."
+        ).format(size=f"{len(prepared[0]):,}")
         if not self._ask_localized_yes_no(
             "Import Save File?",
             warning,
             parent=self.root,
         ):
             return
+        if (getattr(self, "game_library_launching", False)
+                or getattr(self, "_mister_exit_pending", False)
+                or getattr(self, "_mister_setup_busy", False)
+                or getattr(self, "save_file_import_thread", None) is not None
+                or (self.platform_var.get().strip() or "FXPAK Pro") != platform
+                or (target and target != self._mister_launch_target())):
+            self._show_localized_info(
+                "Import Save File", "The console changed or is busy. Check the profile and try again.",
+                parent=self.root, kind="warning",
+            )
+            return
         self.status_var.set(self._translate_ui_text("Importing Save File…"))
 
         def worker() -> None:
             paused_worker: TrackerWorker | None = None
+            finishing_on_ui = False
             try:
-                if platform in {"FXPAK Pro", "MiSTer"}:
+                if platform == "MiSTer":
+                    paused_worker = self._pause_for_mister_switch(target)
+                elif platform == "FXPAK Pro":
                     paused_worker = self._pause_tracker_bridge_for_fxpak_files()
                 result = self._perform_save_file_import(
                     record,
                     source,
                     platform,
+                    expected_target=target,
+                    prepared=prepared,
                 )
-                self.root.after(
-                    0,
-                    lambda: self._finish_save_file_import(title, result),
-                )
+                def finish() -> None:
+                    try:
+                        if result.get("launch"):
+                            self._apply_catalog_game_launch(record, result["launch"], None)
+                    finally:
+                        if platform == "MiSTer":
+                            self._resume_tracker_bridge_after_fxpak_files(paused_worker)
+                        self._finish_save_file_import(title, result)
+
+                self.root.after(0, finish)
+                finishing_on_ui = platform == "MiSTer"
             except Exception as error:
                 self.root.after(
                     0,
@@ -106723,7 +108026,8 @@ class TrackerApp:
                     ),
                 )
             finally:
-                self._resume_tracker_bridge_after_fxpak_files(paused_worker)
+                if not finishing_on_ui:
+                    self._resume_tracker_bridge_after_fxpak_files(paused_worker)
 
         self.save_file_import_thread = threading.Thread(
             target=worker,
@@ -106762,8 +108066,7 @@ class TrackerApp:
             )
         if str(result.get("normalized", "")):
             message += "\n\n" + self._translate_ui_text(
-                "A 512-byte copier header was removed so MiSTer can read "
-                "the save."
+                "A 512-byte copier header was removed from the imported save."
             )
         if str(result.get("relaunched", "")):
             message += "\n\n" + self._translate_ui_text(
@@ -106796,41 +108099,274 @@ class TrackerApp:
             kind="error",
         )
 
+    @staticmethod
+    def _mister_launch_marker(sftp, path: str) -> tuple[int, str]:
+        """MiSTer rewrites these small files while a core starts."""
+        try:
+            info = sftp.stat(path)
+            if not 0 < info.st_size <= 4096:
+                return (0, "")
+            with sftp.open(path, "rb") as marker:
+                data = marker.read(4096)
+            return (int(info.st_mtime), data.decode("utf-8", "replace").strip())
+        except FileNotFoundError:
+            return (0, "")
+
+    @staticmethod
+    def _mister_logged_snes_load(core_time: int, selected: int, game: tuple[int, str]) -> bool:
+        # FULLPATH is written before loading. GAMEID can also be a placeholder.
+        # Files created within the same second can legitimately share a timestamp.
+        return (0 < core_time <= selected <= game[0]
+                and re.search(r"^CRC32: [a-fA-F0-9]{8}$", game[1], re.MULTILINE) is not None)
+
+    def _running_mister_path(self, sftp, header: bytes) -> str:
+        """Read only MiSTer's current game markers. Never infer a mount from play history."""
+        read = self._mister_launch_marker
+        core = read(sftp, "/tmp/CORENAME")
+        if core[1] and core[1].upper() not in {"SNES", "RA_SNES"}:
+            return ""
+        mount = read(sftp, "/tmp/smw_sram_session")[1].splitlines()
+        if mount:
+            if len(mount) != 3 or not self._mister_catalog_rom_path(mount[1]):
+                return ""
+            # Re-read the mount with the same console, storage and save-path
+            # checks used by autosave. A switch between reads invalidates it.
+            session, save = self._read_mister_sram_session(sftp, mount[1])
+            return mount[1] if (session, save) == (mount[0], mount[2]) else ""
+
+        # On stock Main, FULLPATH can describe a selection that never loaded.
+        # Require a completed load on this core and a matching live ROM header.
+        if not core[1] or len(header) != 32:
+            return ""
+        selected, path = read(sftp, "/tmp/FULLPATH")
+        game = read(sftp, "/tmp/GAMEID")
+        if (not self._mister_catalog_rom_path(path)
+                or not self._mister_logged_snes_load(core[0], selected, game)):
+            return ""
+        size = sftp.stat(path).st_size
+        with sftp.open(path, "rb") as rom:
+            for address in (0x7FC0, 0xFFC0, 0x40FFC0):
+                offset = address + (size & 512)
+                if offset + 32 <= size:
+                    rom.seek(offset)
+                    if rom.read(32) == header:
+                        if (read(sftp, "/tmp/GAMEID") == game
+                                and read(sftp, "/tmp/FULLPATH") == (selected, path)
+                                and read(sftp, "/tmp/CORENAME") == core):
+                            return path
+                        break
+        return ""
+
+    def _read_running_mister_game(self, settings: dict, header: bytes) -> str:
+        """Use the tracking connection's profile and existing login, with no setup prompts."""
+        target = self._mister_target_from_settings(settings)
+        self._check_mister_target(target)
+        _, host, port, user, _, _, fingerprint = target
+        if not fingerprint:
+            return ""
+        client = self._open_mister_ssh_client(
+            host, user, port, self.mister_session_password, timeout=2, remember_host=False,
+        )
+        watchdog = threading.Timer(3, client.close)
+        watchdog.daemon = True
+        watchdog.start()
+        try:
+            self._check_mister_target(target, client=client)
+            sftp = client.open_sftp()
+            try:
+                sftp.get_channel().settimeout(2)
+                path = self._running_mister_path(sftp, header)
+                self._check_mister_target(target)
+                return path
+            finally:
+                sftp.close()
+        finally:
+            watchdog.cancel()
+            client.close()
+
+    def _confirm_mister_launch(
+        self,
+        sftp,
+        rom_path: str,
+        old_session: str,
+        old_core: tuple[int, str],
+        old_game: tuple[int, str],
+    ) -> bool:
+        """Distinguish a mounted cartridge from a core restart or a stale game."""
+        deadline = time.monotonic() + 10
+        read = self._mister_launch_marker
+        core = old_core
+        core_started = None
+        while time.monotonic() < deadline:
+            time.sleep(0.35)
+            session = read(sftp, "/tmp/smw_sram_session")[1].splitlines()
+            if (len(session) == 3 and re.fullmatch(r"[0-9a-f]{32}", session[0])
+                    and session[0] != old_session):
+                if session[1] != rom_path:
+                    raise RuntimeError(
+                        "MiSTer mounted a different game. Check the selected MiSTer profile."
+                    )
+                return True
+
+            # Stock Main has no tracker session. With file logging enabled,
+            # FULLPATH records the selection and GAMEID follows the file load.
+            core = read(sftp, "/tmp/CORENAME")
+            if core[1].upper() not in {"SNES", "RA_SNES"}:
+                continue
+            if core != old_core and core_started is None:
+                core_started = time.monotonic()
+            game = read(sftp, "/tmp/GAMEID")
+            if game[1] and game != old_game:
+                selected, path = read(sftp, "/tmp/FULLPATH")
+                if path == rom_path and self._mister_logged_snes_load(core[0], selected, game):
+                    return True
+            # Allow the two-second MGL delay plus loading time on stock Main.
+            if not old_session and core_started is not None and time.monotonic() - core_started >= 4:
+                break
+        if core != old_core and core[1].upper() in {"SNES", "RA_SNES"}:
+            # A stock core without file logging cannot confirm a cartridge.
+            return False
+        raise RuntimeError(
+            "MiSTer did not confirm a new SNES launch. Check that the SNES core "
+            "is installed and try opening the ROM from the MiSTer menu."
+        )
+
+    def _mister_rom_on_card(
+        self, sftp, game: dict[str, Any], *, storage_root: str | None = None
+    ) -> str:
+        """Use an exact path or find the tracker filename on active storage or SD."""
+        root = normalize_mister_rom_root(self.config.get("mister_rom_root"))
+        storage_root = storage_root or mister_storage_root(sftp)
+        search_folders = mister_rom_search_roots(root, storage_root)
+        allowed_roots = mister_rom_search_roots("/media/fat/games/SNES", storage_root)
+        mappings = self.config.get("platform_rom_mappings")
+        mapped = platform_mapping(self.config, mappings, "MiSTer") if isinstance(mappings, dict) else {}
+        if game.get("_non_smw_rom") and not game.get("id"):
+            mapped = {}
+        extensions = (".sfc", ".smc", ".fig", ".bin")
+
+        def verify(path: str) -> str:
+            info = sftp.stat(path)
+            if not stat.S_ISREG(info.st_mode) or info.st_size < 1:
+                raise RuntimeError("The ROM on MiSTer is empty or invalid. Check the copy on the console.")
+            return path
+
+        def find(folder: str, names: set[str]) -> str:
+            try:
+                matches = [name for name in sftp.listdir(folder) if name.casefold() in names]
+            except FileNotFoundError:
+                return ""
+            if len(matches) > 1:
+                raise RuntimeError("Multiple copies of this game were found. Check the ROMs on MiSTer.")
+            return verify(str(PurePosixPath(folder) / matches[0])) if matches else ""
+
+        for value in (game.get("rom_path"), game.get("path"), mapped.get(self._catalog_mapping_key(game))):
+            path = PurePosixPath(str(value or "").strip().replace("\\", "/"))
+            if not any(path.is_relative_to(allowed) for allowed in allowed_roots):
+                continue
+            if ".." in path.parts or not str(path).isprintable() or path.suffix.casefold() not in extensions:
+                raise ValueError("Invalid MiSTer ROM path. Check the selected game.")
+            if not self._mister_path_belongs_to_game(game, path):
+                continue
+            try:
+                return verify(str(path))
+            except FileNotFoundError:
+                actual = find(str(path.parent), {path.name.casefold()})
+                if actual:
+                    return actual
+        if not str(game.get("title") or "").strip():
+            return ""
+        stem = self._mister_rom_filename(game)[:-4].casefold()
+        names = {stem + suffix for suffix in extensions}
+        for folder in search_folders:
+            actual = find(folder, names)
+            if actual:
+                return actual
+        return ""
+
+    @staticmethod
+    def _check_mister_cartridge_format(rom_path, slot: int) -> None:
+        # Main passes FIG through as a raw file on slot 1, bypassing the SNES
+        # cartridge header. Slot 0 in older cores supports that extension.
+        if slot == 1 and PurePosixPath(str(rom_path)).suffix.casefold() == ".fig":
+            raise RuntimeError(
+                "This MiSTer SNES core cannot load .fig as a cartridge. "
+                "Use a compatible .sfc, .smc or .bin copy of this game."
+            )
+
+    def _choose_mister_core_slot(self, core, target: tuple) -> int:
+        if core.slot is not None:
+            return core.slot
+        # Do not try both: the wrong index can feed a cartridge to the SPC
+        # player. Only unidentified custom builds need a user decision.
+        answer = Future()
+
+        def ask() -> None:
+            if answer.cancelled():
+                return
+            try:
+                self._check_mister_target(target)
+                choice = messagebox.askyesnocancel(
+                    "MiSTer SNES core",
+                    f"Couldn’t identify {core.filename}. Does this SNES core support save states?\n\n"
+                    "Yes — newer core with save states\nNo — older core without save states\n"
+                    "Cancel — stop without launching",
+                    parent=getattr(self, "game_library_dialog", None) or self.root,
+                )
+            except Exception as error:
+                if not answer.cancelled():
+                    answer.set_exception(error)
+            else:
+                if not answer.cancelled():
+                    answer.set_result(choice)
+
+        self.root.after(0, ask)
+        try:
+            choice = answer.result(timeout=120)
+        finally:
+            answer.cancel()
+        if choice is None:
+            raise RuntimeError("Launch cancelled. No cartridge was sent to the unidentified SNES core.")
+        return int(choice)
+
     def _run_mister_game_launch(
         self,
         game: dict[str, Any],
-    ) -> dict[str, str]:
+        *,
+        expected_target: tuple | None = None,
+        expected_storage_root: str | None = None,
+    ) -> dict[str, Any]:
+        target = expected_target or self._mister_launch_target()
+        self._check_mister_target(target)
         use_retroachievements_core = bool(
             game.pop("_mister_use_retroachievements_core", False)
         )
-        local_rom, match_method = self._resolve_local_rom_path(game, "MiSTer")
-        host = normalize_mister_host(
-            self.config.get("mister_host", "MiSTer")
-        )
-        user = str(self.config.get("mister_ssh_user", "root")).strip() or "root"
+        settings = self.config.copy()
+        host = normalize_mister_host(settings.get("mister_host", "MiSTer"))
+        user = str(settings.get("mister_ssh_user", "root")).strip() or "root"
         try:
-            port = int(self.config.get("mister_ssh_port", 22))
+            port = int(settings.get("mister_ssh_port", 22))
         except (TypeError, ValueError):
             port = 22
         remote_root = normalize_mister_rom_root(
-            self.config.get(
+            settings.get(
                 "mister_rom_root",
                 MISTER_DEFAULT_ROM_ROOT,
             )
         )
         menu_root = str(
-            self.config.get(
+            settings.get(
                 "mister_menu_root",
                 "/media/fat/_SMW Stream Tracker",
             )
         ).rstrip("/")
-        if not menu_root.startswith("/media/fat/"):
+        if (not menu_root.startswith("/media/fat/") or ".." in PurePosixPath(menu_root).parts
+                or not menu_root.isprintable()):
             raise ValueError(
                 "The MiSTer launch-menu folder must be inside /media/fat."
             )
 
-        remote_filename = mister_safe_rom_filename(game, local_rom.suffix)
-        remote_rom = str(PurePosixPath(remote_root) / remote_filename)
+        self._check_mister_target(target)
         remote_mgl = str(
             PurePosixPath(menu_root) / "SMW Stream Tracker Launch.mgl"
         )
@@ -106841,43 +108377,45 @@ class TrackerApp:
             self.mister_session_password,
         )
         uploaded = False
-        try:
+        with _mister_transfer(client) as waiting_for_user:
+            self._verified_mister_peer(client)
+            self._check_mister_target(target, client=client)
             sftp = client.open_sftp()
             try:
-                if use_retroachievements_core:
-                    try:
-                        ra_core_ready = (
-                            int(
-                                sftp.stat(
-                                    "/media/fat/_RA_Cores/Cores/SNES.rbf"
-                                ).st_size
-                            )
-                            > 0
+                sftp.get_channel().settimeout(12)
+                core = detect_snes_core(sftp, retroachievements=use_retroachievements_core)
+                if expected_storage_root and core.storage_root != expected_storage_root:
+                    raise RuntimeError("MiSTer storage changed after importing the save. Check the selected drive.")
+                if core.slot is None:
+                    with waiting_for_user():
+                        slot = self._choose_mister_core_slot(core, target)
+                else:
+                    slot = core.slot
+                self._check_mister_target(target)
+                remote_rom = self._mister_rom_on_card(sftp, game, storage_root=core.storage_root)
+                match_method = "MiSTer USB" if remote_rom.startswith("/media/usb") else "MiSTer SD card"
+                if not remote_rom:
+                    local_rom, match_method = self._resolve_local_rom_path(game, "MiSTer")
+                    self._check_mister_cartridge_format(local_rom, slot)
+                    self._check_mister_target(target)
+                    remote_rom, upload_status = self._upload_rom_to_mister_sd(
+                        client, sftp, local_rom, remote_root, game,
+                    )
+                    uploaded = upload_status == "uploaded"
+                    if not uploaded:
+                        remote_rom = self._mister_rom_on_card(
+                            sftp, dict(game, rom_path=remote_rom), storage_root=core.storage_root,
                         )
-                    except OSError:
-                        ra_core_ready = False
-                    if not ra_core_ready:
-                        raise RuntimeError(
-                            self._translate_ui_text(
-                                "The RetroAchievements SNES core is not "
-                                "installed on MiSTer. Open RetroAchievements "
-                                "Setup and select Set Up Now, or launch this "
-                                "game with the normal SNES core."
-                            )
-                        )
-                    # Existing installations may predate RA-core tracking
-                    # support. Repair the per-core uartmode setting before
-                    # loading RA_SNES so snid starts for this launch.
-                    self._configure_mister_snes_live_tracking(sftp)
+                        if not remote_rom:
+                            raise RuntimeError("The ROM could not be verified on the MiSTer SD card.")
+                self._check_mister_cartridge_format(remote_rom, slot)
+                self._check_mister_target(target)
+                if use_retroachievements_core or core.storage_root != "/media/fat":
+                    # Older installs wrote both uartmode files only to SD.
+                    # Repair USB installs on first use after the update.
+                    self._configure_mister_snes_live_tracking(sftp, expected_root=core.storage_root)
                 self._mister_sftp_makedirs(sftp, menu_root)
-                remote_rom, upload_status = self._upload_rom_to_mister_sd(
-                    client,
-                    sftp,
-                    local_rom,
-                    remote_root,
-                    game,
-                )
-                uploaded = upload_status == "uploaded"
+                self._check_mister_target(target)
                 # Use the verified full upload path. A filename sanitized by
                 # the uploader must be the exact path written to the MGL.
                 self._mister_sftp_write(
@@ -106886,34 +108424,48 @@ class TrackerApp:
                     mister_mgl_text(
                         remote_rom,
                         retroachievements=use_retroachievements_core,
+                        slot=slot,
+                        rbf=core.rbf,
                     ).encode("utf-8"),
                 )
+                sftp.get_channel().settimeout(5)
+                old_mount = self._mister_launch_marker(sftp, "/tmp/smw_sram_session")
+                old_session = old_mount[1].partition("\n")[0]
+                old_core = self._mister_launch_marker(sftp, "/tmp/CORENAME")
+                old_game = self._mister_launch_marker(sftp, "/tmp/GAMEID")
+                # Only write to a command pipe. On Linux opening it read/write
+                # avoids hanging on a missing reader during a Main restart.
+                load_command = "load_core " + remote_mgl
+                shell_command = (
+                    "test -p /dev/MiSTer_cmd && printf '%s\\n' "
+                    + shlex.quote(load_command)
+                    + " 1<>/dev/MiSTer_cmd"
+                )
+                if mister_storage_root(sftp) != core.storage_root:
+                    raise RuntimeError("MiSTer storage changed during launch. Check the selected drive and try again.")
+                self._check_mister_target(target)
+                _stdin, stdout, stderr = client.exec_command(shell_command, timeout=10)
+                exit_status = _mister_command_status(stdout, 10)
+                error_text = stderr.read().decode("utf-8", errors="replace").strip()
+                if exit_status != 0:
+                    raise RuntimeError(
+                        error_text or "MiSTer’s command pipe is unavailable. Check MiSTer Main."
+                    )
+                confirmed = self._confirm_mister_launch(
+                    sftp, remote_rom, old_session, old_core, old_game
+                )
+                self._check_mister_target(target)
             finally:
                 sftp.close()
-
-            load_command = "load_core " + remote_mgl
-            shell_command = (
-                "printf '%s\\n' "
-                + shlex.quote(load_command)
-                + " > /dev/MiSTer_cmd"
-            )
-            _stdin, stdout, stderr = client.exec_command(
-                shell_command,
-                timeout=15,
-            )
-            exit_status = stdout.channel.recv_exit_status()
-            error_text = stderr.read().decode("utf-8", errors="replace").strip()
-            if exit_status != 0:
-                raise RuntimeError(
-                    error_text
-                    or "MiSTer did not accept the SNES launch command."
-                )
-        finally:
-            client.close()
 
         return {
             "path": remote_rom,
             "device": "MiSTer",
+            "host": host,
+            "target": target,
+            "core": core.filename,
+            "slot": slot,
+            "confirmation": "rom" if confirmed else "core",
             "method": (
                 (
                     "MiSTer network upload and RetroAchievements SNES "
@@ -106977,12 +108529,8 @@ class TrackerApp:
     @staticmethod
     def _retroarch_status_content_key(status: str | None) -> str:
         """Return the normalized content name reported by GET_STATUS."""
-        if not status or "CONTENTLESS" in status.upper():
-            return ""
-        fields = status.split(",", 2)
-        if len(fields) < 2:
-            return ""
-        return normalize_title(clean_rom_filename(fields[1].strip()))
+        name, _, _ = retroarch_content(status)
+        return normalize_title(clean_rom_filename(name)) if name else ""
 
     @staticmethod
     def _find_windows_for_executable(executable: Path) -> list[int]:
@@ -107438,6 +108986,7 @@ class TrackerApp:
         game: dict[str, Any],
         rom_path: str,
     ) -> None:
+        self._remember_ambiguous_fxpak_names()
         smwc_id = str(game.get("smwc_id", "")).strip()
         if smwc_id:
             mapping_key = "smwc:" + smwc_id
@@ -107460,6 +109009,8 @@ class TrackerApp:
 
         mappings[mapping_key] = rom_path
         self.config["fxpak_rom_mappings"] = mappings
+        self._update_fxpak_card_inventory([rom_path])
+        self._fxpak_name_index = None
         try:
             save_config(self.config)
         except OSError:
@@ -107484,7 +109035,7 @@ class TrackerApp:
             same_title = normalize_title(
                 catalog_game.get("title", "")
             ) == normalize_title(game.get("title", ""))
-            if same_id or same_title:
+            if same_id or (same_title and not game.get("smwc_id") and not catalog_game.get("smwc_id")):
                 catalog_game["rom_path"] = rom_path
 
         if self.worker is not None:
@@ -107496,25 +109047,18 @@ class TrackerApp:
     def _run_fxpak_game_launch(
         self,
         game: dict[str, Any],
-    ) -> dict[str, str]:
-        selected_platform = self.platform_var.get().strip() or "FXPAK Pro"
+        selected_platform: str,
+        expected_target: tuple | None = None,
+    ) -> dict[str, Any]:
         if selected_platform == "MiSTer":
-            return self._run_mister_game_launch(game)
+            return self._run_mister_game_launch(game, expected_target=expected_target)
         if selected_platform in PLATFORM_LOCAL_EMULATORS:
             return self._run_local_emulator_launcher(
                 game,
                 selected_platform,
             )
         settings = {
-            "SDRoot": str(
-                self.fxpak_settings.get(
-                    "SDRoot",
-                    self.config.get(
-                        "fxpak_sd_root",
-                        "/All_Hacks",
-                    ),
-                )
-            ),
+            "SDRoot": self._fxpak_usb_rom_folder(),
             "WebSocketURL": str(
                 self.fxpak_settings.get(
                     "WebSocketURL",
@@ -107574,10 +109118,12 @@ class TrackerApp:
         python_path = Path(settings["PythonPath"])
         script_path = Path(settings["LauncherScriptPath"])
 
-        # Emoji aliases use the in-app launcher because it can repair a
-        # missing readable filename and save the SMW Central ID relationship.
+        # Verify saved paths on the connected card before Boot. The external
+        # launcher can still perform its original unmapped title lookups.
+        game = self._fxpak_identity_game(game)
         if (
-            not rom_builder_fxpak_title_requires_alias(game)
+            not game.get("rom_path")
+            and not rom_builder_fxpak_title_requires_alias(game)
             and python_path.is_file()
             and script_path.is_file()
         ):
@@ -107747,11 +109293,11 @@ class TrackerApp:
         style.map(
             "FXPAKSD.Treeview",
             background=[("selected", palette["selected"])],
-            foreground=[("selected", "white")],
+            foreground=[("selected", STREAM_DESK["text_strong"])],
         )
         style.configure(
             "FXPAKSD.Treeview.Heading",
-            background="#24344D" if dark_mode else "#DCEEFF",
+            background=STREAM_DESK["surface_alt"],
             foreground=palette["text"],
             bordercolor=palette["border"],
             lightcolor=palette["border"],
@@ -107762,7 +109308,7 @@ class TrackerApp:
         style.map(
             "FXPAKSD.Treeview.Heading",
             background=[
-                ("active", "#2D4668" if dark_mode else "#C6E2FA")
+                ("active", STREAM_DESK["selected"])
             ],
         )
 
@@ -108131,12 +109677,6 @@ class TrackerApp:
             folder_var.get().strip() or "/All_Hacks"
         )
         folder_var.set(root_folder)
-        self.config["rom_builder_usb_folder"] = root_folder
-        try:
-            save_config(self.config)
-        except OSError:
-            pass
-
         self.fxpak_sd_cancel_event.clear()
         self.fxpak_sd_records = []
         self._refresh_fxpak_sd_rows()
@@ -108249,6 +109789,19 @@ class TrackerApp:
         if not self.fxpak_sd_widgets:
             return False
         self.fxpak_sd_scan_thread = None
+        # Replace the previous inventory only after a successful scan. A
+        # duplicate basename in two subfolders is not an automatic match.
+        self._fxpak_card_inventory = FxpakCardInventory(
+            root_folder,
+            (self._normalize_fxpak_sd_path(record.get("path", "")) for record in records),
+        )
+        self._catalog_playable_filter_cache = None
+        if self.config.get("rom_builder_usb_folder") != root_folder:
+            self.config["rom_builder_usb_folder"] = root_folder
+            try:
+                save_config(self.config)
+            except OSError:
+                pass
         search_text_by_path: dict[str, str] = {}
         search_text_by_filename: dict[str, str] = {}
         catalog_game_by_path: dict[str, dict[str, Any]] = {}
@@ -108262,7 +109815,8 @@ class TrackerApp:
         )
         for game in self.hack_catalog:
             indexed_text = catalog_search_text(game)
-            candidate_paths = {str(game.get("rom_path", "")).strip()}
+            identity = self._fxpak_identity_game(game)
+            candidate_paths = {identity["rom_path"]}
             mapping_keys = {
                 str(game.get("mapping_key", "")).casefold().strip(),
                 self._catalog_mapping_key(game).casefold().strip(),
@@ -108274,13 +109828,14 @@ class TrackerApp:
             if title:
                 mapping_keys.add(("title:" + title).casefold())
             mapping_keys.discard("")
-            for mapping in mapping_sources:
-                for mapping_key in mapping_keys:
-                    candidate_paths.add(str(mapping.get(mapping_key, "")).strip())
+            if not identity.get("_fxpak_rom_stem"):
+                for mapping in mapping_sources:
+                    for mapping_key in mapping_keys:
+                        candidate_paths.add(str(mapping.get(mapping_key, "")).strip())
             try:
                 candidate_paths.add(
                     "/"
-                    + rom_builder_fxpak_relative_rom_path(game)
+                    + rom_builder_fxpak_relative_rom_path(identity)
                     .as_posix()
                     .lstrip("/")
                 )
@@ -108557,9 +110112,11 @@ class TrackerApp:
 
     def _finish_fxpak_sd_delete(self, paths: list[str]) -> None:
         self.fxpak_sd_scan_thread = None
+        self._fxpak_name_index = None
         normalized = {
             self._normalize_fxpak_sd_path(path).casefold() for path in paths
         }
+        self._update_fxpak_card_inventory(normalized, removed=True)
         try:
             self.stats_db.clear_remote_rom_paths(paths)
         except Exception as error:
@@ -108632,7 +110189,7 @@ class TrackerApp:
         ws: websocket.WebSocket,
         folder: str,
     ) -> list[tuple[str, bool]]:
-        """Return (name, is_directory) pairs from a QUsb2Snes List reply."""
+        """Only a complete List reply can establish that a file is absent."""
         normalized_folder = self._normalize_fxpak_sd_path(
             folder
         )
@@ -108642,25 +110199,26 @@ class TrackerApp:
             [normalized_folder],
         )
         response = json.loads(ws.recv())
-        raw_results = response.get(
-            "Results",
-            [],
-        )
-        if not isinstance(raw_results, list):
+        # SNI serializes an empty directory's nil slice as a JSON null.
+        if response == {"Results": None}:
             return []
+        if (not isinstance(response, dict) or response.get("Error") or response.get("error")
+                or not isinstance(response.get("Results"), list)):
+            raise RuntimeError(f"FXPAK Pro could not list the folder {normalized_folder}.")
+        raw_results = response["Results"]
 
         entries: list[tuple[str, bool]] = []
         index = 0
         while index < len(raw_results):
             item = raw_results[index]
             if isinstance(item, dict):
-                name = str(
+                raw_name = (
                     item.get("Name")
                     or item.get("name")
                     or item.get("Path")
                     or item.get("path")
                     or ""
-                ).replace("\x00", "").strip()
+                )
                 is_directory = bool(
                     item.get("IsDir")
                     or item.get("is_dir")
@@ -108672,21 +110230,24 @@ class TrackerApp:
                 and str(item).strip() in {"0", "1"}
             ):
                 is_directory = str(item).strip() == "0"
-                name = str(
-                    raw_results[index + 1]
-                ).replace("\x00", "").strip()
+                raw_name = raw_results[index + 1]
                 index += 2
             else:
+                if not isinstance(item, str) or item.strip() in {"0", "1"}:
+                    raise RuntimeError("FXPAK Pro returned an incomplete directory listing.")
                 name = str(item).replace("\x00", "").strip()
                 is_directory = name.endswith("/")
-                name = re.sub(
+                raw_name = re.sub(
                     r"^[01DFdf][\s:|]+",
                     "",
                     name,
                 ).strip().rstrip("/")
                 index += 1
 
-            if not name or name in {".", ".."}:
+            name = raw_name.replace("\x00", "").strip() if isinstance(raw_name, str) else ""
+            if not name:
+                raise RuntimeError("FXPAK Pro returned an invalid directory entry.")
+            if name in {".", ".."}:
                 continue
             entries.append(
                 (
@@ -108780,9 +110341,8 @@ class TrackerApp:
                     segment,
                     True,
                 )
-                cache = getattr(ws, "_smwtracker_directory_inventory", None)
-                if isinstance(cache, dict):
-                    cache.setdefault(next_folder, [])
+                # MakeDir is not a directory listing. Check the child folder
+                # before writing even if this connection requested its creation.
                 time.sleep(0.2)
             current = next_folder
 
@@ -109054,87 +110614,17 @@ class TrackerApp:
 
         return ws, device
 
-    def _parse_fxpak_list_results(
-        self,
-        results: object,
-    ) -> list[str]:
-        if not isinstance(results, list):
-            return []
-
-        files: list[str] = []
-        for item in results:
-            value = ""
-            is_directory = False
-
-            if isinstance(item, dict):
-                value = str(
-                    item.get("Name")
-                    or item.get("name")
-                    or item.get("Path")
-                    or item.get("path")
-                    or ""
-                ).strip()
-                is_directory = bool(
-                    item.get("IsDir")
-                    or item.get("is_dir")
-                    or item.get("directory")
-                )
-            else:
-                value = str(item).replace("\x00", "").strip()
-
-            if not value:
-                continue
-
-            if "\t" in value:
-                pieces = [
-                    piece.strip()
-                    for piece in value.split("\t")
-                    if piece.strip()
-                ]
-                if pieces:
-                    value = pieces[-1]
-
-            value = re.sub(
-                r"^[01DFdf][\s:|]+",
-                "",
-                value,
-            ).strip()
-
-            if (
-                len(value) > 1
-                and value[0] in "01"
-                and not value[1].isdigit()
-                and "/" not in value
-            ):
-                value = value[1:].strip()
-
-            if value in {".", ".."}:
-                continue
-
-            lower_value = value.casefold()
-            if is_directory:
-                continue
-            if lower_value.endswith(
-                (".sfc", ".smc", ".fig", ".bin")
-            ):
-                files.append(value)
-
-        return files
-
     def _list_fxpak_folder(
         self,
         ws: websocket.WebSocket,
         folder: str,
     ) -> list[str]:
-        self._fxpak_request(
-            ws,
-            "List",
-            [folder],
-        )
-        response = json.loads(ws.recv())
-        return self._parse_fxpak_list_results(
-            response.get("Results", [])
-        )
+        # QUsb2Snes sends a type marker followed by the complete filename.
+        # Parse the pair once, exactly as the card browser does.
+        return [
+            name for name, is_directory in self._fxpak_directory_entries(ws, folder)
+            if not is_directory and name.casefold().endswith((".sfc", ".smc", ".fig", ".bin"))
+        ]
 
     def _candidate_fxpak_folders(
         self,
@@ -109175,67 +110665,51 @@ class TrackerApp:
         game: dict[str, Any],
         sd_root: str,
     ) -> tuple[str, str]:
+        game = self._fxpak_identity_game(game)
         mapped_path = str(game.get("rom_path", "")).strip()
+        folders = self._candidate_fxpak_folders(game, sd_root)
+        scanned_path = self._fxpak_scanned_path(game)
+        if scanned_path:
+            # A saved path may predate a move. Check the actual card again
+            # before Boot even if its browser found the new location.
+            folders.insert(0, str(PurePosixPath(scanned_path).parent))
+        mapped_name = ""
         if mapped_path:
-            normalized_mapped_path = self._normalize_fxpak_sd_path(
-                mapped_path
-            )
-            if not rom_builder_fxpak_title_requires_alias(game):
-                return normalized_mapped_path, "saved mapping"
-
-            # Validate emoji aliases so a stale ID mapping cannot point to a
-            # file that was never uploaded or was later removed from the card.
-            mapped_parent = str(PurePosixPath(normalized_mapped_path).parent)
-            mapped_name = PurePosixPath(normalized_mapped_path).name.casefold()
-            try:
-                mapped_entries = self._list_fxpak_folder(
-                    ws,
-                    mapped_parent,
-                )
-            except Exception:
-                # Preserve the old fast path when the device cannot list files.
-                return normalized_mapped_path, "saved mapping"
-            if any(
-                PurePosixPath(entry).name.casefold() == mapped_name
-                for entry in mapped_entries
-            ):
-                return normalized_mapped_path, "saved SMW Central ID mapping"
+            mapped = PurePosixPath(self._normalize_fxpak_sd_path(mapped_path))
+            mapped_name = mapped.name.casefold()
+            folders.insert(0, str(mapped.parent))
 
         title = str(game.get("title", ""))
         safe_title = rom_builder_fxpak_safe_title(
             title,
             game.get("smwc_id", ""),
         )
-        target_keys = {
-            key
-            for key in (
-                normalize_title(title),
-                normalize_title(safe_title),
-            )
-            if key
-        }
-        best_path = ""
-        best_score = 0.0
+        stems = (game["_fxpak_rom_stem"],) if game.get("_fxpak_rom_stem") else (title, safe_title)
+        target_keys = {rom_builder_exact_filename_key(stem) for stem in stems if stem}
 
-        for folder in self._candidate_fxpak_folders(
-            game,
-            sd_root,
-        ):
+        # A previous launch may refer to another card. Prefer a verified
+        # mapping, then try only exact title/ID matches in the usual folders.
+        listing_error = None
+        for index, folder in enumerate(dict.fromkeys(folders)):
             try:
-                entries = self._list_fxpak_folder(
-                    ws,
-                    folder,
-                )
-            except Exception:
+                entries = self._list_fxpak_folder(ws, folder)
+            except FileNotFoundError:
                 continue
+            except RuntimeError as error:
+                listing_error = error
+                continue
+
+            if index == 0 and mapped_name:
+                for entry in entries:
+                    filename = PurePosixPath(entry).name
+                    if filename.casefold() == mapped_name:
+                        method = ("saved SMW Central ID mapping" if rom_builder_fxpak_title_requires_alias(game)
+                                  else "saved mapping")
+                        return str(PurePosixPath(folder) / filename), method
 
             for entry in entries:
                 filename = PurePosixPath(entry).name
-                filename_key = normalize_title(
-                    clean_rom_filename(filename)
-                )
-                if not filename_key:
-                    continue
+                filename_key = rom_builder_exact_filename_key(remove_fxpak_timestamp(PurePosixPath(filename).stem))
 
                 if filename_key in target_keys:
                     path = (
@@ -109248,31 +110722,9 @@ class TrackerApp:
                         "exact SD-card title match",
                     )
 
-                score = max(
-                    (
-                        SequenceMatcher(
-                            None,
-                            target_key,
-                            filename_key,
-                        ).ratio()
-                        for target_key in target_keys
-                    ),
-                    default=0.0,
-                )
-                if score > best_score:
-                    best_score = score
-                    best_path = (
-                        entry
-                        if entry.startswith("/")
-                        else folder.rstrip("/") + "/" + entry
-                    )
-
-        if best_path and best_score >= 0.72:
-            return (
-                self._normalize_fxpak_sd_path(best_path),
-                f"closest SD-card title match ({best_score:.0%})",
-            )
-
+        if listing_error is not None:
+            # Only confirmed absence permits the caller to upload a missing alias.
+            raise listing_error
         raise FileNotFoundError(
             "No matching ROM was found on the FXPAK SD card for "
             f'"{game.get("title", "Unknown")}".'
@@ -109299,17 +110751,18 @@ class TrackerApp:
                     game,
                     "FXPAK Pro",
                 )
-                safe_name = re.sub(
-                    r"[^A-Za-z0-9._ -]+",
-                    "_",
-                    local_rom.name,
-                ).strip(" .") or ("Imported ROM" + local_rom.suffix)
+                game = self._fxpak_identity_game(dict(game, filename=local_rom.name))
+                relative = rom_builder_fxpak_relative_rom_path(game)
                 sd_root = self._normalize_fxpak_sd_path(
                     settings.get("SDRoot", "/All_Hacks")
                 )
                 rom_path = self._normalize_fxpak_sd_path(
-                    sd_root.rstrip("/") + "/Non-SMW/" + safe_name
+                    sd_root.rstrip("/") + "/" + relative.as_posix()
                 )
+                mapped = PurePosixPath(game["rom_path"])
+                if (mapped.is_absolute() and ".." not in mapped.parts
+                        and mapped.parts[-2:] == relative.parts):
+                    rom_path = str(mapped)
                 upload_status = self._upload_catalog_rom_to_fxpak_usb(
                     ws,
                     local_rom,
@@ -109321,6 +110774,7 @@ class TrackerApp:
                     f"({upload_status}; {local_method})"
                 )
             else:
+                game = self._fxpak_identity_game(game)
                 try:
                     rom_path, method = self._resolve_fxpak_rom_path(
                         ws,
@@ -109446,7 +110900,7 @@ class TrackerApp:
                     and str(catalog_game.get("smwc_id", "")).strip()
                     == smwc_id
                 ) or (
-                    title_key
+                    not smwc_id and title_key
                     and normalize_title(catalog_game.get("title", ""))
                     == title_key
                 ):
@@ -109458,6 +110912,10 @@ class TrackerApp:
             stored = self.stats_db.get_catalog_game(catalog_key)
             if stored is not None:
                 for key, value in record.items():
+                    # A launch-history snapshot can predate a catalog refresh.
+                    if (stored.get("smwc_id") and key in ("smwc_id", "screenshots", "download_url", "added_date")
+                            and stored.get(key)):
+                        continue
                     if value not in (None, "", [], {}):
                         stored[key] = value
                     else:
@@ -109512,7 +110970,7 @@ class TrackerApp:
             ),
         )
         try:
-            menu.tk_popup(event.x_root, event.y_root)
+            star_menu.popup(menu, event.x_root, event.y_root, STREAM_DESK)
         finally:
             try:
                 menu.grab_release()
@@ -109548,8 +111006,12 @@ class TrackerApp:
         urls: list[str],
         is_current: Callable[[], bool],
         on_ready: Callable[[list[tuple[str, bytes]], int], None],
+        *,
+        game: dict[str, Any] | None = None,
     ) -> None:
         """Share preview requests between the library and the full gallery."""
+        revision = (smwc_public.screenshot_revision(game, catalog_screenshot_urls(game.get("screenshots")) or urls)
+                    if game is not None else None)
         self._ensure_smwcentral_home_image_cache()
         pool = getattr(self, "_hack_screenshot_pool", None)
         if pool is None:
@@ -109557,7 +111019,8 @@ class TrackerApp:
             self._hack_screenshot_pool = pool
 
         def download_one(url: str) -> bytes:
-            data = self._load_smwcentral_home_image_bytes(url)
+            data = (self._load_smwcentral_home_image_bytes(url, revision=revision)
+                    if revision else self._load_smwcentral_home_image_bytes(url))
             if not data:
                 return b""
             # A verification or error page can arrive with HTTP status 200.
@@ -109596,6 +111059,9 @@ class TrackerApp:
                 self.root.after(50, advance)
                 return
             loaded = [(urls[index], images[index]) for index in sorted(images)]
+            previews = getattr(self, "_dashboard_previews", None)
+            if previews is not None and loaded:
+                previews.refresh(loaded)
             on_ready(loaded, len(urls) - len(loaded))
 
         advance()
@@ -109745,7 +111211,7 @@ class TrackerApp:
                     or self._translate_ui_text("Unknown")
                 ),
                 palette["panel_alt"],
-                STREAM_DESK["blue"],
+                STREAM_DESK["link"],
             ),
         )
         for badge_text, badge_bg, badge_fg in badge_specs:
@@ -109783,7 +111249,7 @@ class TrackerApp:
                     "from SMW Central…"
                 ),
                 font=("Segoe UI", 9, "bold"),
-                fg=STREAM_DESK["blue"],
+                fg=STREAM_DESK["link"],
                 bg=palette["panel"],
                 anchor="w",
                 justify="left",
@@ -110124,6 +111590,7 @@ class TrackerApp:
                 screenshot_urls,
                 lambda: self.hack_details_dialog is dialog and dialog.winfo_exists(),
                 show_screenshots,
+                game=game,
             )
         elif screenshot_urls:
             show_screenshots([], len(screenshot_urls))
@@ -110747,9 +112214,7 @@ class TrackerApp:
             tr("Tracker database:") + " " + self._configured_path_status(
                 STATS_DB_FILE, "file"
             ),
-            tr("Automatic backups:") + " " + str(len(list(AUTOMATIC_BACKUP_DIR.glob("*.zip"))))
-            if AUTOMATIC_BACKUP_DIR.is_dir()
-            else tr("Automatic backups:") + " 0",
+            tr("Automatic backups:") + " " + str(len(self._completed_recovery_backups())),
             "",
             tr("RECENT LOCAL ERRORS (REDACTED)"),
             self._recent_error_summary(),
@@ -111193,99 +112658,53 @@ class TrackerApp:
             except tk.TclError:
                 pass
 
-        palette = self._library_palette()
         dialog = self._create_tracker_dialog(self.root)
         self.welcome_setup_dialog = dialog
         dialog.title(self._setup_guide_text("welcome_title"))
-        dialog.configure(bg=palette["window"])
+        dialog.configure(bg=STREAM_DESK["window"])
         dialog.transient(self.root)
         dialog.resizable(True, True)
-        self._size_dialog_for_ui(dialog, 980, 660, 760, 560)
+        self._size_dialog_for_ui(dialog, 860, 610, 520, 360)
+        px = self._ui_px
+        choice = tk.StringVar(master=dialog, value=self._guided_setup_selected_platform())
 
-        banner = getattr(self, "banner_source_image", None)
-        if banner is not None and ImageTk is not None:
-            try:
-                target_width = self._ui_px(940)
-                scale = min(1.0, target_width / max(1, banner.width))
-                target_height = max(1, round(banner.height * scale))
-                banner_image = banner.resize(
-                    (max(1, round(banner.width * scale)), target_height),
-                    Image.Resampling.LANCZOS,
-                )
-                dialog._welcome_banner_photo = ImageTk.PhotoImage(
-                    banner_image,
-                    master=dialog,
-                )
-                tk.Label(
-                    dialog,
-                    image=dialog._welcome_banner_photo,
-                    bg=palette["window"],
-                    bd=0,
-                    highlightthickness=0,
-                ).pack(fill="x", padx=12, pady=(12, 6))
-            except (OSError, tk.TclError, ValueError):
-                pass
+        def begin():
+            platform = choice.get()
+            if platform == self._guided_setup_selected_platform():
+                self._close_first_launch_welcome(True)
+                return
+            # Reuse the normal platform handoff, including pending MiSTer saves.
+            # "Set Up Later" leaves the installer's original selection intact.
+            def accepted(_platform):
+                if self.welcome_setup_dialog is dialog:
+                    self._close_first_launch_welcome(True)
 
-        content = tk.Frame(
-            dialog,
-            bg=palette["panel"],
-            highlightbackground=THEME["green"],
-            highlightthickness=2,
-            bd=0,
-        )
-        content.pack(fill="both", expand=True, padx=18, pady=12)
-        OutlinedLabel(
-            content,
-            text=self._setup_guide_text("welcome_title"),
-            font=("Segoe UI", 24, "bold"),
-            fg=THEME["yellow"],
-            bg=palette["panel"],
-            anchor="center",
-            justify="center",
-        ).pack(fill="x", padx=20, pady=(24, 12))
-        tk.Label(
-            content,
-            text=self._setup_guide_text("welcome_message"),
-            font=("Segoe UI", 13),
-            fg=palette["text"],
-            bg=palette["panel"],
-            anchor="center",
-            justify="center",
-            wraplength=self._ui_px(820),
-        ).pack(fill="both", expand=True, padx=35, pady=(4, 18))
+            self._on_platform_selected(requested_platform=platform, on_selected=accepted)
 
-        buttons = tk.Frame(content, bg=palette["panel"])
-        buttons.pack(fill="x", padx=24, pady=(0, 24))
-        self._make_action_button(
-            buttons,
-            self._setup_guide_text("start_full_setup"),
-            lambda: self._close_first_launch_welcome(True),
-            THEME["green"],
-            THEME["green_dark"],
-            width=24,
-            pad_y=10,
-            font_size=12,
-        ).pack(side="right", padx=(10, 0))
-        self._make_action_button(
-            buttons,
-            self._setup_guide_text("setup_later"),
-            lambda: self._close_first_launch_welcome(False),
-            "#60758D",
-            "#40566E",
-            width=18,
-            pad_y=10,
-            font_size=12,
-        ).pack(side="right")
-        dialog.protocol(
-            "WM_DELETE_WINDOW",
-            lambda: self._close_first_launch_welcome(False),
+        def later(_event=None):
+            self._close_first_launch_welcome(False)
+
+        buttons = tk.Frame(dialog, bg=STREAM_DESK["window"])
+        buttons.pack(side="bottom", fill="x", padx=px(18), pady=(0, px(16)))
+        skip = self._make_action_button(
+            buttons, self._setup_guide_text("setup_later"), later,
+            STREAM_DESK["surface_alt"], STREAM_DESK["selected"], width=15, pad_y=8,
         )
-        self._apply_widget_appearance(
-            dialog,
-            dark=(self.appearance_var.get() == "dark"),
+        start = self._make_action_button(
+            buttons, self._setup_guide_text("start_full_setup"), begin,
+            STREAM_DESK["green"], STREAM_DESK["green_dark"], width=20, pad_y=8,
         )
+        star_dialogs.actions(buttons, (skip, start), px)
+        viewport = _FormViewport(dialog, bg=STREAM_DESK["window"], step=px(22))
+        viewport.pack(fill="both", expand=True)
+        form = tk.Frame(viewport.canvas, bg=STREAM_DESK["window"])
+        viewport.attach(form)
+        star_dialogs.welcome(self, form, STREAM_DESK, PLATFORM_OPTIONS, choice)
+        dialog.protocol("WM_DELETE_WINDOW", later)
+        dialog.bind("<Escape>", later)
+        self._apply_widget_appearance(dialog, dark=self.appearance_var.get() == "dark")
         dialog.after_idle(dialog.grab_set)
-        dialog.after_idle(dialog.focus_force)
+        dialog.after_idle(start.focus_set)
 
     def _guided_setup_stage_copy(self, stage: str) -> tuple[str, str]:
         if (
@@ -111809,7 +113228,7 @@ class TrackerApp:
             kicker=APP_NAME,
             title=self._setup_guide_text("setup_complete_title"),
         )
-        message_card = tk.Frame(
+        message_card = star_theme.Card(
             prompt,
             bg=palette["panel"],
             highlightbackground=palette["border"],
@@ -112845,6 +114264,31 @@ class TrackerApp:
             # Room and music bytes from the timer snapshot may still be
             # from the last area until the new music slot is confirmed.
             return ""
+        if isinstance(amk, tuple) and (
+            getattr(worker, "audio_only_music", False) is True
+            or (len(amk) == 3 and amk[0] == AUDIO_ONLY_SLOT and getattr(worker, "legacy_music", None) is not None)
+            or (amk == (AUDIO_ONLY_SLOT, *AMK_OVERWORLD_CONTEXT)
+                and getattr(worker, "original_music_map", None) is not None)
+            or (amk == (AUDIO_ONLY_SLOT, *AMK_TITLE_CONTEXT)
+                and getattr(worker, "music_audio_title", False))
+        ):
+            if amk[0] != AUDIO_ONLY_SLOT:
+                return ""
+            if amk[1:] == AMK_TITLE_CONTEXT:
+                session = worker.amk_title_session
+                area = "title"
+            elif amk[1:] == AMK_OVERWORLD_CONTEXT:
+                session = worker.amk_map_session
+                area = "overworld"
+            else:
+                if getattr(worker, "level_finished", False) or getattr(worker, "amk_respawning", False):
+                    return ""
+                session = level_session_id
+                area = f"translevel:{amk[2]}|room:{amk[1]}"
+            if not session:
+                return ""
+            return (f"{normalized_game}|audio|{area}|session:{session}"
+                    f"|area:{getattr(worker, 'amk_area_generation', 0)}")
         if isinstance(amk, tuple) and amk[1:] == AMK_TITLE_CONTEXT:
             if not 0 < amk[0] < 255:
                 return ""
@@ -112885,7 +114329,9 @@ class TrackerApp:
         """Remove the one-time session token from a ROM/level music key."""
 
         clean_key = str(context_key or "").strip()
-        if not clean_key:
+        # Without a verified song slot, the same room can play different
+        # music on a later visit. Never strip the visit from such a match.
+        if not clean_key or "|audio|" in clean_key:
             return ""
         return clean_key.split("|session:", 1)[0]
 
@@ -113021,7 +114467,7 @@ class TrackerApp:
             "music_identifier_confirmed_level_songs",
             {},
         )
-        if isinstance(confirmed_songs, dict):
+        if stable_context and isinstance(confirmed_songs, dict):
             confirmed = confirmed_songs.get(stable_context, {})
             if (
                 isinstance(confirmed, dict)
@@ -113061,6 +114507,10 @@ class TrackerApp:
     ) -> bool:
         """Prepare the current level's song before a viewer redeems it."""
 
+        # Live game detection already prepares the song for the reward.
+        # Never start an independent recording on a level-start timer.
+        if getattr(self, "game_audio", None) is not None:
+            return False
         if not (
             bool(self.config.get("streamerbot_enabled", False))
             and bool(self.config.get("streamerbot_song_reward_enabled", False))
@@ -113113,12 +114563,9 @@ class TrackerApp:
         if self._current_level_song_result():
             return True
         worker = getattr(self, "worker", None)
-        audio = getattr(self, "game_audio", None)
-        if audio is not None and (not audio.enabled or
-                (getattr(worker, "amk_tracking_enabled", False)
-                 and not getattr(worker, "_amk_unavailable", False))):
-            # The game music poll owns automatic listening. A live
-            # redemption can still join the recording in progress.
+        if getattr(self, "game_audio", None) is not None:
+            # A scheduled callback can arrive while ROM detection is still
+            # starting up or reconnecting. Only GameAudio may auto-listen.
             return False
         mode = getattr(worker, "current_mode", None)
         if isinstance(mode, int) and mode != LEVEL_MODE:
@@ -113184,7 +114631,7 @@ class TrackerApp:
         source_token = self.config.get("streamerbot_song_reward_audio_source")
         if not source_token:
             self._set_streamerbot_control_status(
-                "In Music Identifier & Radio, select the emulator or capture input "
+                "In Settings → Music, select the emulator or capture input "
                 "and click Use for Game Audio."
             )
             self._dispatch_streamerbot_song_response(
@@ -113216,7 +114663,7 @@ class TrackerApp:
         if source is None:
             self._set_streamerbot_control_status(
                 "The song reward audio source is unavailable. Start game audio "
-                "or choose another source in Music Identifier & Radio."
+                "or choose another source in Settings → Music."
             )
             self._dispatch_streamerbot_song_response(
                 request, error="The configured game audio source is unavailable."
@@ -113240,7 +114687,7 @@ class TrackerApp:
         if not detail:
             detail = (
                 "The tracker could not start a live music lookup. Select a "
-                "working audio source in Music Identifier & Radio."
+                "working audio source in Settings → Music."
             )
         self._dispatch_streamerbot_song_response(request, error=detail)
         self._set_streamerbot_control_status(
@@ -113277,6 +114724,11 @@ class TrackerApp:
             return self._dispatch_streamerbot_song_response(
                 queued_request, error="The tracked level changed before listening began."
             )
+        # A match can arrive while this redemption waits for a manual
+        # recording to finish. Reuse it without opening the source again.
+        current = self._current_level_song_result()
+        if current:
+            return self._dispatch_streamerbot_song_response(queued_request, result=current)
         return self._start_streamerbot_live_song_lookup(queued_request)
 
     def _send_streamerbot_chat_message_async(self, message: object) -> bool:
@@ -113352,10 +114804,16 @@ class TrackerApp:
             or ""
         ).strip()
         stock = is_stock_song(result)
+        live_game = getattr(getattr(self, "live_music", None), "game", None)
+        bank_titles = getattr(live_game, "bank_titles", None)
+        bank_title = bool(bank_titles is not None and bank_titles.verified(result) is True)
+        if title and not song_url and result.get("strategy") in ("ROM song title", "Verified ROM music"):
+            # A title with no verified port is valid only for the current live slot.
+            bank_title = bool(live_game and live_game.current(self.worker) == result)
         if stock:
             artist = result["author"]
         found = not error and (
-            stock or bool(title and song_url and result.get("strategy") != "Stock SMW")
+            stock or bank_title or bool(title and song_url and result.get("strategy") != "Stock SMW")
         )
         if found:
             chat_message = (
@@ -113365,7 +114823,7 @@ class TrackerApp:
             )
             if artist:
                 chat_message += f" by {artist}"
-            chat_message += "." if stock else f". Listen on SMW Central: {song_url}"
+            chat_message += "." if stock or bank_title else f". Listen on SMW Central: {song_url}"
         else:
             chat_message = (
                 f"Sorry {requester}, the tracker could not identify the song "
@@ -113797,7 +115255,7 @@ class TrackerApp:
             else self.obs_widget_server_error
         )
         self.obs_widget_status_var = tk.StringVar(value=status_text)
-        status_card = tk.Frame(
+        status_card = star_theme.Card(
             body,
             bg=palette["panel_alt"],
             highlightbackground=palette["border"],
@@ -115321,6 +116779,21 @@ class TrackerApp:
             )
         return report
 
+    @staticmethod
+    def _completed_recovery_backups() -> list[Path]:
+        """Older failed backups can contain the database but lack the final metadata."""
+        backups = []
+        for path in AUTOMATIC_BACKUP_DIR.glob("SMWStreamTracker_*.zip"):
+            try:
+                with zipfile.ZipFile(path) as archive:
+                    archive.getinfo("SMWStreamTracker.db")
+                    archive.getinfo("backup_info.json")
+                backups.append((path.stat().st_mtime_ns, path))
+            except (KeyError, OSError, zipfile.BadZipFile):
+                # Leave incomplete or temporarily unreadable archives untouched.
+                continue
+        return [path for _, path in sorted(backups, reverse=True)]
+
     def _create_recovery_backup(
         self,
         reason: str = "automatic",
@@ -115331,14 +116804,9 @@ class TrackerApp:
         backup_stem = (
             f"SMWStreamTracker_{safe_reason or 'backup'}_{timestamp}.zip"
         )
-        destination = AUTOMATIC_BACKUP_DIR / backup_stem
-        duplicate_number = 2
-        while destination.exists():
-            destination = AUTOMATIC_BACKUP_DIR / (
-                f"{Path(backup_stem).stem}_{duplicate_number}.zip"
-            )
-            duplicate_number += 1
-        temporary_database = AUTOMATIC_BACKUP_DIR / ("." + timestamp + ".db")
+        tag = secrets.token_hex(12)
+        temporary_database = AUTOMATIC_BACKUP_DIR / f".{tag}.db"
+        temporary_archive = AUTOMATIC_BACKUP_DIR / f".{tag}.tmp"
         try:
             AUTOMATIC_BACKUP_DIR.mkdir(parents=True, exist_ok=True)
             self.stats_db.backup_to(temporary_database)
@@ -115348,7 +116816,7 @@ class TrackerApp:
                 "created": datetime.now().astimezone().isoformat(timespec="seconds"),
                 "reason": reason,
             }
-            with zipfile.ZipFile(destination, "w", zipfile.ZIP_DEFLATED) as archive:
+            with zipfile.ZipFile(temporary_archive, "x", zipfile.ZIP_DEFLATED) as archive:
                 archive.write(temporary_database, "SMWStreamTracker.db")
                 if CONFIG_FILE.is_file():
                     archive.write(CONFIG_FILE, "SMWStreamTrackerConfig.json")
@@ -115380,11 +116848,20 @@ class TrackerApp:
                         "NonSMWRomLibrary.json",
                     )
                 archive.writestr("backup_info.json", json.dumps(metadata, indent=2))
-            backups = sorted(
-                AUTOMATIC_BACKUP_DIR.glob("SMWStreamTracker_*.zip"),
-                key=lambda item: item.stat().st_mtime,
-                reverse=True,
-            )
+            # Publish only after all entries and the ZIP directory have closed.
+            destination = AUTOMATIC_BACKUP_DIR / backup_stem
+            duplicate_number = 2
+            while destination.exists():
+                destination = AUTOMATIC_BACKUP_DIR / (
+                    f"{Path(backup_stem).stem}_{duplicate_number}.zip"
+                )
+                duplicate_number += 1
+            temporary_archive.rename(destination)
+            backups = self._completed_recovery_backups()
+            if destination in backups:
+                # A coarse filesystem timestamp can tie with an older archive.
+                backups.remove(destination)
+                backups.insert(0, destination)
             for obsolete in backups[self._recovery_backup_retention():]:
                 try:
                     obsolete.unlink()
@@ -115407,10 +116884,11 @@ class TrackerApp:
                 )
             return None
         finally:
-            try:
-                temporary_database.unlink(missing_ok=True)
-            except OSError:
-                pass
+            for temporary in (temporary_database, temporary_archive):
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def _create_daily_recovery_backup(self) -> None:
         today = date.today().isoformat()
@@ -115422,6 +116900,12 @@ class TrackerApp:
                 save_config(self.config)
             except OSError:
                 pass
+
+    def _release_actions(self):
+        notes = star_launch.release_notes(APP_VERSION, self._active_language_code())
+        if not notes:
+            return ()
+        return ((notes[0], lambda: star_launch.show_notes(self, APP_VERSION)),)
 
     def _version_tuple(self, value: object) -> tuple[int, ...]:
         numbers = re.findall(r"\d+", str(value or ""))
@@ -116000,6 +117484,16 @@ class TrackerApp:
                 parent=self.root,
             )
             return
+        def update_blocked(reason: str) -> None:
+            if dialog is not None:
+                self._set_update_download_ui(dialog, reason, running=False)
+            self.status_var.set(reason)
+
+        if self._defer_mister_exit(
+            lambda: self._launch_update_package(updater_path, dialog),
+            on_blocked=update_blocked,
+        ):
+            return
         updater_environment = os.environ.copy()
         # A PyInstaller one-file app records its private extraction folder in
         # _PYI_* variables.  The updater inherits those variables and can pass
@@ -116098,6 +117592,12 @@ class TrackerApp:
             "Restore the previous app version? Your tracker data and settings will be backed up first.",
             parent=self.root,
         ):
+            return
+        self._run_verified_rollback(rollback_script, previous_executable, expected_hash)
+
+    def _run_verified_rollback(self, rollback_script, previous_executable, expected_hash) -> None:
+        if self._defer_mister_exit(lambda: self._run_verified_rollback(
+                rollback_script, previous_executable, expected_hash)):
             return
         if self._create_recovery_backup("before_rollback") is None:
             messagebox.showerror(
@@ -116277,7 +117777,7 @@ class TrackerApp:
             )
             guide.tag_configure(
                 tag_name,
-                foreground=STREAM_DESK["blue"],
+                foreground=STREAM_DESK["link"],
                 underline=True,
             )
             guide.tag_bind(
@@ -116324,6 +117824,22 @@ class TrackerApp:
             width=10,
         ).pack(side="right")
         dialog.protocol("WM_DELETE_WINDOW", close_readme)
+
+    def _notify_spc_widgets(self, status: str = "") -> None:
+        """Wake the dashboard only when its controls or displayed clock change."""
+        if getattr(self, "smwcentral_spc_inline", False):
+            state = self.smwcentral_spc_native_state
+            if state.get("verification_required"):
+                status = "verification"
+            elif state.get("ready"):
+                status = "playing" if state.get("playing") else "paused"
+            else:
+                status = "loading"
+        signal = getattr(self, "smwcentral_spc_widget_status", None)
+        if signal is not None and signal.get() != status:
+            signal.set(status)
+        if getattr(self, "_star_road", None) is not None:
+            self._star_road.player_updated()
 
     def _stop_smwcentral_webview_process(self) -> None:
         overlay_poll_after_id = self.smwcentral_spc_overlay_poll_after_id
@@ -116387,6 +117903,7 @@ class TrackerApp:
         self.smwcentral_spc_native_updating = False
         self.smwcentral_spc_native_drag_origin = None
         self.smwcentral_spc_preloaded = False
+        self.smwcentral_spc_inline = False
         ready_signal_path = self.smwcentral_spc_ready_signal_path
         self.smwcentral_spc_ready_signal_path = None
         if ready_signal_path is not None:
@@ -116412,6 +117929,7 @@ class TrackerApp:
             except tk.TclError:
                 pass
         try:
+            self._notify_spc_widgets()
             self._refresh_obs_widget_state()
         except (AttributeError, RuntimeError, tk.TclError):
             pass
@@ -116468,17 +117986,13 @@ class TrackerApp:
             highlightthickness=0,
             bd=0,
         )
-        overlay_host.place(
-            relx=1.0,
-            rely=1.0,
-            x=-margin,
-            y=-margin,
-            width=player_width,
-            height=player_height,
-            anchor="se",
-        )
-        if preload:
-            overlay_host.place_forget()
+        # Keep a host for switching to the full player without starting a second
+        # engine. Never map the floating card for a dashboard playback request.
+        if not preload and not self.smwcentral_spc_inline:
+            overlay_host.place(
+                relx=1.0, rely=1.0, x=-margin, y=-margin,
+                width=player_width, height=player_height, anchor="se",
+            )
         overlay_host.pack_propagate(False)
         loading_label = tk.Label(
             overlay_host,
@@ -116521,7 +118035,7 @@ class TrackerApp:
         # Draw the complete player immediately. Track data replaces the
         # loading labels as soon as the hidden audio engine becomes ready.
         self.smwcentral_spc_preloaded = bool(preload)
-        if not preload:
+        if not preload and not self.smwcentral_spc_inline:
             self._render_smwcentral_native_spc_player({})
 
         return {
@@ -116726,14 +118240,14 @@ class TrackerApp:
 
         # These colors and proportions mirror SMW Central's floating player,
         # while keeping the tracker font readable at the current Windows DPI.
-        background = "#252421"
-        surface = "#1D1C1A"
-        button_surface = "#4A4945"
-        button_active = "#396779"
-        border = "#45433E"
-        text_color = "#F6F6F4"
-        muted = "#C6C5C1"
-        dim = "#96948E"
+        background = STREAM_DESK["surface"]
+        surface = STREAM_DESK["surface_deep"]
+        button_surface = STREAM_DESK["action"]
+        button_active = STREAM_DESK["selected"]
+        border = STREAM_DESK["border"]
+        text_color = STREAM_DESK["text_strong"]
+        muted = STREAM_DESK["text"]
+        dim = STREAM_DESK["muted"]
         accent = STREAM_DESK["green"]
         overlay_host.configure(
             bg=background,
@@ -116752,7 +118266,7 @@ class TrackerApp:
         header_button_style = {
             "bg": surface,
             "fg": text_color,
-            "activebackground": "#34322E",
+            "activebackground": STREAM_DESK["surface_alt"],
             "activeforeground": text_color,
             "relief": "flat",
             "bd": 0,
@@ -116884,7 +118398,7 @@ class TrackerApp:
         control_style = {
             "bg": button_surface,
             "fg": text_color,
-            "activebackground": "#5A5853",
+            "activebackground": STREAM_DESK["selected"],
             "activeforeground": text_color,
             "relief": "flat",
             "bd": 0,
@@ -116960,7 +118474,7 @@ class TrackerApp:
             command=volume_changed,
             bg=background,
             fg=text_color,
-            troughcolor="#5A5853",
+            troughcolor=STREAM_DESK["selected"],
             activebackground=accent,
             highlightthickness=0,
             bd=0,
@@ -117019,9 +118533,9 @@ class TrackerApp:
             widgets["play"].configure(text="Ⅱ" if state.get("playing") else "▶")
             widgets["loop"].configure(
                 bg=(
-                    "#396779"
+                    STREAM_DESK["selected"]
                     if state.get("looping")
-                    else "#4A4945"
+                    else STREAM_DESK["action"]
                 )
             )
             self.smwcentral_spc_native_updating = True
@@ -117351,6 +118865,8 @@ class TrackerApp:
 
     def _draw_smwcentral_native_spc_player(self) -> None:
         """Redraw the antialiased player from the most recent engine state."""
+        if getattr(self, "_star_road", None) is not None:
+            self._star_road.player_updated()
         canvas = self.smwcentral_spc_native_widgets.get("canvas")
         if canvas is None:
             return
@@ -117368,13 +118884,13 @@ class TrackerApp:
         ):
             try:
                 canvas.delete("all")
-                canvas.configure(bg="#252421")
+                canvas.configure(bg=STREAM_DESK["surface"])
                 canvas.create_text(
                     12,
                     12,
                     anchor="nw",
                     text="SPC Player",
-                    fill="#F6F6F4",
+                    fill=STREAM_DESK["text_strong"],
                     font=("Segoe UI", 11, "bold"),
                 )
             except tk.TclError:
@@ -117445,19 +118961,18 @@ class TrackerApp:
 
         image = Image.new("RGB", (width, height), STREAM_DESK["window"])
         draw = ImageDraw.Draw(image)
-        background = "#29271F"
-        header = "#29271F"
-        border = "#4D4A44"
-        text_color = "#F7F7F5"
-        muted = "#CBC9C4"
-        dim = "#97948E"
-        # Match the current SMW Central player: translucent-looking charcoal
-        # controls, a soft blue selected state, and its bright green seek fill.
-        button = "#494640"
-        button_active = "#3F5A63"
-        progress_track = "#494640"
-        progress_fill = "#16BC10"
-        volume_fill = "#2498D2"
+        background = STREAM_DESK["surface"]
+        header = STREAM_DESK["surface_alt"]
+        border = STREAM_DESK["border_strong"]
+        text_color = STREAM_DESK["text_strong"]
+        muted = STREAM_DESK["text"]
+        dim = STREAM_DESK["muted"]
+        # Keep the SMW Central control geometry with Star Road transport colors.
+        button = STREAM_DESK["action"]
+        button_active = STREAM_DESK["selected"]
+        progress_track = STREAM_DESK["action"]
+        progress_fill = STREAM_DESK["green"]
+        volume_fill = STREAM_DESK["purple"]
         radius = px(12)
         header_height = px(42)
         draw.rounded_rectangle(
@@ -117821,7 +119336,7 @@ class TrackerApp:
                     (0, 0, surface_size - 1, surface_size - 1),
                     radius=max(1, px(6) * supersample),
                     fill=button_active if active else button,
-                    outline="#8DD5EA" if active else None,
+                    outline=STREAM_DESK["green"] if active else None,
                     width=(
                         max(1, int(round(1.4 * coordinate_scale)))
                         if active
@@ -117940,7 +119455,7 @@ class TrackerApp:
                         sync_layer = Image.new(
                             "RGBA",
                             (surface_size, surface_size),
-                            "#B9E9F7" if active else local_icon_color,
+                            STREAM_DESK["green"] if active else local_icon_color,
                         )
                         sync_layer.putalpha(sync_mask)
                         surface.alpha_composite(sync_layer)
@@ -118150,8 +119665,8 @@ class TrackerApp:
                         tooltip_top + tooltip_height,
                     ),
                     radius=px(4),
-                    fill="#171612",
-                    outline="#67635B",
+                    fill=STREAM_DESK["surface_deep"],
+                    outline=STREAM_DESK["border_strong"],
                     width=max(1, px(1)),
                 )
                 draw.text(
@@ -118197,7 +119712,8 @@ class TrackerApp:
             ).strip()
             resolved_state = dict(state)
             widgets = self.smwcentral_spc_native_widgets
-            if widgets.get("volume_drag"):
+            if (widgets.get("volume_drag")
+                    or getattr(getattr(self, "_star_road", None), "_dragging", False)):
                 # Keep bridge polling from tugging the volume knob away from
                 # the pointer during an active drag.
                 resolved_state["volume"] = self.smwcentral_spc_native_state.get(
@@ -118294,10 +119810,42 @@ class TrackerApp:
         """Clean up the frameless player's process after its window closes."""
         self.smwcentral_spc_overlay_poll_after_id = None
         process = self.smwcentral_webview_process
+        inline = getattr(self, "smwcentral_spc_inline", False)
         if process is None or process.poll() is not None:
+            failed = inline and not self.smwcentral_spc_native_state.get("ready")
             self._stop_smwcentral_webview_process()
+            if failed:
+                self._notify_spc_widgets("failed")
             return
         native_state = self._read_smwcentral_spc_state()
+        if inline:
+            # The dashboard owns the controls. The same helper reports actual
+            # playback to the widget, OBS and Stream Deck, even across page changes.
+            now = time.monotonic()
+            if native_state:
+                previous = self.smwcentral_spc_native_state
+                if native_state.get("verification_required"):
+                    updated = native_state.get("updated_at")
+                    if isinstance(updated, (int, float)) and abs(time.time() - updated) < 5:
+                        self.smwcentral_spc_launch_monotonic = now
+                elif native_state.get("ready"):
+                    self.smwcentral_spc_launch_monotonic = 0.0
+                elif previous.get("ready") or previous.get("verification_required"):
+                    self.smwcentral_spc_launch_monotonic = now
+                if getattr(getattr(self, "_star_road", None), "_dragging", False):
+                    native_state["volume"] = previous.get("volume", 100)
+                self.smwcentral_spc_native_state = native_state
+                self._refresh_obs_widget_state()
+            started = self.smwcentral_spc_launch_monotonic
+            if started and now - started >= 45:
+                self._stop_smwcentral_webview_process()
+                self._notify_spc_widgets("failed")
+                return
+            self._notify_spc_widgets()
+            self.smwcentral_spc_overlay_poll_after_id = self.root.after(
+                180, self._watch_smwcentral_spc_player_process
+            )
+            return
         if native_state.get("verification_required"):
             # The site can wait for a person longer than the loading timeout.
             # Only a live helper may extend it, never an abandoned state file.
@@ -118442,6 +119990,7 @@ class TrackerApp:
         *,
         mode: str = "browse",
         payload: dict[str, Any] | None = None,
+        inline: bool = False,
     ) -> None:
         normalized_mode = str(mode or "browse").strip().casefold()
         validator = (
@@ -118465,8 +120014,12 @@ class TrackerApp:
             and self.smwcentral_spc_overlay_target_url == safe_url
             and self.smwcentral_spc_overlay_mode == normalized_mode
         ):
+            if inline:
+                self._use_spc_widget()
+            elif self.smwcentral_spc_inline:
+                self._show_smwcentral_spc_overlay()
             overlay_host = self.smwcentral_spc_overlay_host
-            if overlay_host is not None:
+            if overlay_host is not None and not inline:
                 try:
                     overlay_host.lift()
                 except tk.TclError:
@@ -118476,6 +120029,7 @@ class TrackerApp:
         self._stop_smwcentral_webview_process()
         launch_payload = dict(payload or {})
         if normalized_mode in {"spc_player", "radio"}:
+            self.smwcentral_spc_inline = inline
             self.smwcentral_spc_overlay_target_url = safe_url
             self.smwcentral_spc_overlay_mode = normalized_mode
             launch_payload.update(
@@ -118506,9 +120060,8 @@ class TrackerApp:
             if normalized_mode in {"spc_player", "radio"}:
                 self.smwcentral_spc_overlay_target_url = safe_url
                 self.smwcentral_spc_overlay_mode = normalized_mode
-            self.status_var.set(
-                "SMW Central opened inside the app. Sign in there to post comments."
-            )
+            if not inline:
+                self.status_var.set("SMW Central opened inside the app. Sign in there to post comments.")
             if normalized_mode in {"spc_player", "radio"}:
                 self._watch_smwcentral_spc_player_process()
         except OSError as error:
@@ -118528,18 +120081,34 @@ class TrackerApp:
             return
         self._open_smwcentral_webview(safe_url, mode="feed_link")
 
-    def _open_smwcentral_music_player(self, target_url: object) -> None:
+    def _open_smwcentral_music_player(self, target_url: object, *, inline: bool = False) -> None:
         """Play one SMW Central music submission in the embedded SPC player."""
         safe_url = _validated_smwcentral_webview_url(target_url)
         if not safe_url:
             return
-        self._open_smwcentral_webview(safe_url, mode="spc_player")
+        self._open_smwcentral_webview(safe_url, mode="spc_player", inline=inline)
+
+    def _use_spc_widget(self) -> None:
+        """Move a running player onto the dashboard without reloading its track."""
+        if self.smwcentral_spc_overlay_host is not None:
+            self.smwcentral_spc_overlay_host.place_forget()
+        self.smwcentral_spc_inline = True
+        if self.smwcentral_spc_preloaded:
+            self.smwcentral_spc_preloaded = False
+            self.smwcentral_spc_launch_monotonic = time.monotonic()
+            self._send_smwcentral_spc_command("start_radio")
+        elif self.smwcentral_spc_native_state.get("ready") and not self.smwcentral_spc_native_state.get("playing"):
+            self._send_smwcentral_spc_command("toggle")
+        self._notify_spc_widgets()
 
     def _show_smwcentral_spc_overlay(self) -> None:
         """Reveal a preloaded player at the same size and corner as the site."""
         overlay_host = self.smwcentral_spc_overlay_host
         if overlay_host is None:
             return
+        if self.smwcentral_spc_inline:
+            self.smwcentral_spc_inline = False
+            self._notify_spc_widgets()
         margin = self._ui_px(14)
         try:
             overlay_host.place(
@@ -118566,12 +120135,15 @@ class TrackerApp:
         except tk.TclError:
             pass
 
-    def _open_smwcentral_radio(self) -> None:
+    def _open_smwcentral_radio(self, *, inline: bool = False) -> None:
         """Open SMW Central's continuously playing music view in the app."""
         radio_url = urljoin(
             SMW_CENTRAL_WEBSITE_URL,
             "?p=section&s=smwmusic",
         )
+        if inline:
+            self._open_smwcentral_webview(radio_url, mode="radio", inline=True)
+            return
         process = self.smwcentral_webview_process
         if (
             process is not None
@@ -118589,7 +120161,7 @@ class TrackerApp:
 
     def _ensure_smwcentral_home_image_cache(
         self,
-    ) -> tuple[dict[str, tuple[bytes, float]], dict[str, threading.Event], threading.Lock]:
+    ) -> tuple[dict[Any, tuple[bytes, float]], dict[Any, threading.Event], threading.Lock]:
         cache = getattr(self, "_smwc_home_asset_byte_cache", None)
         in_flight = getattr(self, "_smwc_home_asset_in_flight", None)
         cache_lock = getattr(self, "_smwc_home_asset_cache_lock", None)
@@ -118604,21 +120176,24 @@ class TrackerApp:
             self._smwc_home_asset_cache_lock = cache_lock
         return cache, in_flight, cache_lock
 
-    def _load_smwcentral_home_image_bytes(self, safe_url: str) -> bytes:
+    def _load_smwcentral_home_image_bytes(
+        self, safe_url: str, *, revision: tuple[str, str] | None = None,
+    ) -> bytes:
         """Share public previews between the carousel, library and details window."""
         cache, in_flight, cache_lock = (
             self._ensure_smwcentral_home_image_cache()
         )
         fetch_event: threading.Event | None = None
         should_fetch = False
+        asset = (safe_url, revision) if revision else safe_url
         with cache_lock:
-            cached, expires = cache.get(safe_url, (b"", 0))
+            cached, expires = cache.get(asset, (b"", 0))
             if time.time() < expires:
                 return cached
-            fetch_event = in_flight.get(safe_url)
+            fetch_event = in_flight.get(asset)
             if fetch_event is None:
                 fetch_event = threading.Event()
-                in_flight[safe_url] = fetch_event
+                in_flight[asset] = fetch_event
                 should_fetch = True
 
         if not should_fetch:
@@ -118628,19 +120203,19 @@ class TrackerApp:
         image_bytes = b""
         expires = 0
         try:
-            image_bytes, expires = smwc_public.fetch_preview(safe_url, APP_DATA_DIR, urlopen)
+            image_bytes, expires = smwc_public.fetch_preview(safe_url, APP_DATA_DIR, urlopen, revision=revision)
         except (OSError, HTTPError, URLError, ValueError):
             image_bytes = b""
         finally:
             with cache_lock:
-                cache.pop(safe_url, None)
+                cache.pop(asset, None)
                 if not image_bytes:
                     expires = time.time() + 30  # don't loop on missing carousel previews
                 if expires:
-                    cache[safe_url] = image_bytes, expires
+                    cache[asset] = image_bytes, expires
                     while len(cache) > 24 or sum(len(item[0]) for item in cache.values()) > smwc_public.CACHE_LIMIT:
                         cache.pop(next(iter(cache)))
-                completed_event = in_flight.pop(safe_url, fetch_event)
+                completed_event = in_flight.pop(asset, fetch_event)
                 completed_event.result = image_bytes
                 completed_event.set()
         return image_bytes
@@ -118867,7 +120442,7 @@ class TrackerApp:
                 card,
                 text="  •  ".join(meta_parts),
                 font=("Segoe UI", 11, "bold"),
-                fg=STREAM_DESK["blue"],
+                fg=STREAM_DESK["link"],
                 bg=card_bg,
                 anchor="w",
                 justify="left",
@@ -118961,7 +120536,7 @@ class TrackerApp:
                     (inset, inset, high_size - inset - 1, high_size - inset - 1),
                     radius=round(high_size * 0.075),
                     fill=fill_color,
-                    outline="#6E7889",
+                    outline=STREAM_DESK["border_strong"],
                     width=max(supersample, round(high_size * 0.012)),
                 )
                 center_x = high_size * 0.51
@@ -118974,7 +120549,7 @@ class TrackerApp:
                         (center_x - triangle_width * 0.38, center_y + triangle_height / 2),
                         (center_x + triangle_width * 0.62, center_y),
                     ),
-                    fill="#F4F7FB",
+                    fill=STREAM_DESK["text_strong"],
                 )
                 image = image.resize(
                     (tile_size, tile_size),
@@ -118982,8 +120557,8 @@ class TrackerApp:
                 )
                 return ImageTk.PhotoImage(image, master=play_tile)
 
-            normal_photo = draw_play_tile("#454D5B")
-            hover_photo = draw_play_tile("#566477")
+            normal_photo = draw_play_tile(STREAM_DESK["action"])
+            hover_photo = draw_play_tile(STREAM_DESK["selected"])
             if normal_photo is not None and hover_photo is not None:
                 image_item = play_tile.create_image(
                     tile_size / 2,
@@ -119012,8 +120587,8 @@ class TrackerApp:
                     1,
                     tile_size - 2,
                     tile_size - 2,
-                    fill="#454D5B",
-                    outline="#6E7889",
+                    fill=STREAM_DESK["action"],
+                    outline=STREAM_DESK["border_strong"],
                 )
                 play_tile.create_text(
                     tile_size / 2,
@@ -119124,7 +120699,7 @@ class TrackerApp:
                 panel.pack_propagate(False)
             heading = tk.Frame(
                 panel,
-                bg="#3B4A60",
+                bg=STREAM_DESK["border"],
                 padx=self._ui_px(14),
                 pady=self._ui_px(9),
             )
@@ -119134,7 +120709,7 @@ class TrackerApp:
                 text=self._translate_ui_text(title),
                 font=("Segoe UI", 17 if carousel else 15, "bold"),
                 fg="white",
-                bg="#3B4A60",
+                bg=STREAM_DESK["border"],
                 anchor="w",
             ).pack(fill="x")
             cards = tk.Frame(
@@ -119171,7 +120746,7 @@ class TrackerApp:
 
                 selector_host = tk.Frame(
                     carousel_host,
-                    bg="#30313A",
+                    bg=STREAM_DESK["surface"],
                     highlightbackground=palette["border"],
                     highlightthickness=1,
                     padx=self._ui_px(7),
@@ -119211,8 +120786,8 @@ class TrackerApp:
                         selector_host,
                         text=display_title,
                         font=("Segoe UI", 11, "bold"),
-                        fg="#B7BAC3",
-                        bg="#30313A",
+                        fg=STREAM_DESK["muted"],
+                        bg=STREAM_DESK["surface"],
                         anchor="w",
                         justify="left",
                         wraplength=self._ui_px(205),
@@ -119280,8 +120855,8 @@ class TrackerApp:
                     ):
                         selected = selector_index == normalized_index
                         selector.configure(
-                            bg="#5B5D68" if selected else "#30313A",
-                            fg="white" if selected else "#B7BAC3",
+                            bg=STREAM_DESK["selected"] if selected else STREAM_DESK["surface"],
+                            fg=STREAM_DESK["text_strong"] if selected else STREAM_DESK["muted"],
                             relief="solid" if selected else "flat",
                             borderwidth=1 if selected else 0,
                         )
@@ -119387,8 +120962,8 @@ class TrackerApp:
                     card,
                     text=title_text,
                     font=("Segoe UI", 13, "bold"),
-                    fg="#F39A67" if primary_url else palette["text"],
-                    bg="#151D2B",
+                    fg=STREAM_DESK["orange"] if primary_url else palette["text"],
+                    bg=STREAM_DESK["surface"],
                     anchor="w",
                     justify="left",
                     wraplength=self._ui_px(650),
@@ -119426,20 +121001,20 @@ class TrackerApp:
                         card,
                         text="  •  ".join(meta_parts),
                         font=("Segoe UI", 9, "bold"),
-                        fg="#AFC8EA",
-                        bg="#151D2B",
+                        fg=STREAM_DESK["link"],
+                        bg=STREAM_DESK["surface"],
                         anchor="w",
                         justify="left",
                     ).pack(fill="x", pady=(self._ui_px(3), 0))
 
-                body = tk.Frame(card, bg="#151D2B")
+                body = tk.Frame(card, bg=STREAM_DESK["surface"])
                 body.pack(fill="x", pady=(self._ui_px(7), 0))
                 image_url = str(item.get("image_url", "")).strip()
                 text_column = 0
                 if image_url:
                     image_slot = tk.Frame(
                         body,
-                        bg="#08101B",
+                        bg=STREAM_DESK["surface_deep"],
                         width=self._ui_px(260),
                         height=self._ui_px(180),
                     )
@@ -119452,7 +121027,7 @@ class TrackerApp:
                     image_slot.grid_propagate(False)
                     image_label = tk.Label(
                         image_slot,
-                        bg="#08101B",
+                        bg=STREAM_DESK["surface_deep"],
                         cursor="hand2" if primary_url else "arrow",
                     )
                     image_label.place(relx=0.5, rely=0.5, anchor="center")
@@ -119480,7 +121055,7 @@ class TrackerApp:
                         text=description,
                         font=("Segoe UI", 10),
                         fg=palette["text"],
-                        bg="#151D2B",
+                        bg=STREAM_DESK["surface"],
                         anchor="nw",
                         justify="left",
                         wraplength=self._ui_px(600),
@@ -119900,7 +121475,7 @@ class TrackerApp:
                         card,
                         text=meta,
                         font=("Segoe UI", 9, "bold"),
-                        fg=STREAM_DESK["blue"],
+                        fg=STREAM_DESK["link"],
                         bg=card_bg,
                         anchor="w",
                     ).pack(fill="x", pady=(self._ui_px(3), 0))
@@ -121993,6 +123568,12 @@ class TrackerApp:
             self.navigation_connection_dot.configure(fg=stream_color)
         except (AttributeError, tk.TclError):
             pass
+        try:
+            self._dashboard_live_dot.configure(fg=stream_color)
+            self._dashboard_live_caption.configure(text=self._translate_ui_text(
+                "Tracking live" if normalized_state == "connected" else "Waiting for connection"))
+        except (AttributeError, tk.TclError):
+            pass
 
     def _open_next_connection_setup_step(self) -> None:
         """Open Platform so the user chooses each highlighted real action."""
@@ -122001,10 +123582,35 @@ class TrackerApp:
         else:
             self._open_settings_dialog("Platform")
 
-    def _on_platform_selected(self, event=None) -> None:
-        platform = self.platform_var.get().strip()
+    def _defer_platform_change(self, platform: str, resume) -> bool:
+        """Keep the old tracker and its live save connection until the handoff."""
+        if platform == self.config.get("selected_platform") or getattr(self, "_mister_exit_ready", False):
+            return False
+        if (getattr(self, "game_library_launching", False)
+                or getattr(self, "save_file_import_thread", None) is not None
+                or getattr(self, "_mister_setup_busy", False)):
+            self._show_localized_info(
+                "Platform", "Wait for the current operation to finish before switching platforms.",
+                parent=self.root,
+            )
+            return True
+        return self._defer_mister_exit(resume)
+
+    def _on_platform_selected(self, event=None, *, requested_platform=None, on_selected=None) -> None:
+        platform = requested_platform or self.platform_var.get().strip()
         if platform not in PLATFORM_OPTIONS:
             platform = "FXPAK Pro"
+        previous = self.config.get("selected_platform", platform)
+        if platform != previous:
+            # Menu radio buttons change the Tk variable before calling us.
+            # Do not expose the new platform while a save is still pending.
+            if self.platform_var.get().strip() != previous:
+                self.platform_var.set(previous)
+            if self._defer_platform_change(
+                    platform, lambda: self._on_platform_selected(
+                        requested_platform=platform, on_selected=on_selected)):
+                return
+        if self.platform_var.get().strip() != platform:
             self.platform_var.set(platform)
 
         platform_photo = (
@@ -122043,6 +123649,8 @@ class TrackerApp:
         # dashboard or interrupting an open page.
         self.root.after_idle(self._rebuild_platform_specific_menus)
 
+        if hasattr(self, "hardware_notices"):
+            self.hardware_notices.clear()
         self._set_connection_display(
             f"Switching to {platform}...",
             "partial",
@@ -122051,9 +123659,11 @@ class TrackerApp:
             f"Selected {platform}. Reconnecting the tracker..."
         )
         if self._tracker_is_running():
-            self.refresh_tracker()
+            self.refresh_tracker(reset_console=False)
         else:
             self.start_tracker()
+        if on_selected:
+            on_selected(platform)
 
     def start_tracker(self) -> None:
         if (
@@ -122070,11 +123680,18 @@ class TrackerApp:
             self.config.copy(),
             self.event_queue,
         )
+        self.worker.mister_profile_pinned = getattr(self, "mister_setup_dialog", None) is not None
+        self.worker.mister_game_reader = self._read_running_mister_game
         self.worker.start()
 
         self.status_var.set("Starting tracker…")
 
-    def refresh_tracker(self) -> None:
+    def refresh_tracker(self, *, reset_console: bool = True) -> None:
+        if (self.config.get("selected_platform") == "MiSTer"
+                and not getattr(self, "_mister_exit_ready", False)
+                and self._mister_operation_busy()
+                and self._defer_mister_exit(lambda: self.refresh_tracker(reset_console=False))):
+            return
         if self._tracker_is_running():
             self.restart_after_stop = True
             self._set_connection_display("Refreshing…", "partial")
@@ -122083,7 +123700,9 @@ class TrackerApp:
             )
             worker = self.worker
             if (
-                self.platform_var.get().strip() == "FXPAK Pro"
+                reset_console
+                and self.platform_var.get().strip() == "FXPAK Pro"
+                and worker.config.get("selected_platform") == "FXPAK Pro"
                 and self.connection_is_connected
             ):
                 self.status_var.set(
@@ -122937,7 +124556,15 @@ class TrackerApp:
                         int(event.get("corrections", 0) or 0),
                     )
 
+                elif event_type == "mister_game_changed":
+                    if event.get("source_worker") == id(self.worker):
+                        self._refresh_mister_sram_dashboard_prompt()
+
                 elif event_type == "mister_profile_selected":
+                    if (getattr(self, "mister_setup_dialog", None) is not None
+                            or event.get("source_worker", id(self.worker)) != id(self.worker)
+                            or getattr(self, "restart_after_stop", False)):
+                        continue
                     profile = event.get("profile", {})
                     profiles = event.get("profiles", [])
                     if isinstance(profiles, list) and profiles:
@@ -122948,6 +124575,7 @@ class TrackerApp:
                         ]
                     if isinstance(profile, dict) and profile:
                         apply_mister_profile_to_config(self.config, profile)
+                        self._refresh_mister_sram_dashboard_prompt()
                         try:
                             save_config(self.config)
                         except OSError:
@@ -122967,11 +124595,7 @@ class TrackerApp:
                     self._schedule_mister_sram_save_after_level(event)
 
                 elif event_type == "mister_sram_save_failed":
-                    self._record_mister_sram_save_failure(
-                        "MiSTer SRAM could not be captured from live memory; "
-                        "no save file was changed.",
-                        "Latest save attempt could not read live memory.",
-                    )
+                    self._report_mister_sram_capture_failure(event)
 
                 elif event_type == "level_started":
                     # Identify in the background while the viewer is playing.
@@ -123130,6 +124754,13 @@ class TrackerApp:
                     self._set_tracking_icon(
                         bool(event.get("connected"))
                     )
+                    if hasattr(self, "hardware_notices"):
+                        self.hardware_notices.observe(
+                            self.platform_var.get().strip(),
+                            bool(event.get("connected")),
+                            uncertain=bool(partially_connected if event.get("connected")
+                                           else event.get("transient")),
+                        )
                     current_streamerbot_connection = bool(
                         event.get("connected")
                     )
@@ -123826,6 +125457,8 @@ class TrackerApp:
                     )
                     self.restart_after_stop = False
                     self.worker = None
+                    if not requested_refresh and hasattr(self, "hardware_notices"):
+                        self.hardware_notices.observe(self.platform_var.get().strip(), False)
                     self._set_connection_display(
                         (
                             "Refreshing…"
@@ -123883,8 +125516,74 @@ class TrackerApp:
     def exit_from_tray(self, icon=None, item=None) -> None:
         self.root.after(0, self.shutdown)
 
+    def _defer_mister_exit(self, continuation, *, closing=False, on_blocked=None) -> bool:
+        """Keep Tk and the live bridge available until the final checkpoint settles."""
+        if getattr(self, "_mister_exit_ready", False):
+            return False
+        if getattr(self, "_mister_exit_pending", False):
+            if on_blocked:
+                on_blocked("A MiSTer operation is already in progress. Try again when it finishes.")
+            return True
+        platform = getattr(self, "config", {}).get("selected_platform")
+        # USB save imports also need time to finish the verified file swap.
+        importing = getattr(self, "save_file_import_thread", None) is not None
+        if importing or (platform == "MiSTer" and (
+                getattr(self, "game_library_launching", False)
+                or getattr(self, "_mister_setup_busy", False))):
+            message = ("Wait for the save import to finish and try again." if importing
+                       else "Wait for the current MiSTer operation to finish and try again.")
+            if on_blocked:
+                on_blocked(message)
+            self._show_localized_info(platform or APP_NAME, message, parent=self.root)
+            return True
+        if platform != "MiSTer":
+            return False
+        receipts = self._mister_save_receipts()
+        finished = {item for item in receipts if item.done()}
+        live = getattr(getattr(self, "worker", None), "previous_rom_path", "")
+        if receipts == finished and not (isinstance(live, str) and live and self._tracker_is_running()):
+            return False
+        target = self._mister_launch_target()
+        self._mister_exit_pending = True
+
+        def finish(paused, problem: str) -> None:
+            try:
+                if problem:
+                    if not closing:
+                        if on_blocked:
+                            on_blocked(problem)
+                        self._show_localized_info("MiSTer", problem, parent=self.root, kind="warning")
+                        return
+                    if not self._ask_localized_yes_no(
+                            "MiSTer", problem + "\n\nClose without confirming the save? Unsaved progress may be lost.",
+                            parent=self.root):
+                        return
+                self._mister_exit_ready = True
+                continuation()
+            finally:
+                self._mister_exit_ready = False
+                self._mister_exit_pending = False
+                if not getattr(self, "shutdown_in_progress", False):
+                    self._resume_tracker_bridge_after_fxpak_files(paused)
+
+        def wait() -> None:
+            try:
+                paused = self._pause_for_mister_switch(target, completed_before=finished)
+            except Exception as exc:
+                self.root.after(0, lambda detail=str(exc) or type(exc).__name__: finish(None, detail))
+            else:
+                self.root.after(0, lambda: finish(paused, ""))
+
+        try:
+            threading.Thread(target=wait, name="MiSTer final save", daemon=True).start()
+        except RuntimeError as error:
+            finish(None, str(error))
+        return True
+
     def shutdown(self) -> None:
         if getattr(self, "shutdown_in_progress", False):
+            return
+        if self._defer_mister_exit(self.shutdown, closing=True):
             return
         self.shutdown_in_progress = True
         if getattr(self, "live_music", None) is not None:
@@ -127439,60 +129138,15 @@ def _windows_monitor_work_area_for_point(
     """Return the usable work area nearest a desktop point on Windows."""
     if not IS_WINDOWS:
         return None
+    if x is not None and y is not None:
+        return star_menu.monitor_work_area(x, y)
     try:
-        class Rect(ctypes.Structure):
-            _fields_ = [
-                ("left", ctypes.c_long),
-                ("top", ctypes.c_long),
-                ("right", ctypes.c_long),
-                ("bottom", ctypes.c_long),
-            ]
-
-        class MonitorInfo(ctypes.Structure):
-            _fields_ = [
-                ("cbSize", ctypes.c_ulong),
-                ("rcMonitor", Rect),
-                ("rcWork", Rect),
-                ("dwFlags", ctypes.c_ulong),
-            ]
-
-        user32 = ctypes.windll.user32
-        if x is None or y is None:
-            work_area = wintypes.RECT()
-            if user32.SystemParametersInfoW(
-                0x0030,  # SPI_GETWORKAREA
-                0,
-                ctypes.byref(work_area),
-                0,
-            ):
-                return (
-                    int(work_area.left),
-                    int(work_area.top),
-                    int(work_area.right),
-                    int(work_area.bottom),
-                )
-            return None
-
-        monitor_from_point = user32.MonitorFromPoint
-        monitor_from_point.argtypes = [wintypes.POINT, ctypes.c_ulong]
-        monitor_from_point.restype = ctypes.c_void_p
-        get_monitor_info = user32.GetMonitorInfoW
-        get_monitor_info.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-        ]
-        get_monitor_info.restype = ctypes.c_int
-        monitor = monitor_from_point(wintypes.POINT(int(x), int(y)), 2)
-        info = MonitorInfo()
-        info.cbSize = ctypes.sizeof(MonitorInfo)
-        if monitor and get_monitor_info(monitor, ctypes.byref(info)):
-            return (
-                int(info.rcWork.left),
-                int(info.rcWork.top),
-                int(info.rcWork.right),
-                int(info.rcWork.bottom),
-            )
-    except (AttributeError, OSError, TypeError, ValueError):
+        work_area = wintypes.RECT()
+        if ctypes.windll.user32.SystemParametersInfoW(
+            0x0030, 0, ctypes.byref(work_area), 0,  # SPI_GETWORKAREA
+        ):
+            return work_area.left, work_area.top, work_area.right, work_area.bottom
+    except (AttributeError, OSError, TypeError, ValueError, ctypes.ArgumentError):
         pass
     return None
 
@@ -128503,7 +130157,25 @@ def main() -> None:
                 "settings are stored separately and will be kept."
             )
         raise SystemExit(21) from error
-    TrackerApp(root)
+    # Startup probes and webview child processes return above. Only a normal
+    # launch can display this window, and it never adds a timed delay.
+    settings = load_config()
+    light = str(settings.get("ui_theme", "dark")).casefold() == "light"
+    try:
+        root._star_launch = star_launch.LaunchCard(
+            root, bundled_resource_path("app_assets"), APP_VERSION,
+            STREAM_DESK_LIGHT if light else STREAM_DESK_DARK,
+            language=settings.get("app_language", "en"), light=light,
+        )
+    except (ImportError, OSError, ValueError, tk.TclError):
+        root._star_launch = None
+    try:
+        app = TrackerApp(root, initial_config=settings)
+        star_launch.launch_stage(root, 4, app.app_language)
+    finally:
+        if root._star_launch is not None:
+            root._star_launch.close()
+            root._star_launch = None
     root.mainloop()
 
 

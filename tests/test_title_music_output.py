@@ -75,6 +75,14 @@ class TitleMusicOutputTests(unittest.TestCase):
         self.assertEqual(reply["songTitle"], song["title"])
         self.assertEqual(reply["songListenUrl"], url)
 
+    def test_agreed_title_without_play_link_reaches_obs_and_reward(self):
+        catalog = music.SequenceCatalog({"ambiguous": None})
+        catalog.agreed["ambiguous"] = "Example - Main Theme"
+        self.load({42: ("ambiguous",)}, catalog)
+        self.reader.return_value.poll.side_effect = [42, 42]
+        self.assertIsNone(self.tick(6))
+        self.assert_title(self.tick(7), 42, {"title": "Example - Main Theme", "bank": True})
+
     def test_original_title_map_and_level_use_the_correct_banks(self):
         self.load(music.OriginalMusic(bytes([2, 4, 7, 6, 5, 3, 9]), title_slot=1), {"ready": True})
         self.assertIsNone(self.tick(7, 5))

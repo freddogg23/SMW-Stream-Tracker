@@ -24,7 +24,7 @@ PANEL_TITLES = {
 
 DEFAULT_WIDTHS = {
     "banner": 100, "game": 100, "sram": 100, "timeline": 100, "run": 100,
-    "queue": 50, "recent": 50, "controls": 50, "song": 50,
+    "queue": 50, "recent": 50, "controls": 50, "song": 50, "modes": 50,
 }
 OPTIONAL_WIDGETS = {"controls", *WIDGET_TITLES}
 RUN_STATS = ("game_deaths", "level_deaths", "current_exit", "game_time", "level_time")
@@ -90,12 +90,14 @@ def normalize_panels(saved=None, show_banner=True):
     return panels
 
 
-def minimum_span(key, width, px):
-    # A timer can be much narrower than a game list with an action bar.
-    minimum = {"timeline": 420, "game": 440, "sram": 370, "banner": 300,
-               "run": 405, "queue": 375, "recent": 375, "song": 375,
-               "controls": 320}.get(key, 210)
-    return min(100, ceil(px(minimum + 12) * 100 / max(1, width)))
+def minimum_span(key, width, px, *, steps=100):
+    # Round directly to whole grid columns. Rounding up to a whole percent
+    # first used to force a second column even when one was wide enough.
+    minimum = {"timeline": 350, "game": 220, "sram": 165, "banner": 160,
+               "run": 208, "queue": 185, "recent": 185, "song": 135,
+               "identify": 135, "controls": 174, "modes": 176}.get(
+                   key, 102 if key in RUN_STATS or key == "progress" else 122)
+    return min(steps, ceil(px(minimum + 12) * steps / max(1, width)))
 
 
 def panel_positions(panels, width, px=int, unavailable=(), *, grid=False):
@@ -106,10 +108,11 @@ def panel_positions(panels, width, px=int, unavailable=(), *, grid=False):
         key = item["id"]
         if not item["visible"] or key in unavailable:
             continue
-        minimum = minimum_span(key, width, px)
-        span = max(item["width"], minimum)
         if grid:
-            span = max(ceil(minimum * COLUMNS / 100), round(span * COLUMNS / 100)) * 100 / COLUMNS
+            minimum = minimum_span(key, width, px, steps=COLUMNS)
+            span = max(minimum, round(item["width"] * COLUMNS / 100)) * 100 / COLUMNS
+        else:
+            span = max(item["width"], minimum_span(key, width, px))
         if column + span > 100.000001:
             row, column = row + 1, 0
         positions[key] = (row, column, span)
@@ -131,9 +134,11 @@ class Cell(NamedTuple):
 class DashboardGrid:
     """Integral dashboard slots. Pixel rounding is shared by both sides of a gutter."""
 
+    columns = COLUMNS
+
     def __init__(self, width, gap, scale):
         self.width, self.gap, self.scale = width, gap, scale
-        self.pitch = (width + gap) / COLUMNS
+        self.pitch = (width + gap) / self.columns
         self.step = max(1, round(ROW_HEIGHT * scale))
 
     def box(self, cell):
@@ -155,7 +160,7 @@ class DashboardGrid:
             number, col, span = positions[key]
             if number != line:
                 line, top = number, bottom
-            cols = max(1, round(span * COLUMNS / 100))
+            cols = max(1, round(span * self.columns / 100))
             rows = round((item["height"] + 9) / ROW_HEIGHT)
             if key == "banner":
                 rows = min(6, max(2, rows or round((banner_height + self.gap) / self.step)))
@@ -168,8 +173,8 @@ class DashboardGrid:
                 x = round(item["x"] * self.width / self.pitch)
                 y = round(item["y"] / ROW_HEIGHT)
             else:
-                x, y = round(col * COLUMNS / 100), top
-            wanted[key] = Cell(min(x, COLUMNS - cols), y, cols, rows)
+                x, y = round(col * self.columns / 100), top
+            wanted[key] = Cell(min(x, self.columns - cols), y, cols, rows)
         # Reserve the user's slots before fitting new and temporarily enlarged cards.
         anchored = {p["id"] for p in panels if "cell" in p or "x" in p}
         slots = self.resolve(dict(sorted(wanted.items(), key=lambda pair: pair[0] not in anchored)))
@@ -232,7 +237,7 @@ class DashboardGrid:
         for peer in occupied:
             rows.update((peer.row + peer.rows, peer.row - cell.rows))
         candidates = (Cell(x, y, cell.cols, cell.rows)
-                      for y in rows if y >= 0 for x in range(COLUMNS - cell.cols + 1))
+                      for y in rows if y >= 0 for x in range(self.columns - cell.cols + 1))
         def score(slot):
             delta = slot.col - cell.col
             distance = (delta * self.pitch)**2 + ((slot.row - cell.row) * self.step)**2
@@ -241,7 +246,7 @@ class DashboardGrid:
                     if not any(option.overlaps(peer) for peer in occupied))
 
     def move(self, cell, dx, dy, last_row):
-        return Cell(max(0, min(COLUMNS - cell.cols, cell.col + dx)),
+        return Cell(max(0, min(self.columns - cell.cols, cell.col + dx)),
                     max(0, min(last_row, cell.row + dy)), cell.cols, cell.rows)
 
     def resize(self, cell, corner, dx, dy, min_cols, min_rows, banner=False):
@@ -251,7 +256,7 @@ class DashboardGrid:
         if "w" in corner:
             left = max(0, min(right - min_cols, left + dx))
         else:
-            right = min(COLUMNS, max(left + min_cols, right + dx))
+            right = min(self.columns, max(left + min_cols, right + dx))
         if "n" in corner:
             top = max(0, bottom - maximum, min(bottom - min_rows, top + dy))
         else:

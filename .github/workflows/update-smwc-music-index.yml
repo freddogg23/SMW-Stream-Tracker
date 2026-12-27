@@ -203,7 +203,7 @@ jobs:
           }
 
       # A check without new music may still finish a cold-cache refill.
-      - name: Refresh the compact AddmusicK sequence index
+      - name: Refresh the sequence index and reviewed game music
         continue-on-error: true
         timeout-minutes: 18
         shell: pwsh
@@ -220,6 +220,7 @@ jobs:
             gh release download music-index-latest --repo $repo --pattern $name --dir "$work/previous"
             if ($LASTEXITCODE -ne 0) { throw "Could not verify the previous sequence catalog." }
           }
+          # The single sequence asset includes release_tools/verified_music.json.
           # Calls release_tools/build_game_music_catalog.py only with a complete cache.
           $options = @()
           if ("${{ inputs.cache_only }}" -eq "true") { $options += "--no-refill" }

@@ -1,5 +1,5 @@
 #define AppName "SMW Stream Tracker"
-#define AppVersion "2.4.0"
+#define AppVersion "3.0.0"
 #define AppPublisher "FredDOGG23"
 #define AppExeName "SMWStreamTracker.exe"
 #ifndef AppExeSource
@@ -27,11 +27,12 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir=..\dist
 OutputBaseFilename=SMWStreamTracker_Update_{#AppVersion}
-SetupIconFile=..\app_assets\smw_stream_tracker_icon.ico
+SetupIconFile=star_road.ico
 WizardImageFile=
 WizardSmallImageFile=
-WizardStyle=modern dark polar includetitlebar hidebevels
-WizardBackColor=#0D1216
+WizardStyle=modern dynamic polar includetitlebar hidebevels
+WizardBackColor=#F2F0FB
+WizardBackColorDynamicDark=#100F20
 WizardSizePercent=130
 DisableWelcomePage=no
 Uninstallable=no
@@ -95,17 +96,58 @@ brazilianportuguese.RollbackCopyError=O instalador não conseguiu preservar o ap
 brazilianportuguese.RollbackHashError=O instalador não conseguiu verificar a cópia salva para reversão. A atualização foi interrompida com segurança.
 brazilianportuguese.StartupCheckFailed=O aplicativo atualizado não conseguiu iniciar o sistema de janelas. O instalador restaurou automaticamente a versão anterior que funcionava.
 
+english.RestoreFailed=The updated app could not start. Setup could not verify that your previous app was restored. Your backup folder is
+australian.RestoreFailed=The updated app couldn't start. Setup couldn't verify that the previous app was restored. Your backup folder is
+spanish.RestoreFailed=La aplicación actualizada no se inició. No se pudo verificar la restauración de la aplicación anterior. Carpeta de respaldo
+french.RestoreFailed=Le démarrage a échoué. La restauration de la version précédente n’a pas pu être vérifiée. Dossier de sauvegarde
+german.RestoreFailed=Die aktualisierte App konnte nicht starten. Die Wiederherstellung konnte nicht bestätigt werden. Sicherungsordner
+brazilianportuguese.RestoreFailed=O aplicativo atualizado não iniciou. Não foi possível verificar a restauração da versão anterior. Pasta de backup
+
+english.RoadStart=Start
+english.RoadBackup=Back up
+english.RoadInstall=Install
+english.RoadVerify=Verify
+english.RoadFinish=Finish
+english.RoadStartup=Checking that SMW Stream Tracker can start…
+australian.RoadStart=Start
+australian.RoadBackup=Back up
+australian.RoadInstall=Install
+australian.RoadVerify=Verify
+australian.RoadFinish=Finish
+australian.RoadStartup=Checking that SMW Stream Tracker can start…
+spanish.RoadStart=Inicio
+spanish.RoadBackup=Respaldo
+spanish.RoadInstall=Instalar
+spanish.RoadVerify=Verificar
+spanish.RoadFinish=Finalizar
+spanish.RoadStartup=Comprobando que SMW Stream Tracker se inicia…
+french.RoadStart=Début
+french.RoadBackup=Sauvegarde
+french.RoadInstall=Installer
+french.RoadVerify=Vérifier
+french.RoadFinish=Fin
+french.RoadStartup=Vérification du démarrage de SMW Stream Tracker…
+german.RoadStart=Start
+german.RoadBackup=Sichern
+german.RoadInstall=Installation
+german.RoadVerify=Prüfen
+german.RoadFinish=Fertig
+german.RoadStartup=Start von SMW Stream Tracker wird geprüft…
+brazilianportuguese.RoadStart=Início
+brazilianportuguese.RoadBackup=Backup
+brazilianportuguese.RoadInstall=Instalar
+brazilianportuguese.RoadVerify=Verificar
+brazilianportuguese.RoadFinish=Concluir
+brazilianportuguese.RoadStartup=Verificando se o SMW Stream Tracker inicia…
+
 [Files]
-Source: "smw_installer_banner.png"; Flags: dontcopy noencryption
+Source: "star_road_banner.png"; Flags: dontcopy noencryption
+Source: "star_road_banner_light.png"; Flags: dontcopy noencryption
 Source: "{#AppExeSource}"; DestDir: "{app}"; DestName: "{#AppExeName}"; Flags: ignoreversion restartreplace
 ; Permanent Tcl/Tk fallback used when one-file temporary extraction is blocked.
 Source: "..\dist\runtime\tcl\*"; DestDir: "{app}\runtime\tcl"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\dist\runtime\tk\*"; DestDir: "{app}\runtime\tk"; Flags: ignoreversion recursesubdirs createallsubdirs
-; Install the SNI-compatible RetroArch core when RetroArch support is used. The app
-; automatically selects it only when RetroArch and SNI are the active pair.
-Source: "https://buildbot.libretro.com/nightly/windows/x86_64/latest/bsnes_mercury_performance_libretro.dll.zip"; \
-  DestName: "bsnes_mercury_performance_libretro.dll.zip"; DestDir: "{app}\Tools\RetroArch\cores"; \
-  ExternalSize: 956416; Flags: external download extractarchive recursesubdirs ignoreversion
+; Leave existing emulator cores untouched. RetroArch setup installs the core on demand.
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\docs\README.en.txt"; DestDir: "{app}"; DestName: "README.txt"; Flags: ignoreversion; Languages: english
 Source: "..\docs\README.au.txt"; DestDir: "{app}"; DestName: "README.txt"; Flags: ignoreversion; Languages: australian
@@ -127,7 +169,8 @@ Source: "THIRD_PARTY_NOTICE.txt"; DestDir: "{app}"; Flags: ignoreversion
 [Code]
 var
   UpdatedAppStartupCheckPassed: Boolean;
-  UpdaterBanner: TBitmapImage;
+  PreviousAppHash: String;
+  FailedStartupMessage: String;
   UpdaterFinishMask: TPanel;
   UpdaterFinishRow: TPanel;
   UpdaterFinishBox: TPanel;
@@ -135,143 +178,33 @@ var
   UpdaterFinishLabel: TNewStaticText;
   LaunchUpdatedAppSelected: Boolean;
 
-function UpdaterBackground: TColor;
-begin
-  Result := StrToColor('#0D1216');
-end;
-
-function UpdaterSurface: TColor;
-begin
-  Result := StrToColor('#11171C');
-end;
-
-function UpdaterSurfaceRaised: TColor;
-begin
-  Result := StrToColor('#182229');
-end;
-
-function UpdaterSurfaceSelected: TColor;
-begin
-  Result := StrToColor('#26323B');
-end;
-
-function UpdaterText: TColor;
-begin
-  Result := StrToColor('#F2F6F8');
-end;
-
-function UpdaterMutedText: TColor;
-begin
-  Result := StrToColor('#9AA7B0');
-end;
-
-function UpdaterGreen: TColor;
-begin
-  Result := StrToColor('#68D996');
-end;
+#include "StarRoadTheme.iss"
 
 procedure ConfigureUpdaterTheme;
-var
-  BannerFile: String;
-  BannerWidth: Integer;
-  BannerHeight: Integer;
-  MaximumBannerWidth: Integer;
-  ContentTop: Integer;
-  ContentBottom: Integer;
 begin
-  WizardForm.Color := UpdaterBackground;
-  WizardForm.MainPanel.Color := UpdaterSurface;
-  WizardForm.WelcomePage.Color := UpdaterBackground;
-  WizardForm.LicensePage.Color := UpdaterBackground;
-  WizardForm.InfoBeforePage.Color := UpdaterBackground;
-  WizardForm.SelectDirPage.Color := UpdaterBackground;
-  WizardForm.SelectProgramGroupPage.Color := UpdaterBackground;
-  WizardForm.SelectTasksPage.Color := UpdaterBackground;
-  WizardForm.ReadyPage.Color := UpdaterBackground;
-  WizardForm.PreparingPage.Color := UpdaterBackground;
-  WizardForm.InstallingPage.Color := UpdaterBackground;
-  WizardForm.InfoAfterPage.Color := UpdaterBackground;
-  WizardForm.FinishedPage.Color := UpdaterBackground;
-  WizardForm.PageNameLabel.Font.Color := UpdaterText;
-  WizardForm.PageDescriptionLabel.Font.Color := UpdaterMutedText;
-  WizardForm.WelcomeLabel1.Font.Color := UpdaterText;
-  WizardForm.WelcomeLabel2.Font.Color := UpdaterMutedText;
-  WizardForm.FinishedHeadingLabel.Font.Color := UpdaterText;
-  WizardForm.FinishedLabel.Font.Color := UpdaterMutedText;
-  WizardForm.FinishedHeadingLabel.AutoSize := False;
-  WizardForm.FinishedHeadingLabel.Alignment := taCenter;
-  WizardForm.FinishedHeadingLabel.Left := ScaleX(24);
-  WizardForm.FinishedHeadingLabel.Width :=
-    WizardForm.FinishedPage.ClientWidth - ScaleX(48);
-  WizardForm.FinishedHeadingLabel.Font.Size := 17;
-  WizardForm.FinishedHeadingLabel.AdjustHeight;
-  WizardForm.FinishedLabel.AutoSize := False;
-  WizardForm.FinishedLabel.Alignment := taCenter;
-  WizardForm.FinishedLabel.Left := ScaleX(24);
-  WizardForm.FinishedLabel.Width :=
-    WizardForm.FinishedPage.ClientWidth - ScaleX(48);
-  WizardForm.LicenseMemo.Color := UpdaterSurface;
-  WizardForm.LicenseMemo.Font.Color := UpdaterText;
-  WizardForm.InfoBeforeMemo.Color := UpdaterSurface;
-  WizardForm.InfoBeforeMemo.Font.Color := UpdaterText;
-  WizardForm.InfoAfterMemo.Color := UpdaterSurface;
-  WizardForm.InfoAfterMemo.Font.Color := UpdaterText;
-  WizardForm.ReadyMemo.Color := UpdaterSurface;
-  WizardForm.ReadyMemo.Font.Color := UpdaterText;
-  WizardForm.PreparingLabel.Font.Color := UpdaterText;
-  WizardForm.StatusLabel.Font.Color := UpdaterText;
-  WizardForm.FileNameLabel.Font.Color := UpdaterMutedText;
-  WizardForm.NextButton.Font.Style := [fsBold];
-  WizardForm.BackButton.Font.Style := [fsBold];
-  WizardForm.CancelButton.Font.Style := [fsBold];
-
-  BannerFile := ExpandConstant('{tmp}\smw_installer_banner.png');
-  ExtractTemporaryFile(ExtractFileName(BannerFile));
-  UpdaterBanner := TBitmapImage.Create(WizardForm);
-  UpdaterBanner.Parent := WizardForm;
-  UpdaterBanner.BackColor := UpdaterBackground;
-  UpdaterBanner.Center := True;
-  UpdaterBanner.Stretch := True;
-  UpdaterBanner.PngImage.LoadFromFile(BannerFile);
-
-  BannerHeight := ScaleY(112);
-  BannerWidth := MulDiv(BannerHeight, 1039, 292);
-  MaximumBannerWidth := WizardForm.ClientWidth - ScaleX(24);
-  if BannerWidth > MaximumBannerWidth then
-  begin
-    BannerWidth := MaximumBannerWidth;
-    BannerHeight := MulDiv(BannerWidth, 292, 1039);
-  end;
-  UpdaterBanner.Left := (WizardForm.ClientWidth - BannerWidth) div 2;
-  UpdaterBanner.Top := ScaleY(10);
-  UpdaterBanner.Width := BannerWidth;
-  UpdaterBanner.Height := BannerHeight;
-
-  ContentTop := UpdaterBanner.Top + UpdaterBanner.Height + ScaleY(10);
-  ContentBottom := WizardForm.NextButton.Top - ScaleY(10);
-  WizardForm.OuterNotebook.Left := ScaleX(12);
-  WizardForm.OuterNotebook.Top := ContentTop;
-  WizardForm.OuterNotebook.Width := WizardForm.ClientWidth - ScaleX(24);
-  WizardForm.OuterNotebook.Height := ContentBottom - ContentTop;
-  WizardForm.WizardBitmapImage.Visible := False;
-  WizardForm.WizardSmallBitmapImage.Visible := False;
+  RoadLabels[0] := ExpandConstant('{cm:RoadStart}');
+  RoadLabels[1] := ExpandConstant('{cm:RoadBackup}');
+  RoadLabels[2] := ExpandConstant('{cm:RoadInstall}');
+  RoadLabels[3] := ExpandConstant('{cm:RoadVerify}');
+  RoadLabels[4] := ExpandConstant('{cm:RoadFinish}');
+  ConfigureStarRoad(230);
 end;
 
 procedure RefreshUpdaterFinishRow;
 begin
   if LaunchUpdatedAppSelected then
   begin
-    UpdaterFinishRow.Color := UpdaterSurfaceSelected;
-    UpdaterFinishBox.Color := UpdaterGreen;
+    UpdaterFinishRow.Color := StreamDeskSurfaceSelected;
+    UpdaterFinishBox.Color := StreamDeskGreen;
     UpdaterFinishTick.Caption := '✓';
-    UpdaterFinishLabel.Font.Color := UpdaterText;
+    UpdaterFinishLabel.Font.Color := StreamDeskText;
   end
   else
   begin
-    UpdaterFinishRow.Color := UpdaterSurface;
-    UpdaterFinishBox.Color := UpdaterSurfaceRaised;
+    UpdaterFinishRow.Color := StreamDeskSurface;
+    UpdaterFinishBox.Color := StreamDeskSurfaceRaised;
     UpdaterFinishTick.Caption := '';
-    UpdaterFinishLabel.Font.Color := UpdaterMutedText;
+    UpdaterFinishLabel.Font.Color := StreamDeskMutedText;
   end;
 end;
 
@@ -298,9 +231,9 @@ var
   NativeRunTop: Integer;
   NativeRunWidth: Integer;
 begin
-  NativeRunLeft := WizardForm.RunList.Left;
-  NativeRunTop := WizardForm.RunList.Top;
-  NativeRunWidth := WizardForm.RunList.Width;
+  NativeRunLeft := ScaleX(24);
+  NativeRunTop := WizardForm.FinishedPage.ClientHeight - ScaleY(76);
+  NativeRunWidth := WizardForm.FinishedPage.ClientWidth - 2 * NativeRunLeft;
 
   { Keep an opaque, bounded finish-row host so high-DPI text cannot bleed }
   { into the heading or the Finish button area. }
@@ -311,7 +244,7 @@ begin
   UpdaterFinishMask.Width := NativeRunWidth;
   UpdaterFinishMask.Height := ScaleY(70);
   UpdaterFinishMask.Caption := '';
-  UpdaterFinishMask.Color := UpdaterBackground;
+  RoadPanel(UpdaterFinishMask, StreamDeskBackground);
   UpdaterFinishMask.BevelOuter := bvNone;
 
   UpdaterFinishRow := TPanel.Create(WizardForm);
@@ -320,6 +253,7 @@ begin
   UpdaterFinishRow.Top := ScaleY(4);
   UpdaterFinishRow.Width := UpdaterFinishMask.Width;
   UpdaterFinishRow.Height := ScaleY(58);
+  RoadPanel(UpdaterFinishRow, StreamDeskSurface);
   UpdaterFinishRow.Caption := '';
   UpdaterFinishRow.BevelOuter := bvNone;
   UpdaterFinishRow.OnClick := @ToggleUpdaterFinishRow;
@@ -330,6 +264,7 @@ begin
   UpdaterFinishBox.Top := (UpdaterFinishRow.Height - ScaleY(26)) div 2;
   UpdaterFinishBox.Width := ScaleX(26);
   UpdaterFinishBox.Height := ScaleY(26);
+  RoadPanel(UpdaterFinishBox, StreamDeskGreen);
   UpdaterFinishBox.Caption := '';
   UpdaterFinishBox.BevelOuter := bvNone;
   UpdaterFinishBox.OnClick := @ToggleUpdaterFinishRow;
@@ -342,7 +277,9 @@ begin
   UpdaterFinishTick.Height := UpdaterFinishBox.Height;
   UpdaterFinishTick.AutoSize := False;
   UpdaterFinishTick.Alignment := taCenter;
-  UpdaterFinishTick.Font.Color := UpdaterBackground;
+  RoadLabel(UpdaterFinishTick, StreamDeskBackground);
+  UpdaterFinishTick.Font.Name := 'Segoe UI Symbol';
+  UpdaterFinishTick.Font.Size := 12;
   UpdaterFinishTick.Font.Style := [fsBold];
   UpdaterFinishTick.OnClick := @ToggleUpdaterFinishRow;
 
@@ -355,6 +292,9 @@ begin
   UpdaterFinishLabel.AutoSize := False;
   UpdaterFinishLabel.Caption := ExpandConstant('{cm:LaunchApp}');
   UpdaterFinishLabel.Font.Style := [fsBold];
+  RoadLabel(UpdaterFinishLabel, StreamDeskText);
+  UpdaterFinishLabel.AdjustHeight;
+  UpdaterFinishLabel.Top := (UpdaterFinishRow.Height - UpdaterFinishLabel.Height) div 2;
   UpdaterFinishLabel.OnClick := @ToggleUpdaterFinishRow;
 
   HideUpdaterNativeRunList;
@@ -370,10 +310,23 @@ end;
 
 procedure CurPageChanged(CurPageID: Integer);
 begin
+  if CurPageID = wpWelcome then RoadStep(0, False);
+  if CurPageID = wpInstalling then RoadStep(2, False);
   if CurPageID = wpFinished then
   begin
     if not UpdatedAppStartupCheckPassed then
+    begin
       LaunchUpdatedAppSelected := False;
+      WizardForm.FinishedHeadingLabel.Caption := ExpandConstant('{#AppName}');
+      WizardForm.FinishedLabel.Caption := FailedStartupMessage;
+      RoadMessage(WizardForm.FinishedPage, WizardForm.FinishedHeadingLabel, WizardForm.FinishedLabel);
+      RoadLabel(WizardForm.FinishedHeadingLabel, RoadColor('#FF909F', '#B23354'));
+      UpdaterFinishMask.Visible := False;
+      UpdaterFinishRow.Visible := False;
+      Exit;
+    end;
+    RoadStep(4, False);
+    RoadMessage(WizardForm.FinishedPage, WizardForm.FinishedHeadingLabel, WizardForm.FinishedLabel);
     HideUpdaterNativeRunList;
     UpdaterFinishMask.BringToFront;
     UpdaterFinishRow.BringToFront;
@@ -450,6 +403,7 @@ var
   CurrentHash: String;
 begin
   Result := '';
+  RoadStep(1, False);
   CurrentExe := ExpandConstant('{app}\{#AppExeName}');
   if not FileExists(CurrentExe) then
     Result := ExpandConstant('{cm:NotInstalled1}') + #13#10#13#10 +
@@ -465,12 +419,39 @@ begin
       Result := ExpandConstant('{cm:RollbackCopyError}')
     else
     begin
-      CurrentHash := GetSHA256OfFile(PreviousExe);
-      if (Length(CurrentHash) <> 64) or
-         (not SaveStringToFile(PreviousHash, Lowercase(CurrentHash) + #13#10, False)) then
+      try
+        CurrentHash := GetSHA256OfFile(CurrentExe);
+        if (Length(CurrentHash) <> 64) or
+           (GetSHA256OfFile(PreviousExe) <> CurrentHash) or
+           (not SaveStringToFile(PreviousHash, Lowercase(CurrentHash) + #13#10, False)) then
+          Result := ExpandConstant('{cm:RollbackHashError}')
+        else
+          PreviousAppHash := CurrentHash;
+      except
         Result := ExpandConstant('{cm:RollbackHashError}');
+      end;
     end;
   end;
+  if Result <> '' then RoadStep(1, True);
+end;
+
+function RestorePreviousApp(const PreviousExecutable, AppExecutable: String): Boolean;
+begin
+  Result := False;
+  try
+    if (Length(PreviousAppHash) <> 64) or not FileExists(PreviousExecutable) then Exit;
+    if GetSHA256OfFile(PreviousExecutable) <> PreviousAppHash then Exit;
+    if not CopyFile(PreviousExecutable, AppExecutable, False) then Exit;
+    Result := GetSHA256OfFile(AppExecutable) = PreviousAppHash;
+  except
+    Log('Could not verify the restored executable. ' + GetExceptionMessage);
+  end;
+end;
+
+function GetCustomSetupExitCode(): Integer;
+begin
+  Result := 0;
+  if FailedStartupMessage <> '' then Result := 1;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
@@ -482,6 +463,10 @@ begin
   if CurStep <> ssPostInstall then
     Exit;
 
+  RoadStep(3, False);
+  WizardForm.FileNameLabel.Caption := '';
+  WizardForm.StatusLabel.Caption := ExpandConstant('{cm:RoadStartup}');
+  WizardForm.StatusLabel.Repaint;
   AppExecutable := ExpandConstant('{app}\{#AppExeName}');
   PreviousExecutable := TrackerRollbackDirectory() + '\SMWStreamTracker_previous.exe';
   ResultCode := -1;
@@ -496,8 +481,12 @@ begin
 
   if not UpdatedAppStartupCheckPassed then
   begin
-    if FileExists(PreviousExecutable) then
-      CopyFile(PreviousExecutable, AppExecutable, False);
-    MsgBox(ExpandConstant('{cm:StartupCheckFailed}'), mbError, MB_OK);
+    RoadStep(3, True);
+    if RestorePreviousApp(PreviousExecutable, AppExecutable) then
+      FailedStartupMessage := ExpandConstant('{cm:StartupCheckFailed}')
+    else
+      FailedStartupMessage := ExpandConstant('{cm:RestoreFailed}') + #13#10 + TrackerRollbackDirectory();
+    Log(FailedStartupMessage);
+    SuppressibleMsgBox(FailedStartupMessage, mbError, MB_OK, IDOK);
   end;
 end;

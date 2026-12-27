@@ -11,6 +11,29 @@ import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from smw_game_music import song_keys, MAX_COMPRESSED, MAX_JSON
+from smw_music_score import collect_scores
+
+
+def _legacy_member(ram, base, stop):
+    """Check each old table entry against its own phrase and voice bounds."""
+    if stop - base < 21:
+        return False
+    first, second, repeat, target = struct.unpack_from("<4H", ram, base)
+    if second == 0:
+        header, last = 4, first
+    elif second == 255 and repeat == base:
+        header, last = 6, first
+    elif second == first + 16 and repeat == 255 and target in (base, base + 2):
+        header, last = 8, second
+    else:
+        return False
+    # Instrument setup may precede the table. No voice may reference that
+    # setup or spill over into the following global, local or sample bank.
+    if first < base + header or last + 16 >= stop:
+        return False
+    voices = [addr for table in range(first, last + 1, 16)
+              for addr in struct.unpack_from("<8H", ram, table) if addr]
+    return bool(voices) and min(voices) == last + 16 and max(voices) < stop
 
 
 def spc_keys(dump):
@@ -20,25 +43,57 @@ def spc_keys(dump):
     end = dump[65792 + 0x5d] << 8  # DSP source directory follows the padded song.
     # Standard AMK driver: increasing global pointers followed by the
     # current local song. The first global follows the table immediately.
+    legacy = []
     for pos in range(0x1000, min(end - 20, 0x5000)):
-        if ram[pos] != ((pos + 20) & 255) and ram[pos] != ((pos + 22) & 255):
+        if ((ram[pos] - pos) & 255) not in (20, 22, 24):
             continue
         size = int.from_bytes(ram[pos:pos+2], "little") - pos
-        if size not in (20, 22):
+        if size not in (20, 22, 24):
             continue
-        pointers = struct.unpack_from("<10H" if size == 20 else "<11H", ram, pos)
+        pointers = struct.unpack_from(f"<{size // 2}H", ram, pos)
         if pointers[-1] >= end or any(x >= y for x, y in zip(pointers, pointers[1:])):
+            continue
+        if size == 24:
+            # The old layout has eleven globals plus one local song. Check
+            # all twelve spans. Give existing 10/11-entry readers priority.
+            if all(_legacy_member(ram, base, stop)
+                   for base, stop in zip(pointers, pointers[1:] + (end,))):
+                legacy.append(pointers[-1])
             continue
         base = pointers[-1]
         return song_keys(ram[base:end], base)
+    if len(legacy) == 1:
+        base = legacy[0]
+        return song_keys(ram[base:end], base)
     return ()
+
+
+def spc_reference(dump, *, allow_arpeggios=True):
+    """Return ordinary keys, full digest, transient parts and extension flag.
+
+    Keep extension results out of the direct score namespace. An extended
+    interpretation is eligible for comparisons only when the parser binds
+    it to this exact stream, with no contradictory interpretation.
+    """
+    scores = {}
+    with collect_scores(lambda d, v: scores.setdefault(d, v), extended=True,
+                        allow_arpeggios=allow_arpeggios) as extra:
+        keys = spc_keys(dump)
+    if keys and len(scores) == 1:
+        digest, voices = next(iter(scores.items()))
+        if digest in keys:
+            return keys, digest, voices, False
+        if extra.get(keys[0]) == digest:
+            return keys, digest, voices, True
+    return keys, "", (), False
 
 
 def algorithm_fingerprint():
     """Invalidate extracted keys when the SPC parser or matching code changes."""
     project = Path(__file__).resolve().parents[1]
     digest = hashlib.sha256()
-    for path in (Path(__file__), project / "smw_game_music.py", project / "smw_music_score.py"):
+    for path in (Path(__file__), project / "smw_game_music.py", project / "smw_music_score.py",
+                 project / "smw_music_variants.py", project / "smw_music_loops.py"):
         digest.update(path.read_text(encoding="utf-8").encode())
         digest.update(b"\0")
     return digest.hexdigest()
@@ -66,6 +121,8 @@ def reusable_tracks(previous, rows):
 
 
 def build(cache, output, *, rows=None, reuse=None):
+    from smw_music_variants import reference_keys
+
     if rows is None:
         rows = json.loads((cache / "catalog.json").read_text(encoding="utf-8-sig"))["submissions"]
     reuse = reuse or {}
@@ -83,7 +140,11 @@ def build(cache, output, *, rows=None, reuse=None):
                 for entry in archive.infolist():
                     if not entry.filename.lower().endswith(".spc") or entry.file_size > 2_000_000:
                         continue
-                    keys = spc_keys(archive.read(entry))
+                    keys, _, voices, _ = spc_reference(archive.read(entry))
+                    if keys and voices:
+                        # New comparison keys use their own namespace; preserve
+                        # the full ordered prefix for older versions of the app.
+                        keys = tuple(keys) + tuple(reference_keys(voices))
                     if keys:
                         entries.append((keys, entry.filename))
         sources[sid] = [version, len(entries)]

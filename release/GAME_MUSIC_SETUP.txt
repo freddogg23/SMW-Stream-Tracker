@@ -1,14 +1,14 @@
 SMW STREAM TRACKER
-Game music and Twitch sharing | Windows v2.4.0 | Community game matches
+Game music and Twitch sharing | Windows v3.0.0 | Community game matches
 ================================================================
 
 GETTING STARTED
 
-Install SMWStreamTracker_Setup_2.4.0.exe or use the updater if you already
+Install SMWStreamTracker_Setup_3.0.0.exe or use the updater if you already
 have SMW Stream Tracker installed. You can also run SMWStreamTracker.exe
 directly. Close other copies first because they share the same settings.
 
-Open Music Identifier & Radio > Game Music & Twitch. You can also open
+Open Settings > Music > Game Music & Twitch. You can also open
 the same window in Settings > Streamer.bot. Both entry points work
 independently of Streamer.bot.
 
@@ -21,17 +21,29 @@ The tracker will return to the player automatically. If you minimize the
 verification window, press Play on the player to bring the window back.
 Twitch authorization is separate and is optional for radio playback.
 
+HOW GAME MUSIC IS IDENTIFIED
+
+The tracker prepares song fingerprints when it builds a supported ROM.
+This happens on your PC. It leaves the game and its saves unchanged.
+Existing games are checked when played. You don't need to download them
+again. The tracker needs the matching local ROM and an internet connection.
+
+Recognized music takes priority over listening. The dashboard, OBS and
+song rewards can show a title even when there is no verified listening
+link. For these bank titles, the shared viewer page shows the game and
+area only. A new song can remain unknown until a match is verified.
+
 SET YOUR GAME AUDIO ONCE
 
-In Music Identifier & Radio, select the emulator under Application audio,
+In Settings > Music, select the emulator under Application audio,
 or your MiSTer capture device under Capture card / audio input. Pick a
 source that carries game audio only. Click Use for Game Audio. This also
 sets the source for song rewards. If you previously set one, it carries
 over. Your usual browser selection can still be used for manual searches.
 
 Leave Listen automatically for unknown songs checked under Game Music &
-Twitch. When the tracker sees an unknown music slot in a supported ROM,
-it samples the saved game source. If the result is inconclusive, it pauses
+Twitch. If a song has no match or the game uses a music format the tracker
+can't read, it samples the saved game source. If the result is inconclusive, it pauses
 briefly and tries again while the same game music plays. Stop Listening
 cancels retries for the current song. To stop all automatic listening,
 uncheck Listen automatically for unknown songs. You can return to the
@@ -39,7 +51,9 @@ dashboard while the tracker listens.
 
 Audio searches use a compact fingerprint. The app removes the temporary
 recording and saves strong matches on this PC by exact ROM
-revision and slot. A later ROM match takes priority. Changing games,
+revision and slot when both are verified. For games without readable
+song numbers, matches last only for the current visit to an area.
+A later ROM match takes priority. Changing games,
 rooms or sources while listening discards the unfinished association.
 
 Use Forget Match under My game to remove an incorrect saved result, or
@@ -51,12 +65,12 @@ SHARE NEW GAME MATCHES
 
 Share new game matches is on by default. The tracker keeps your saved
 choice, including a previous decision to turn it off. To stop sending new
-matches, open Music Identifier & Radio > Game Music & Twitch and uncheck
+matches, open Settings > Music > Game Music & Twitch and uncheck
 Share new game matches under My game. This leaves automatic listening,
 manual Community Song Results and Twitch sharing unchanged. You can still
 receive community results. No Twitch account is required.
 
-For unidentified AddmusicK music on the title screen, map or in a level,
+For unidentified game music with a verified sequence,
 the tracker checks a fingerprint of the full song sequence before listening.
 Everyone can receive a Community match, even without a game audio source.
 Two installations must independently match the same track, with at least
@@ -88,6 +102,10 @@ USING GAME MUSIC AND TWITCH
    filename on your PC and console. Connect the tracker and enter a level.
    My game shows the title and a link for matched SMW Central submissions.
    Original SMW tracks show the title and composer without a download link.
+   In hacks such as Super Gracie World, a custom overworld music number
+   no longer prevents direct identification of the original level, title
+   and map songs. Automatic listening can check an unrecognized map when
+   you visit it.
    Level, room and music numbers are hexadecimal game IDs, not exit counts.
 
    The tracker checks the music after a pipe, door or area load, even if
@@ -103,6 +121,24 @@ USING GAME MUSIC AND TWITCH
    The map has its own music. A death retry can restore the room's song
    from the same level session. A new area still gets a fresh check.
 
+   The tracker can read AddmusicK formats 0 and 1, Romi's Addmusic 4.x,
+   HuFlungDu's 4.05, Carol's Addmusic and AddmusicM. It also supports
+   older fixed and grouped banks, compressed @AMN and certain relocated
+   drivers. On supported SA-1 games, your bridge must expose cartridge
+   memory for the live music check. The tracker checks the game's
+   music tables and the active song number. A verified slot can still
+   have no matching title in the catalog. If the game uses a different
+   loader or the current number is unclear, automatic listening can
+   identify the song for this visit without saving a guessed number.
+
+   When the title, map and level have separate music banks, each keeps
+   its own matches. The Xka Shack video shows its soundtrack credit
+   locally while playing. It has no verified catalog link.
+
+   If the tracker reports a missing header for Mario's Treasure Hunt,
+   move the old game file outside your ROM library and build it again
+   from your original base and patch. The updater leaves ROMs alone.
+
    For AddmusicK, the tracker compares the full song first. It can also
    recognize volume changes, one-time cues and some arrangements with
    different loop settings or mixing. A long multi-channel melody can
@@ -110,6 +146,21 @@ USING GAME MUSIC AND TWITCH
    agree in order. Ambiguous submissions are left unidentified.
    Compare the music number in My game with the report for your own ROM.
    Each hack can assign completely different songs to the same number.
+
+   When you play a game, the tracker also checks any readable, unmatched
+   scores for alternate arrangements. It compares independent parts
+   of each song against a table of fingerprints in the app. The online
+   catalog must still confirm the submission and supplies its title.
+   Play opens the available version, which may sound different in-game.
+   No extra setup or game download is needed. Short, heavily edited,
+   ambiguous or unknown tracks can still need audio identification.
+
+   If several versions agree on a title, the tracker can show the name
+   even when it cannot choose a single listening link. Play stays
+   unavailable for title-only results. On supported patch downloads,
+   credits for the same revision can help break a close musical tie.
+   The tracker also checks older songs whose internal setup commands
+   previously prevented a full comparison.
 
    Some older hacks still use the original US music engine. When the
    original music data and loading routines pass verification, the tracker
@@ -165,8 +216,11 @@ USING GAME MUSIC AND TWITCH
    current-song register and a bridge that can read it. Detecting the music
    table in an SA-1 ROM does not guarantee live memory access. Older custom
    engines, remixes, global jingles and unpublished ports may have no match.
-   Automatic listening needs a stable, readable song slot in the ROM.
-   Manual listening stays available for games without a supported slot.
+   If the tracker recognizes the ROM but cannot read its music format,
+   automatic listening uses the selected source after the area settles.
+   Level results can still appear in chat and on the dashboard. Overworld
+   and title results without a verified slot stay off the public Twitch
+   viewer feed. Manual listening remains available.
    A local filename cannot prove that a cartridge has the exact same bytes.
    Use Identify What's Playing for audio recognition when needed. The
    public feed only posts verified game music. It will not broadcast a

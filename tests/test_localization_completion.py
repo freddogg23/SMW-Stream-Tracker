@@ -865,7 +865,9 @@ class LocalizationCompletionTests(unittest.TestCase):
             install_source,
         )
         self.assertIn("_show_stream_desk_message_dialog(", wrapper_source)
-        self.assertIn('STREAM_DESK["surface_deep"]', dialog_source)
+        self.assertIn('star_dialogs.heading(', dialog_source)
+        self.assertIn('self, dialog, STREAM_DESK, name=APP_NAME', dialog_source)
+        self.assertIn('star_dialogs.actions(', dialog_source)
         self.assertIn('STREAM_DESK["green"]', dialog_source)
         self.assertNotIn('bg=THEME["blue"]', dialog_source)
         self.assertNotIn('bg=THEME["orange"]', dialog_source)

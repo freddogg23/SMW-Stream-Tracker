@@ -213,7 +213,7 @@ class StreamDeckPluginTests(unittest.TestCase):
         self.assertIn("Install / Update Stream Deck Plugin", source)
         self.assertIn("Included SPC Player Controls", source)
 
-        music_start = source.index("def _open_music_identifier_page")
+        music_start = source.index("def _build_music_identifier_panel")
         music_end = source.index("\n    def ", music_start + 10)
         music_page = source[music_start:music_end]
         self.assertNotIn("Install Stream Deck Controls", music_page)

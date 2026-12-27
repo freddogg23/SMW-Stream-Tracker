@@ -167,7 +167,7 @@ class StatsOverviewLayoutTests(unittest.TestCase):
         self.assertNotIn("body.winfo_width()", method_source)
         self.assertNotIn("body.winfo_height()", method_source)
         self.assertIn("badge_strip.pack_forget()", method_source)
-        self.assertIn("overview_kicker_label.pack_forget()", method_source)
+        self.assertIn("page_head.limit_height(", method_source)
         self.assertNotIn("overview_body_geometry", method_source)
         self.assertNotIn("update_idletasks()", method_source)
         self.assertIn('"running": False', method_source)
@@ -177,7 +177,7 @@ class StatsOverviewLayoutTests(unittest.TestCase):
 
     def test_stream_desk_overview_uses_compact_readable_type(self):
         method_source = ast.get_source_segment(self.source, self.stream_method)
-        self.assertIn('font=("Segoe UI", 30, "bold")', method_source)
+        self.assertIn("page_head = MenuBanner(", method_source)
         self.assertIn("value_font_size=20", method_source)
         self.assertIn("title_font_size=15", method_source)
 
@@ -195,7 +195,7 @@ class StatsOverviewLayoutTests(unittest.TestCase):
         self.assertIn("YellowCanvasScrollbar", method_source)
         self.assertIn("overview_achievement_list_canvas", method_source)
         self.assertIn(
-            'show_in_app_banner = page_key != "overview"',
+            'show_in_app_banner = page_key not in MENU_SCENES',
             self.source,
         )
 

@@ -1,7 +1,8 @@
-Release 2.4.0
+Release 3.0.0
 
-* Customize the dashboard directly. Add, hide, move and resize widgets on a snapping grid.
-* Split Current run into separate timers, counters and controls, or keep them together.
-* Save and switch layouts. Save as lets you pick a layout to overwrite or type a new name.
-* Press Ctrl+M for Compact Mode or set it to open automatically at startup.
-* Search Settings with Ctrl+F and adjust the interface size under Dashboard.
+* Explore the Star Road dashboard, illustrated menus and updated light and dark themes.
+* Snap widgets to a finer grid, undo layout changes and share saved layouts. Add individual game modes, Up next and Recently Played.
+* Play an identified track from Game Music. More games now support direct music recognition, with optional listening for unknown tracks.
+* Filter the Game Library by type, expand Hack Details and browse locally cached screenshots.
+* Detect the installed MiSTer SNES core, check pending saves before switching games and keep backup history separate for each console.
+* Improve game identification on FXPAK Pro and RetroArch and capture more rapid level deaths.

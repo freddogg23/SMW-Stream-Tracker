@@ -59,7 +59,7 @@ class SharedCatalogRefreshTests(unittest.TestCase):
 
     def test_click_during_get_and_double_click_request_only_one_refresh_then_poll_get(self):
         self.assertIn("command=lambda: self._start_music_index_update_check(manual=True)",
-                      inspect.getsource(tracker.TrackerApp._open_music_identifier_page))
+                      inspect.getsource(tracker.TrackerApp._build_music_identifier_panel))
         self.api.side_effect = [STATUS, dict(STATUS, refresh_state="queued"),
                                 dict(STATUS, refresh_state="running"), STATUS]
         self.app._start_music_index_update_check()

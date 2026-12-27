@@ -153,7 +153,8 @@ class TrafficTests(unittest.TestCase):
             spawn.assert_not_called()
 
     def test_music_identifier_does_not_load_radio_before_play(self):
-        page = inspect.getsource(tracker.TrackerApp._open_music_identifier_page)
+        page = (inspect.getsource(tracker.TrackerApp._build_music_identifier_panel)
+                + inspect.getsource(tracker.TrackerApp._activate_music_identifier_panel))
         self.assertNotIn("_preload_smwcentral_radio_player", page)
         self.assertNotIn("_open_smwcentral_webview(", page)
         app = self.app()

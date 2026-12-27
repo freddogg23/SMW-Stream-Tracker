@@ -11,6 +11,7 @@ import zipfile
 
 from release_tools import build_game_music_catalog as sequences
 from release_tools import build_smwc_music_index as audio
+from release_tools import stage_verified_music as verified
 
 
 MAX_REFILL_ARCHIVES = 120
@@ -76,6 +77,8 @@ def prepare(cache, output, *, allow_refill=True):
     # or edits to the key algorithm must still trigger a build.
     digest = hashlib.sha256(json.dumps(rows, sort_keys=True).encode())
     digest.update(sequences.algorithm_fingerprint().encode())
+    reviewed = verified.read_source()
+    digest.update(json.dumps(reviewed, sort_keys=True).encode())
     marker = cache / "sequence-build.json"
     old = previous.read_bytes() if previous.is_file() else None
     if old and marker.is_file():
@@ -121,6 +124,12 @@ def prepare(cache, output, *, allow_refill=True):
             # this hour. Only refill older submissions it skipped.
             if str(row.get("time", "")) == versions.get(sid) and not audio._archive_deferred(cache, row):
                 refill.append(row)
+    if missing and old:
+        updated = verified.update_previous(old, document, reviewed)
+        if updated:
+            output.write_bytes(updated)
+            print("Staged reviewed metadata only. The next check will resume sequence extraction.")
+            return True
     recovered = restore(cache, refill) if refill and allow_refill else 0
     print(f"Sequence archives recovered: {recovered}. Reusable submissions: {len(reuse)}.")
     deferred = {sid for sid, row in missing.items() if audio._archive_deferred(cache, row)}
@@ -133,7 +142,8 @@ def prepare(cache, output, *, allow_refill=True):
         _retain_unavailable(rows, reuse, document, deferred)
 
     sequences.build(cache, output, rows=rows, reuse=reuse)
-    new = output.read_bytes()
+    new = verified.pack(output.read_bytes(), reviewed)
+    output.write_bytes(new)
     changed = previous_data != gzip.decompress(new)
     # Failed uploads are retried because the remote hash then differs.
     asset = new if changed else old

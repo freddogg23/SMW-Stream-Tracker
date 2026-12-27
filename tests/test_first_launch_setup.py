@@ -11,7 +11,7 @@ MODULE_PATH = (
     / "SMWStreamTracker_MARIO_UI_STATS_CHARTS_MARIO_TIGHTER.py"
 )
 INSTALLER_PATH = PROJECT_ROOT / "installer" / "SMWStreamTrackerInstaller.iss"
-INSTALLER_BANNER_PATH = PROJECT_ROOT / "installer" / "smw_installer_banner.png"
+INSTALLER_BANNER_PATH = PROJECT_ROOT / "installer" / "star_road_banner.png"
 
 
 class FirstLaunchSetupTests(unittest.TestCase):
@@ -67,23 +67,24 @@ class FirstLaunchSetupTests(unittest.TestCase):
         self.assertIn("function ShouldSetUpMiSTer: Boolean;", installer)
         self.assertIn("Result := 'MiSTer'", installer)
 
-    def test_complete_installer_uses_the_shared_banner_and_stream_desk_theme(self):
+    def test_complete_installer_uses_the_shared_banner_and_star_road_theme(self):
         installer = INSTALLER_PATH.read_text(encoding="utf-8")
+        theme = INSTALLER_PATH.with_name("StarRoadTheme.iss").read_text(encoding="utf-8")
 
         self.assertIn(
-            "WizardStyle=modern dark polar includetitlebar hidebevels",
+            "WizardStyle=modern dynamic polar includetitlebar hidebevels",
             installer,
         )
-        self.assertIn("WizardBackColor=#0D1216", installer)
-        self.assertIn(
-            "WizardForm.Color := StreamDeskBackground;",
-            installer,
-        )
-        self.assertIn(
-            "WizardForm.MainPanel.Color := StreamDeskSurface;",
-            installer,
-        )
-        self.assertIn("function StreamDeskGreen: TColor;", installer)
+        self.assertIn("WizardBackColor=#F2F0FB", installer)
+        self.assertIn("WizardBackColorDynamicDark=#100F20", installer)
+        self.assertIn('#include "StarRoadTheme.iss"', installer)
+        self.assertIn("WizardForm.Color := StreamDeskBackground;", theme)
+        self.assertIn("RoadPanel(WizardForm.MainPanel, StreamDeskSurface);", theme)
+        self.assertIn("function StreamDeskGreen: TColor;", theme)
+        self.assertIn("procedure CreatePlatformCards;", installer)
+        self.assertIn("PlatformPage.SelectedValueIndex := I;", installer)
+        self.assertIn("procedure InitializeUninstallProgressForm();", installer)
+        self.assertIn("RoadPanel(UninstallProgressForm.MainPanel, StreamDeskSurface);", installer)
         self.assertIn("procedure CreateDependencyOptionRows;", installer)
         self.assertIn("procedure CreateDesktopShortcutRow;", installer)
         self.assertIn("function ShouldCreateDesktopShortcut: Boolean;", installer)
@@ -97,31 +98,39 @@ class FirstLaunchSetupTests(unittest.TestCase):
             installer,
         )
         self.assertIn("procedure CreateFinishOptionRows;", installer)
-        self.assertIn("WizardForm.NextButton.Font.Style := [fsBold];", installer)
+        self.assertIn("WizardForm.NextButton.Font.Style := [fsBold];", theme)
         self.assertIn("WizardSizePercent=150", installer)
         self.assertIn("WizardImageFile=\n", installer)
         self.assertIn("WizardSmallImageFile=\n", installer)
         self.assertIn(
-            'Source: "smw_installer_banner.png"; '
+            'Source: "star_road_banner.png"; '
             "Flags: dontcopy noencryption",
             installer,
         )
         self.assertIn("procedure ConfigureInstallerTheme;", installer)
-        self.assertIn("InstallerBanner.PngImage.LoadFromFile(BannerFile);", installer)
-        self.assertIn("WizardForm.OuterNotebook.Top := ContentTop;", installer)
-        self.assertIn(
-            "WizardForm.WelcomeLabel1.Alignment := taCenter;",
-            installer,
-        )
-        self.assertIn(
-            "WizardForm.FinishedHeadingLabel.Alignment := taCenter;",
-            installer,
-        )
+        self.assertIn("Banner.PngImage.LoadFromFile(BannerFile);", theme)
+        self.assertIn("Banner.PngImage.Height, Banner.PngImage.Width", theme)
+        self.assertIn("WizardForm.OuterNotebook.Top := ContentTop;", theme)
+        self.assertIn("Heading.Alignment := taCenter;", theme)
+        self.assertIn("RoadMessage(WizardForm.WelcomePage, WizardForm.WelcomeLabel1", theme)
+        self.assertIn("RoadMessage(WizardForm.FinishedPage, WizardForm.FinishedHeadingLabel", theme)
         self.assertIn("ConfigureInstallerTheme;", installer)
 
-        with Image.open(INSTALLER_BANNER_PATH) as banner:
-            self.assertEqual(banner.size, (1040, 292))
-            self.assertEqual(banner.mode, "RGB")
+        for path in (INSTALLER_BANNER_PATH, INSTALLER_BANNER_PATH.with_name("star_road_banner_light.png")):
+            with Image.open(path) as banner:
+                self.assertEqual(banner.size, (1500, 300))
+                self.assertEqual(banner.mode, "RGB")
+
+    def test_installer_writes_just_one_theme_in_new_profiles(self):
+        installer = INSTALLER_PATH.read_text(encoding="utf-8")
+        initial = installer.split("procedure WriteInitialConfiguration;", 1)[1].split(
+            "procedure CurStepChanged(", 1
+        )[0]
+        self.assertEqual(initial.count('"ui_theme"'), 1)
+        self.assertIn("if RoadLight then InitialTheme := 'light' else InitialTheme := 'dark';", initial)
+        self.assertIn('''"ui_theme": "' + InitialTheme + '"''', initial)
+        existing = initial.split("if FileExists(ConfigFilePath) then", 1)[1]
+        self.assertLess(existing.index("Exit;"), existing.index("ConfigText :="))
 
     def test_installer_folder_page_explains_existing_folders_and_optional_obs(self):
         installer = INSTALLER_PATH.read_text(encoding="utf-8")

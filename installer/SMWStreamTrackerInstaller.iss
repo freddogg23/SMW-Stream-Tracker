@@ -1,5 +1,5 @@
 #define AppName "SMW Stream Tracker"
-#define AppVersion "2.4.0"
+#define AppVersion "3.0.0"
 #define AppPublisher "FredDOGG23"
 #define AppExeName "SMWStreamTracker.exe"
 #ifndef AppExeSource
@@ -36,11 +36,12 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir={#SetupOutputDir}
 OutputBaseFilename={#SetupOutputBaseFilename}
-SetupIconFile=..\app_assets\smw_stream_tracker_icon.ico
+SetupIconFile=star_road.ico
 WizardImageFile=
 WizardSmallImageFile=
-WizardStyle=modern dark polar includetitlebar hidebevels
-WizardBackColor=#0D1216
+WizardStyle=modern dynamic polar includetitlebar hidebevels
+WizardBackColor=#F2F0FB
+WizardBackColorDynamicDark=#100F20
 WizardSizePercent=150
 DisableWelcomePage=no
 UninstallDisplayIcon={app}\{#AppExeName}
@@ -102,7 +103,7 @@ english.FXPAKStep2=2. Let SNI or QUsb2Snes detect the FXPAK Pro device.
 english.FXPAKStep3=3. In SMW Stream Tracker, select File > FXPAK Pro and click Refresh.
 english.FXPAKStep4=If the device is not listed, verify its USB driver and USB-compatible firmware.
 english.RetroFinalTitle=Portable RetroArch Setup
-english.RetroFinalSubtitle=This blue Setup handles the RetroArch preparation automatically:
+english.RetroFinalSubtitle=Setup handles the RetroArch preparation automatically:
 english.RetroStep1=1. RetroArch's faster background installer places the portable build in its standard RetroArch-Win64 folder.
 english.RetroStep2=2. The recommended bsnes-mercury Performance core is installed automatically.
 english.RetroStep3=3. Network Commands are enabled automatically on port 55355.
@@ -181,7 +182,7 @@ australian.FXPAKStep2=2. Let SNI or QUsb2Snes spot the FXPAK Pro device.
 australian.FXPAKStep3=3. In SMW Stream Tracker, select File > FXPAK Pro and give Refresh a burl.
 australian.FXPAKStep4=If the device goes walkabout, check its USB driver and USB-compatible firmware.
 australian.RetroFinalTitle=Portable RetroArch—All Sorted
-australian.RetroFinalSubtitle=This blue Setup handles the RetroArch hard yakka automatically:
+australian.RetroFinalSubtitle=Setup handles the RetroArch hard yakka automatically:
 australian.RetroStep1=1. RetroArch's faster background installer chucks the portable build into its usual RetroArch-Win64 folder.
 australian.RetroStep2=2. The recommended bsnes-mercury Performance core is chucked in automatically.
 australian.RetroStep3=3. Network Commands are switched on automatically at port 55355.
@@ -260,7 +261,7 @@ spanish.FXPAKStep2=2. Permita que SNI o QUsb2Snes detecte el dispositivo FXPAK P
 spanish.FXPAKStep3=3. En SMW Stream Tracker, seleccione Archivo > FXPAK Pro y pulse Actualizar.
 spanish.FXPAKStep4=Si el dispositivo no aparece, compruebe el controlador USB y el firmware compatible.
 spanish.RetroFinalTitle=Configuración de RetroArch portátil
-spanish.RetroFinalSubtitle=Este instalador azul prepara RetroArch automáticamente:
+spanish.RetroFinalSubtitle=Este instalador prepara RetroArch automáticamente:
 spanish.RetroStep1=1. El instalador rápido en segundo plano de RetroArch coloca la versión portátil en su carpeta estándar RetroArch-Win64.
 spanish.RetroStep2=2. El núcleo recomendado bsnes-mercury Performance se instala automáticamente.
 spanish.RetroStep3=3. Los Comandos de red se activan automáticamente en el puerto 55355.
@@ -339,7 +340,7 @@ french.FXPAKStep2=2. Laissez SNI ou QUsb2Snes détecter le FXPAK Pro.
 french.FXPAKStep3=3. Dans SMW Stream Tracker, choisissez Fichier > FXPAK Pro puis Actualiser.
 french.FXPAKStep4=Si l'appareil n'apparaît pas, vérifiez le pilote USB et le micrologiciel compatible.
 french.RetroFinalTitle=Configuration de RetroArch portable
-french.RetroFinalSubtitle=Ce programme d'installation bleu prépare RetroArch automatiquement :
+french.RetroFinalSubtitle=Ce programme d'installation prépare RetroArch automatiquement :
 french.RetroStep1=1. Le programme d'installation rapide en arrière-plan de RetroArch place la version portable dans son dossier standard RetroArch-Win64.
 french.RetroStep2=2. Le cœur bsnes-mercury Performance recommandé est installé automatiquement.
 french.RetroStep3=3. Les commandes réseau sont activées automatiquement sur le port 55355.
@@ -418,7 +419,7 @@ german.FXPAKStep2=2. Lassen Sie SNI oder QUsb2Snes das FXPAK-Pro-Gerät erkennen
 german.FXPAKStep3=3. Wählen Sie in SMW Stream Tracker Datei > FXPAK Pro und klicken Sie auf Aktualisieren.
 german.FXPAKStep4=Wenn das Gerät nicht erscheint, prüfen Sie USB-Treiber und kompatible Firmware.
 german.RetroFinalTitle=Einrichtung des portablen RetroArch
-german.RetroFinalSubtitle=Dieses blaue Setup bereitet RetroArch automatisch vor:
+german.RetroFinalSubtitle=Dieses Setup bereitet RetroArch automatisch vor:
 german.RetroStep1=1. Das schnellere Hintergrund-Installationsprogramm von RetroArch legt die portable Version im standardmäßigen Ordner RetroArch-Win64 ab.
 german.RetroStep2=2. Der empfohlene bsnes-mercury Performance-Core wird automatisch installiert.
 german.RetroStep3=3. Netzwerkbefehle werden automatisch auf Port 55355 aktiviert.
@@ -497,7 +498,7 @@ brazilianportuguese.FXPAKStep2=2. Deixe o SNI ou QUsb2Snes detectar o dispositiv
 brazilianportuguese.FXPAKStep3=3. No SMW Stream Tracker, selecione Arquivo > FXPAK Pro e clique em Atualizar.
 brazilianportuguese.FXPAKStep4=Se o dispositivo não aparecer, verifique o driver USB e o firmware compatível.
 brazilianportuguese.RetroFinalTitle=Configuração do RetroArch portátil
-brazilianportuguese.RetroFinalSubtitle=Este instalador azul prepara o RetroArch automaticamente:
+brazilianportuguese.RetroFinalSubtitle=Este instalador prepara o RetroArch automaticamente:
 brazilianportuguese.RetroStep1=1. O instalador rápido em segundo plano do RetroArch coloca a versão portátil na pasta padrão RetroArch-Win64.
 brazilianportuguese.RetroStep2=2. O núcleo recomendado bsnes-mercury Performance é instalado automaticamente.
 brazilianportuguese.RetroStep3=3. Os Comandos de Rede são ativados automaticamente na porta 55355.
@@ -535,11 +536,49 @@ brazilianportuguese.ExistingInstallRemoveOption=Desinstalar completamente o SMW 
 brazilianportuguese.ExistingInstallRemovalFailed=O instalador não conseguiu remover completamente o tracker existente. Feche o SMW Stream Tracker e tente novamente.
 brazilianportuguese.ExistingInstallRemovalComplete=O SMW Stream Tracker foi completamente desinstalado. RetroArch, SNI, QUsb2Snes e os arquivos de ROM foram preservados.
 
+english.RoadStart=Start
+english.RoadOptions=Options
+english.RoadReview=Review
+english.RoadInstall=Install
+english.RoadFinish=Finish
+english.RoadRemove=Remove
+australian.RoadStart=Start
+australian.RoadOptions=Options
+australian.RoadReview=Review
+australian.RoadInstall=Install
+australian.RoadFinish=Finish
+australian.RoadRemove=Remove
+spanish.RoadStart=Inicio
+spanish.RoadOptions=Opciones
+spanish.RoadReview=Resumen
+spanish.RoadInstall=Instalar
+spanish.RoadFinish=Finalizar
+spanish.RoadRemove=Desinstalar
+french.RoadStart=Début
+french.RoadOptions=Options
+french.RoadReview=Résumé
+french.RoadInstall=Installer
+french.RoadFinish=Fin
+french.RoadRemove=Désinstaller
+german.RoadStart=Start
+german.RoadOptions=Optionen
+german.RoadReview=Prüfen
+german.RoadInstall=Installation
+german.RoadFinish=Fertig
+german.RoadRemove=Entfernen
+brazilianportuguese.RoadStart=Início
+brazilianportuguese.RoadOptions=Opções
+brazilianportuguese.RoadReview=Resumo
+brazilianportuguese.RoadInstall=Instalar
+brazilianportuguese.RoadFinish=Concluir
+brazilianportuguese.RoadRemove=Desinstalar
+
 [Files]
 ; The installer keeps this full-width SMW banner visible above every wizard
 ; page. It is extracted only for the installer's interface and is not copied
 ; into the installed application folder.
-Source: "smw_installer_banner.png"; Flags: dontcopy noencryption
+Source: "star_road_banner.png"; Flags: dontcopy noencryption
+Source: "star_road_banner_light.png"; Flags: dontcopy noencryption
 Source: "{#AppExeSource}"; DestDir: "{app}"; DestName: "{#AppExeName}"; Flags: ignoreversion
 ; Keep Tcl/Tk scripts outside the one-file temporary extraction directory as a
 ; stable fallback for systems whose security software interrupts _MEI startup.
@@ -580,7 +619,7 @@ Source: "https://github.com/usb2snes/usb2snes/releases/download/2025-10-20/QUsb2
   ExternalSize: 70505572; Flags: external download ignoreversion deleteafterinstall; \
   Check: ShouldInstallQUsb
 
-; Keep the entire RetroArch experience inside this blue installer, but let
+; Keep the entire RetroArch experience inside this installer, but let
 ; RetroArch's native silent extractor handle its thousands of small assets.
 ; This avoids the long per-file extraction delay of Inno's archive handler
 ; without displaying a second setup wizard or launching RetroArch.
@@ -629,8 +668,8 @@ Name: "desktopicon"; Description: "{cm:DesktopShortcut}"; GroupDescription: "{cm
 
 [Code]
 var
-  InstallerBanner: TBitmapImage;
   PlatformPage: TInputOptionWizardPage;
+  PlatformCards: array[0..2] of TNewRadioButton;
   DependencyPage: TInputOptionWizardPage;
   FolderPage: TInputDirWizardPage;
   FolderOBSLabel: TNewStaticText;
@@ -663,40 +702,7 @@ var
   FinishGuideSelected: Boolean;
   FinishAppSelected: Boolean;
 
-function StreamDeskBackground: TColor;
-begin
-  Result := StrToColor('#0D1216');
-end;
-
-function StreamDeskSurface: TColor;
-begin
-  Result := StrToColor('#11171C');
-end;
-
-function StreamDeskSurfaceRaised: TColor;
-begin
-  Result := StrToColor('#182229');
-end;
-
-function StreamDeskSurfaceSelected: TColor;
-begin
-  Result := StrToColor('#26323B');
-end;
-
-function StreamDeskText: TColor;
-begin
-  Result := StrToColor('#F2F6F8');
-end;
-
-function StreamDeskMutedText: TColor;
-begin
-  Result := StrToColor('#9AA7B0');
-end;
-
-function StreamDeskGreen: TColor;
-begin
-  Result := StrToColor('#68D996');
-end;
+#include "StarRoadTheme.iss"
 
 procedure StyleInstallerMemo(Memo: TNewMemo);
 begin
@@ -704,8 +710,9 @@ begin
   Memo.Font.Color := StreamDeskText;
 end;
 
-procedure StyleInstallerEdit(Edit: TNewEdit);
+procedure StyleInstallerEdit(Edit: TEdit);
 begin
+  Edit.StyleElements := [seBorder];
   Edit.Color := StreamDeskSurfaceRaised;
   Edit.Font.Color := StreamDeskText;
 end;
@@ -714,7 +721,9 @@ procedure StyleInputOptionPage(Page: TInputOptionWizardPage);
 begin
   if Page = nil then
     Exit;
-  Page.Surface.Color := StreamDeskBackground;
+  RoadPage(Page.Surface);
+  RoadLabel(Page.SubCaptionLabel, StreamDeskText);
+  Page.CheckListBox.StyleElements := [seBorder];
   Page.CheckListBox.Color := StreamDeskSurface;
   Page.CheckListBox.Font.Color := StreamDeskText;
 end;
@@ -723,11 +732,12 @@ procedure StyleInputDirPage(Page: TInputDirWizardPage; EditCount: Integer);
 var
   I: Integer;
 begin
-  Page.Surface.Color := StreamDeskBackground;
+  RoadPage(Page.Surface);
+  RoadLabel(Page.SubCaptionLabel, StreamDeskText);
   for I := 0 to EditCount - 1 do
   begin
-    Page.Edits[I].Color := StreamDeskSurfaceRaised;
-    Page.Edits[I].Font.Color := StreamDeskText;
+    RoadLabel(Page.PromptLabels[I], StreamDeskText);
+    StyleInstallerEdit(Page.Edits[I]);
   end;
 end;
 
@@ -735,121 +745,29 @@ procedure StyleInputFilePage(Page: TInputFileWizardPage; EditCount: Integer);
 var
   I: Integer;
 begin
-  Page.Surface.Color := StreamDeskBackground;
+  RoadPage(Page.Surface);
+  RoadLabel(Page.SubCaptionLabel, StreamDeskText);
   for I := 0 to EditCount - 1 do
   begin
-    Page.Edits[I].Color := StreamDeskSurfaceRaised;
-    Page.Edits[I].Font.Color := StreamDeskText;
+    RoadLabel(Page.PromptLabels[I], StreamDeskText);
+    StyleInstallerEdit(Page.Edits[I]);
   end;
 end;
 
 procedure StyleOutputMessagePage(Page: TOutputMsgWizardPage);
 begin
-  Page.Surface.Color := StreamDeskBackground;
-  Page.MsgLabel.Font.Color := StreamDeskText;
+  RoadPage(Page.Surface);
+  RoadLabel(Page.MsgLabel, StreamDeskText);
 end;
 
 procedure ConfigureInstallerTheme;
-var
-  BannerFile: String;
-  BannerWidth: Integer;
-  BannerHeight: Integer;
-  MaximumBannerWidth: Integer;
-  ContentTop: Integer;
-  ContentBottom: Integer;
 begin
-  { Match the app's Stream Desk shell instead of the former blue setup UI. }
-  WizardForm.Color := StreamDeskBackground;
-  WizardForm.MainPanel.Color := StreamDeskSurface;
-  WizardForm.WelcomePage.Color := StreamDeskBackground;
-  WizardForm.LicensePage.Color := StreamDeskBackground;
-  WizardForm.InfoBeforePage.Color := StreamDeskBackground;
-  WizardForm.SelectDirPage.Color := StreamDeskBackground;
-  WizardForm.SelectProgramGroupPage.Color := StreamDeskBackground;
-  WizardForm.SelectTasksPage.Color := StreamDeskBackground;
-  WizardForm.ReadyPage.Color := StreamDeskBackground;
-  WizardForm.PreparingPage.Color := StreamDeskBackground;
-  WizardForm.InstallingPage.Color := StreamDeskBackground;
-  WizardForm.InfoAfterPage.Color := StreamDeskBackground;
-  WizardForm.FinishedPage.Color := StreamDeskBackground;
-  WizardForm.PageNameLabel.Font.Color := StreamDeskText;
-  WizardForm.PageDescriptionLabel.Font.Color := StreamDeskMutedText;
-  WizardForm.WelcomeLabel1.Font.Color := StreamDeskText;
-  WizardForm.WelcomeLabel2.Font.Color := StreamDeskMutedText;
-  WizardForm.FinishedHeadingLabel.Font.Color := StreamDeskText;
-  WizardForm.FinishedLabel.Font.Color := StreamDeskMutedText;
-  WizardForm.LicenseMemo.Color := StreamDeskSurface;
-  WizardForm.LicenseMemo.Font.Color := StreamDeskText;
-  WizardForm.InfoBeforeMemo.Color := StreamDeskSurface;
-  WizardForm.InfoBeforeMemo.Font.Color := StreamDeskText;
-  WizardForm.InfoAfterMemo.Color := StreamDeskSurface;
-  WizardForm.InfoAfterMemo.Font.Color := StreamDeskText;
-  WizardForm.ReadyMemo.Color := StreamDeskSurface;
-  WizardForm.ReadyMemo.Font.Color := StreamDeskText;
-  WizardForm.PreparingLabel.Font.Color := StreamDeskText;
-  WizardForm.StatusLabel.Font.Color := StreamDeskText;
-  WizardForm.FileNameLabel.Font.Color := StreamDeskMutedText;
-  WizardForm.NextButton.Font.Style := [fsBold];
-  WizardForm.BackButton.Font.Style := [fsBold];
-  WizardForm.CancelButton.Font.Style := [fsBold];
-
-  BannerFile := ExpandConstant('{tmp}\smw_installer_banner.png');
-  ExtractTemporaryFile(ExtractFileName(BannerFile));
-
-  InstallerBanner := TBitmapImage.Create(WizardForm);
-  InstallerBanner.Parent := WizardForm;
-  InstallerBanner.BackColor := StreamDeskBackground;
-  InstallerBanner.Center := True;
-  InstallerBanner.Stretch := True;
-  InstallerBanner.PngImage.LoadFromFile(BannerFile);
-
-  BannerHeight := ScaleY(150);
-  BannerWidth := MulDiv(BannerHeight, 1039, 292);
-  MaximumBannerWidth := WizardForm.ClientWidth - ScaleX(24);
-  if BannerWidth > MaximumBannerWidth then
-  begin
-    BannerWidth := MaximumBannerWidth;
-    BannerHeight := MulDiv(BannerWidth, 292, 1039);
-  end;
-
-  InstallerBanner.Left := (WizardForm.ClientWidth - BannerWidth) div 2;
-  InstallerBanner.Top := ScaleY(10);
-  InstallerBanner.Width := BannerWidth;
-  InstallerBanner.Height := BannerHeight;
-
-  ContentTop := InstallerBanner.Top + InstallerBanner.Height + ScaleY(10);
-  ContentBottom := WizardForm.NextButton.Top - ScaleY(10);
-  WizardForm.OuterNotebook.Left := ScaleX(12);
-  WizardForm.OuterNotebook.Top := ContentTop;
-  WizardForm.OuterNotebook.Width := WizardForm.ClientWidth - ScaleX(24);
-  WizardForm.OuterNotebook.Height := ContentBottom - ContentTop;
-
-  WizardForm.WizardBitmapImage.Visible := False;
-  WizardForm.WizardSmallBitmapImage.Visible := False;
-
-  WizardForm.WelcomeLabel1.AutoSize := False;
-  WizardForm.WelcomeLabel1.Alignment := taCenter;
-  WizardForm.WelcomeLabel1.Left := ScaleX(24);
-  WizardForm.WelcomeLabel1.Width :=
-    WizardForm.WelcomePage.ClientWidth - ScaleX(48);
-  WizardForm.WelcomeLabel1.AdjustHeight;
-  WizardForm.WelcomeLabel2.AutoSize := False;
-  WizardForm.WelcomeLabel2.Alignment := taCenter;
-  WizardForm.WelcomeLabel2.Left := ScaleX(24);
-  WizardForm.WelcomeLabel2.Width :=
-    WizardForm.WelcomePage.ClientWidth - ScaleX(48);
-
-  WizardForm.FinishedHeadingLabel.AutoSize := False;
-  WizardForm.FinishedHeadingLabel.Alignment := taCenter;
-  WizardForm.FinishedHeadingLabel.Left := ScaleX(24);
-  WizardForm.FinishedHeadingLabel.Width :=
-    WizardForm.FinishedPage.ClientWidth - ScaleX(48);
-  WizardForm.FinishedHeadingLabel.AdjustHeight;
-  WizardForm.FinishedLabel.AutoSize := False;
-  WizardForm.FinishedLabel.Alignment := taCenter;
-  WizardForm.FinishedLabel.Left := ScaleX(24);
-  WizardForm.FinishedLabel.Width :=
-    WizardForm.FinishedPage.ClientWidth - ScaleX(48);
+  RoadLabels[0] := ExpandConstant('{cm:RoadStart}');
+  RoadLabels[1] := ExpandConstant('{cm:RoadOptions}');
+  RoadLabels[2] := ExpandConstant('{cm:RoadReview}');
+  RoadLabels[3] := ExpandConstant('{cm:RoadInstall}');
+  RoadLabels[4] := ExpandConstant('{cm:RoadFinish}');
+  ConfigureStarRoad(332);
 end;
 
 procedure PaintGreenCheckbox(Box: TBitmapImage; IsChecked: Boolean);
@@ -877,8 +795,8 @@ begin
 
   if IsChecked then
   begin
-    { Draw the app-style white check directly onto the green square. }
-    Box.Bitmap.Canvas.Pen.Color := StreamDeskText;
+    { Use the window tone as a contrasting check on the selected fill. }
+    Box.Bitmap.Canvas.Pen.Color := StreamDeskBackground;
     Box.Bitmap.Canvas.Pen.Width := BoxWidth div 6;
     if Box.Bitmap.Canvas.Pen.Width < 2 then
       Box.Bitmap.Canvas.Pen.Width := 2;
@@ -933,9 +851,7 @@ begin
   Row.Height := RowHeight;
   Row.Caption := '';
   Row.BevelOuter := bvNone;
-  Row.ParentBackground := False;
-  Row.ParentColor := False;
-  Row.Color := StreamDeskSurface;
+  RoadPanel(Row, StreamDeskSurface);
   Row.OnClick := ClickHandler;
 
   Box := TBitmapImage.Create(OwnerComponent);
@@ -976,15 +892,65 @@ begin
   LabelControl.AutoSize := False;
   LabelControl.WordWrap := True;
   LabelControl.Caption := RowCaption;
-  LabelControl.Font.Color := StreamDeskMutedText;
+  RoadLabel(LabelControl, StreamDeskMutedText);
   LabelControl.Font.Style := [fsBold];
+  LabelControl.AdjustHeight;
+  LabelControl.Top := (Row.Height - LabelControl.Height) div 2;
   LabelControl.OnClick := ClickHandler;
+end;
+
+{ Keep the wizard's own selection as the source of truth. Grouped native radio
+  buttons preserve tab and arrow-key navigation as well as full-row clicks. }
+procedure SelectPlatformCard(Sender: TObject);
+var
+  I: Integer;
+begin
+  for I := 0 to 2 do
+    if PlatformCards[I] = Sender then
+      PlatformPage.SelectedValueIndex := I;
+  for I := 0 to 2 do
+    if I = PlatformPage.SelectedValueIndex then
+    begin
+      PlatformCards[I].Color := StreamDeskSurfaceSelected;
+      PlatformCards[I].Font.Color := StreamDeskGreen;
+    end
+    else
+    begin
+      PlatformCards[I].Color := StreamDeskSurface;
+      PlatformCards[I].Font.Color := StreamDeskText;
+    end;
+end;
+
+procedure CreatePlatformCards;
+var
+  I, H, Y: Integer;
+begin
+  Y := PlatformPage.CheckListBox.Top;
+  H := (PlatformPage.SurfaceHeight - Y - ScaleY(16)) div 3;
+  if H < ScaleY(34) then Exit;
+  if H > ScaleY(60) then H := ScaleY(60);
+  for I := 0 to 2 do
+  begin
+    PlatformCards[I] := TNewRadioButton.Create(PlatformPage);
+    PlatformCards[I].Parent := PlatformPage.Surface;
+    PlatformCards[I].StyleElements := [seBorder];
+    PlatformCards[I].SetBounds(PlatformPage.CheckListBox.Left, Y,
+      PlatformPage.CheckListBox.Width, H);
+    PlatformCards[I].Font.Style := [fsBold];
+    PlatformCards[I].Caption := '  ' + PlatformPage.CheckListBox.Items[I];
+    PlatformCards[I].OnClick := @SelectPlatformCard;
+    Y := Y + H + ScaleY(8);
+  end;
+  PlatformPage.CheckListBox.Visible := False;
+  PlatformCards[PlatformPage.SelectedValueIndex].Checked := True;
+  SelectPlatformCard(PlatformCards[PlatformPage.SelectedValueIndex]);
 end;
 
 procedure RefreshDependencyOptionRows;
 var
   I: Integer;
 begin
+  if DependencyOptionRows[0] = nil then Exit;
   for I := 0 to 3 do
     SetGreenCheckboxAppearance(
       DependencyOptionRows[I],
@@ -1027,11 +993,10 @@ var
   RowTop: Integer;
 begin
   RowGap := ScaleY(6);
-  { The native checklist can report a height extending below the visible }
-  { wizard surface at large DPI settings. Compact fixed rows keep all four }
-  { dependency choices above the navigation buttons on every supported size. }
-  RowHeight := ScaleY(44);
   RowTop := DependencyPage.CheckListBox.Top;
+  RowHeight := (DependencyPage.SurfaceHeight - RowTop - 3 * RowGap) div 4;
+  if RowHeight > ScaleY(52) then RowHeight := ScaleY(52);
+  if RowHeight < ScaleY(38) then Exit;
 
   CreateGreenCheckboxRow(
     DependencyPage, DependencyPage.Surface,
@@ -1065,6 +1030,19 @@ begin
     DependencyPage.CheckListBox.Width, RowHeight,
     ExpandConstant('{cm:MiSTerSetupOption}'), @ToggleDependencyOption3);
 
+  { If translation or scaling needs more room, preserve access through the
+    native scrolling options instead of clipping text or hiding controls. }
+  if (DependencyOptionLabels[0].Height > RowHeight) or
+     (DependencyOptionLabels[1].Height > RowHeight) or
+     (DependencyOptionLabels[2].Height > RowHeight) or
+     (DependencyOptionLabels[3].Height > RowHeight) then
+  begin
+    DependencyOptionRows[0].Visible := False;
+    DependencyOptionRows[1].Visible := False;
+    DependencyOptionRows[2].Visible := False;
+    DependencyOptionRows[3].Visible := False;
+    Exit;
+  end;
   DependencyPage.CheckListBox.Visible := False;
   RefreshDependencyOptionRows;
 end;
@@ -1151,9 +1129,9 @@ var
   RowLeft: Integer;
   RowWidth: Integer;
 begin
-  RowTop := WizardForm.RunList.Top;
-  RowLeft := WizardForm.RunList.Left;
-  RowWidth := WizardForm.RunList.Width;
+  RowTop := WizardForm.FinishedPage.ClientHeight - ScaleY(126);
+  RowLeft := ScaleX(24);
+  RowWidth := WizardForm.FinishedPage.ClientWidth - 2 * RowLeft;
   CreateGreenCheckboxRow(
     WizardForm, WizardForm.FinishedPage,
     FinishOptionRows[0], FinishOptionBoxes[0],
@@ -1180,8 +1158,8 @@ begin
   StyleInputOptionPage(DependencyPage);
   StyleInputDirPage(FolderPage, 1);
   StyleInstallerEdit(FolderOBSEdit);
-  FolderOBSLabel.Font.Color := StreamDeskText;
-  FolderOBSNote.Font.Color := StreamDeskMutedText;
+  RoadLabel(FolderOBSLabel, StreamDeskText);
+  RoadLabel(FolderOBSNote, StreamDeskMutedText);
   StyleInputFilePage(ExistingInterfacePage, 1);
   StyleInputFilePage(RetroArchPage, 2);
   StyleOutputMessagePage(FXPAKStepsPage);
@@ -1232,12 +1210,43 @@ begin
   RemoveDir(OutputFolder);
 end;
 
+procedure InitializeUninstallProgressForm();
+var
+  MapTop: Integer;
+begin
+  LoadRoadTheme;
+  UninstallProgressForm.StyleElements := UninstallProgressForm.StyleElements - [seClient];
+  UninstallProgressForm.Color := StreamDeskBackground;
+  RoadPanel(UninstallProgressForm.MainPanel, StreamDeskSurface);
+  RoadPage(UninstallProgressForm.InnerPage);
+  RoadPage(UninstallProgressForm.InstallingPage);
+  RoadLabel(UninstallProgressForm.PageNameLabel, RoadLilac);
+  RoadLabel(UninstallProgressForm.PageDescriptionLabel, StreamDeskText);
+  RoadLabel(UninstallProgressForm.StatusLabel, StreamDeskGreen);
+  UninstallProgressForm.CancelButton.Font.Style := [fsBold];
+  RoadLabels[0] := ExpandConstant('{cm:RoadStart}');
+  RoadLabels[1] := ExpandConstant('{cm:RoadRemove}');
+  RoadLabels[2] := ExpandConstant('{cm:RoadFinish}');
+  MapTop := UninstallProgressForm.ProgressBar.Top + UninstallProgressForm.ProgressBar.Height + ScaleY(14);
+  if MapTop + ScaleY(48) <= UninstallProgressForm.InstallingPage.ClientHeight then
+  begin
+    CreateRoadMap(UninstallProgressForm.InstallingPage, 0, MapTop,
+      UninstallProgressForm.InstallingPage.ClientWidth, ScaleY(48), 3);
+    RoadStep(0, False);
+  end;
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   { usUninstall is reached only after the user confirms removal. Merely opening
     the uninstaller and cancelling it must never delete OBS output files. }
   if CurUninstallStep = usUninstall then
+  begin
+    RoadStep(1, False);
     DeleteTrackerObsOutputFiles;
+  end
+  else if CurUninstallStep = usPostUninstall then
+    RoadStep(2, False);
 end;
 
 function DefaultTrackerInstallDirectory: String;
@@ -1658,9 +1667,10 @@ begin
     ExpandConstant('{cm:ExistingSubtitle}'),
     ExpandConstant('{cm:ExistingDescription}'));
 
-  { Apply the Stream Desk palette after every custom page exists, then }
+  { Apply the Star Road palette after every custom page exists, then }
   { replace Inno Setup's native checkbox lists with the app-style rows. }
   ApplyCustomInstallerPageTheme;
+  CreatePlatformCards;
   CreateDependencyOptionRows;
   CreateDesktopShortcutRow;
   CreateFinishOptionRows;
@@ -1668,6 +1678,14 @@ end;
 
 procedure CurPageChanged(CurPageID: Integer);
 begin
+  case CurPageID of
+    wpWelcome: RoadStep(0, False);
+    wpReady, wpPreparing: RoadStep(2, False);
+    wpInstalling: RoadStep(3, False);
+    wpFinished: RoadStep(4, False);
+  else
+    RoadStep(1, False);
+  end;
   if CurPageID = wpSelectTasks then
   begin
     if WizardForm.TasksList.Items.Count > 0 then
@@ -1677,6 +1695,7 @@ begin
 
   if CurPageID = wpFinished then
   begin
+    RoadMessage(WizardForm.FinishedPage, WizardForm.FinishedHeadingLabel, WizardForm.FinishedLabel);
     HideNativeFinishRunList;
     FinishOptionRows[0].BringToFront;
     FinishOptionRows[1].BringToFront;
@@ -2111,6 +2130,7 @@ end;
 procedure WriteInitialConfiguration;
 var
   ConfigText: String;
+  InitialTheme: String;
   InterfacePath: String;
   SNIPath: String;
   QUsb2SnesPath: String;
@@ -2129,8 +2149,10 @@ begin
   QUsb2SnesPath := SelectedQUsb2SnesPath;
   InterfacePath := SelectedInterfacePath;
 
+  if RoadLight then InitialTheme := 'light' else InitialTheme := 'dark';
   ConfigText := '{'#13#10 +
     '  "app_language": "' + SelectedAppLanguage + '",'#13#10 +
+    '  "ui_theme": "' + InitialTheme + '",'#13#10 +
     '  "sni_path": "' + JsonEscape(SNIPath) + '",'#13#10 +
     '  "qusb2snes_path": "' + JsonEscape(QUsb2SnesPath) + '",'#13#10 +
     '  "connection_service_preference": "Automatic",'#13#10 +
@@ -2147,7 +2169,6 @@ begin
     '  "retroarch_port": 55355,'#13#10 +
     '  "first_launch_mister_setup_requested": ' +
       JsonBoolean(ShouldSetUpMiSTer()) + ','#13#10 +
-    '  "ui_theme": "dark",'#13#10 +
     '  "first_launch_welcome_completed": false'#13#10 +
     '}'#13#10;
 

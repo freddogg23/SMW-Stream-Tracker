@@ -8,7 +8,8 @@ import threading
 import time
 from typing import NamedTuple
 
-from smw_game_music import AMK_OVERWORLD_CONTEXT, AMK_TITLE_CONTEXT, _context, details_url
+from smw_game_music import AMK_OVERWORLD_CONTEXT, AMK_TITLE_CONTEXT, AUDIO_ONLY_SLOT, _context, details_url
+from smw_legacy_music import LegacyMusic
 from smw_shared_music import IGNORED, SHARE, sequence_key, valid_key
 
 
@@ -83,7 +84,7 @@ class GameAudio:
         stored = app.config.get(MEMORY)
         if isinstance(stored, dict):
             for key, value in list(stored.items())[-MAX_SAVED:]:
-                if isinstance(key, str) and re.fullmatch("[a-f0-9]{64}:[a-f0-9]{2}", key):
+                if isinstance(key, str) and re.fullmatch("[a-f0-9]{64}:(?:map:|title:|room[01][a-f0-9]{2}:)?[a-f0-9]{2}", key):
                     track = _metadata(value)
                     if track:
                         if valid_key(value.get("sequence_key")) and valid_key(value.get("track_key")):
@@ -92,6 +93,7 @@ class GameAudio:
         self.inbox = queue.SimpleQueue()
         self.scanning = False
         self.candidate = self.recording = None
+        self.area_match = None
         self.blocked = {}
         self.retry = None
         self.retry_delay = 0
@@ -101,6 +103,21 @@ class GameAudio:
     @property
     def enabled(self):
         return self.app.config.get(ENABLED, True) is True
+
+    @property
+    def online(self):
+        return bool(self.game.catalog or self.app.music_index_details.get("cloud_only"))
+
+    @property
+    def audio_only(self):
+        return self.game.uses_audio_only(getattr(self.app.worker, "current_amk_identity", None))
+
+    def _can_auto_listen(self):
+        # Only a confirmed unsupported engine or selector can skip the sequence index.
+        # A timeout, pending scan or missing ROM is not a negative match.
+        return (self.enabled and not self.game.pending
+                and (self.audio_only or (bool(self.game.catalog)
+                     and not (self.shared and self.shared.pending))))
 
     @property
     def sharing(self):
@@ -115,7 +132,7 @@ class GameAudio:
 
     def _sequence(self, identity):
         if self.shared and self.key(identity):
-            return sequence_key(self.game.slots.get(identity[0]))
+            return sequence_key(self.game.sequence(identity))
         return ""
 
     def wants_receipt(self):
@@ -172,14 +189,35 @@ class GameAudio:
     def key(self, identity):
         # The same slot can be used in many levels or on the map. Only an
         # actual sequence in this exact ROM revision is a durable identifier.
-        if (not identity or not self.game.digest or identity[0] not in self.game.valid_slots
-                or not isinstance(self.game.slots, dict)):
+        if (not identity or not self.game.digest or not self.game.sequence(identity)
+                or (not isinstance(self.game.slots, LegacyMusic) and identity[0] not in self.game.valid_slots)):
             return ""
-        return f"{self.game.digest}:{identity[0]:02x}"
+        layout = self.game.slots
+        prefix = ""
+        if isinstance(layout, LegacyMusic) and self.game.map_bank(identity):
+            bank = layout.map_songs
+            if identity[1:] == AMK_TITLE_CONTEXT and layout.title_songs is not None:
+                bank = layout.title_songs
+            if bank is not None and bank is not layout.songs:
+                prefix = "map:" if bank is layout.map_songs else "title:"
+        elif isinstance(layout, LegacyMusic) and getattr(layout.songs, "room_overrides", None) is not None:
+            prefix = f"room{identity[1]:03x}:"
+        return f"{self.game.digest}:{prefix}{identity[0]:02x}"
 
     def recalled(self, identity):
-        if not (self.game.catalog or self.app.music_index_details.get("cloud_only")):
+        if not self.online:
             return None
+        if self.game.uses_audio_only(identity):
+            if not self.area_match or identity != self.app.worker.current_amk_identity:
+                return None
+            # Keep the last confirmed title visible across a retry, but
+            # never accept an in-flight sample spanning a death.
+            bound = self._binding(allow_respawn=True)
+            visit, track = self.area_match
+            if not bound or bound.visit != visit:
+                return None
+            return {**track, "author": track["artist"], "strategy": "Game audio",
+                    "submission_url": details_url(track["submission_id"]), "_game_audio_key": visit.key}
         key = self.key(identity)
         track = self.matches.get(key)
         if track:
@@ -193,15 +231,27 @@ class GameAudio:
                         "submission_url": details_url(answer["submission_id"]), "_community_sequence": sequence}
         return None
 
-    def _binding(self):
+    def _binding(self, *, allow_respawn=False):
         w = self.app.worker
         if (self.app.shutdown_in_progress or not w or not w.amk_tracking_enabled
-                or getattr(w, "amk_respawning", False) or _context(w) != self.game.context):
+                or getattr(w, "_amk_unavailable", False)
+                or (not allow_respawn and getattr(w, "amk_respawning", False))
+                or _context(w) != self.game.context):
             return None
         identity = w.current_amk_identity
-        key = self.key(identity)
-        if not key:
+        if not identity:
             return None
+        generation = getattr(w, "amk_area_generation", 0)
+        if self.game.uses_audio_only(identity):
+            if identity[0] != AUDIO_ONLY_SLOT or not self.game.digest:
+                return None
+            # Use only the current visit. Two doors can lead to the same
+            # room number with different music. A respawn keeps the visit.
+            key = f"{self.game.digest}:area:{identity[1]}:{generation}"
+        else:
+            key = self.key(identity)
+            if not key:
+                return None
         if identity[1:] == AMK_TITLE_CONTEXT:
             session = w.amk_title_session
         elif identity[1:] == AMK_OVERWORLD_CONTEXT:
@@ -210,7 +260,7 @@ class GameAudio:
             session = getattr(w, "streamerbot_level_session_id", "")
         visit = _Visit(key, identity[2], session, self.app.config.get(SOURCE, ""), self.game.context)
         return _Sample(visit, identity[1], self._sequence(identity),
-                       getattr(w, "amk_area_generation", 0), getattr(w, "amk_death_generation", 0))
+                       generation, getattr(w, "amk_death_generation", 0))
 
     def begin(self, source, automatic=False):
         """Pin the sample at capture time. Never learn from unrelated manual audio."""
@@ -218,6 +268,8 @@ class GameAudio:
         self.capture_consent = self.shared.consent if self.shared else None
         self.recording = None
         self.retry_delay = 0
+        if automatic and not self._can_auto_listen():
+            return
         if not self.enabled or not source.get("token") or source.get("is_browser"):
             return
         bound = self._binding()
@@ -255,6 +307,11 @@ class GameAudio:
         if self.rejected(result):
             self._block(self.recording.visit, "You rejected this match. Try a clearer sample.")
             return False
+        if self.audio_only:
+            # There is no reliable slot or sequence to save or contribute.
+            self.area_match = (self.recording.visit, metadata)
+            result["_game_audio_key"] = key
+            return False
         share = self.wants_receipt() and valid_key(receipt) and valid_key(track_key)
         if share:
             metadata.update(sequence_key=sequence, track_key=track_key)
@@ -286,6 +343,16 @@ class GameAudio:
             self.reset()
             return
         key = result.get("_game_audio_key")
+        if (self.area_match and self.area_match[0].key == key
+                and self.area_match[1] == _metadata(result)):
+            visit, _ = self.area_match
+            self.area_match = None
+            recent = getattr(self.app, "music_identifier_context_results", {})
+            for context, song in list(recent.items()):
+                if song.get("_game_audio_key") == key:
+                    del recent[context]
+            self._block(visit, "Match removed. Use Identify What's Playing to try again.")
+            return
         if not key or key not in self.matches or _metadata(self.matches[key]) != _metadata(result):
             return
         updated = dict(self.matches)
@@ -337,27 +404,31 @@ class GameAudio:
             # A clean sample must settle again before any recording can start.
             self.candidate = None
             return ""
-        if not state or state.get("song"):
+        if not state or state.get("song") or not (self.audio_only or self.game.catalog):
             self.candidate = None
             self._clear_retry()
             return ""
         bound = self._binding()
-        if (not bound or state["rom"] != self.game.digest[:16]
-                or bound.visit.key != f"{self.game.digest}:{state['slot']:02x}"):
+        identity = getattr(app.worker, "current_amk_identity", None)
+        if (not bound or not identity or state["rom"] != self.game.digest[:16]
+                or state["slot"] != identity[0] or (self.audio_only and state["slot"] != AUDIO_ONLY_SLOT)):
             self._clear_retry()
             return ""
         visit = bound.visit
         if self.retry and (self.retry.visit != visit or not self.enabled):
             self._clear_retry()
-        if self.shared and self.recording != bound and (self.game.catalog or app.music_index_details.get("cloud_only")):
+        if self.game.pending and self.recording != bound:
+            self.candidate = None
+            return "Checking the game music index…"
+        if self.shared and self.recording != bound:
             if bound.sequence and (self.recalled(app.worker.current_amk_identity)
                                    or self.shared.check(bound.sequence, visit)):
                 return "Checking community songs…"
-        if not self.enabled:
+        if not self._can_auto_listen():
             self.candidate = None
             return ""
         if not visit.source:
-            self.game.message = "Select your game source in Music Identifier & Radio and click Use for Game Audio."
+            self.game.message = "Select your game source in Settings → Music and click Use for Game Audio."
             return "Choose game audio"
         if self.recording == bound:
             if app.music_identifier_cancel_event.is_set():
@@ -391,7 +462,7 @@ class GameAudio:
                     self.retry = _Retry(visit, time.monotonic() + 15, 15, "Game audio unavailable")
                 else:
                     self._clear_retry()
-                    self._block(visit, "Game audio unavailable. Check the saved source in Music Identifier & Radio.")
+                    self._block(visit, "Game audio unavailable. Check the saved source in Settings → Music.")
                 return "Game audio unavailable"
             if not self.game.current(app.worker) and app._start_music_identifier(source=source, automatic=True):
                 return "Listening to game audio…"

@@ -30,7 +30,7 @@ class GameModesTests(unittest.TestCase):
 
     def test_game_modes_offers_all_requested_modes(self):
         source = inspect.getsource(
-            self.tracker.TrackerApp._open_game_modes_page
+            self.tracker.TrackerApp._game_mode_definitions
         )
 
         expected_modes = {
@@ -49,6 +49,25 @@ class GameModesTests(unittest.TestCase):
                 self.assertIn(command, source)
         self.assertNotIn("Hack Gauntlet", source)
         self.assertNotIn("_open_hack_gauntlet_maker", source)
+
+        app = object.__new__(self.tracker.TrackerApp)
+        launchers = {label: mock.Mock() for label in expected_modes}
+        for label, command in expected_modes.items():
+            setattr(app, command.removeprefix("self."), launchers[label])
+        app._confirm_game_mode_switch = mock.Mock()
+        choices = app._dashboard_game_modes()
+        self.assertCountEqual([row[1] for row in choices], expected_modes.keys())
+        self.assertEqual(len({row[0] for row in choices}), len(choices))
+        for _, label, icon, start in choices:
+            with self.subTest(widget=label):
+                self.assertTrue((MODULE_PATH.parent / "game_mode_assets" / icon).is_file())
+                app._confirm_game_mode_switch.return_value = False
+                start()
+                app._confirm_game_mode_switch.assert_called_with(label)
+                launchers[label].assert_not_called()
+                app._confirm_game_mode_switch.return_value = True
+                start()
+                launchers[label].assert_called_once_with()
 
     def test_every_game_mode_uses_title_creator_difficulty_type_filters(self):
         shared_source = inspect.getsource(
@@ -250,7 +269,7 @@ class GameModesTests(unittest.TestCase):
 
     def test_game_modes_use_requested_order_and_matching_icon_map(self):
         source = inspect.getsource(
-            self.tracker.TrackerApp._open_game_modes_page
+            self.tracker.TrackerApp._game_mode_definitions
         )
         expected_order = (
             "Hot Potato",

@@ -59,6 +59,47 @@ class LiveMusicSlotTests(unittest.TestCase):
             "Opcode": "GetAddress", "Space": "SNES", "Operands": ["F6B000", "1"]
         })
 
+    def test_audio_only_holds_through_death_but_rechecks_doors_and_stops_at_goal(self):
+        w = self.worker
+        w.audio_only_music = w.amk_tracking_enabled = True
+        self.assertIsNone(self.tick())
+        self.assertEqual(self.tick(), (0, 0x105, 3))
+        visit = w.amk_area_generation
+        for flags in ({"player_state": 9}, {"mode": 0x10}, {"mode": 0x13},
+                      {"player_state": 5, "pipe_timer": 10}, {}, {}):
+            self.assertEqual(self.tick(**flags), (0, 0x105, 3))
+        self.assertEqual(w.amk_area_generation, visit)
+        self.assertEqual(w.amk_death_generation, 1)
+        self.assertIsNone(self.tick(player_state=6))
+        self.assertIsNone(self.tick())
+        self.assertEqual(self.tick(), (0, 0x105, 3))
+        self.assertEqual(w.amk_area_generation, visit + 1)
+        self.assertIsNone(self.tick(level_number=0x106))
+        self.assertEqual(self.tick(level_number=0x106), (0, 0x106, 3))
+        self.assertIsNone(self.tick(level_end_timer=1))
+        for _ in range(5):
+            self.assertIsNone(self.tick())
+        self.connect.assert_not_called()
+
+    def test_audio_only_map_and_title_use_separate_visits_and_no_amk_reads(self):
+        w = self.worker
+        w.audio_only_music = w.amk_tracking_enabled = True
+        title = min(tracker.TITLE_MUSIC_MODES)
+        self.assertIsNone(self.tick(mode=title))
+        self.assertEqual(self.tick(mode=title), (0, *tracker.AMK_TITLE_CONTEXT))
+        self.assertTrue(w.amk_title_session)
+        self.assertIsNone(self.tick(mode=tracker.OVERWORLD_MODE))
+        self.assertEqual(self.tick(mode=tracker.OVERWORLD_MODE), (0, *tracker.AMK_OVERWORLD_CONTEXT))
+        session = w.amk_map_session
+        self.assertTrue(session)
+        self.assertIsNone(self.tick(mode=tracker.OVERWORLD_MODE, music_track=8))
+        self.assertEqual(self.tick(mode=tracker.OVERWORLD_MODE, music_track=8),
+                         (0, *tracker.AMK_OVERWORLD_CONTEXT))
+        self.assertNotEqual(session, w.amk_map_session)
+        self.assertIsNone(self.tick())
+        self.assertEqual(self.tick(), (0, 0x105, 3))
+        self.connect.assert_not_called()
+
     def test_changed_byte_requires_two_new_samples(self):
         self.worker.amk_tracking_enabled = True
         self.bridge.recv.side_effect = [bytes([n]) for n in (42, 42, 9, 9, 9)]

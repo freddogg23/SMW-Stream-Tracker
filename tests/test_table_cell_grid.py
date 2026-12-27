@@ -104,9 +104,9 @@ class TableCellGridTests(unittest.TestCase):
         )
         self.assertGreaterEqual(grid_color_uses, 8)
 
-    def test_grid_uses_light_blue_colors_in_both_themes(self):
+    def test_grid_follows_both_star_road_palettes(self):
         assignments = {
-            target.id: ast.literal_eval(node.value)
+            target.id: ast.unparse(node.value)
             for node in self.tree.body
             if isinstance(node, ast.Assign)
             for target in node.targets
@@ -117,9 +117,9 @@ class TableCellGridTests(unittest.TestCase):
                 "TABLE_GRID_BORDER_WIDTH",
             }
         }
-        self.assertEqual(assignments["TABLE_GRID_LINE_DARK"], "#4B7CA3")
-        self.assertEqual(assignments["TABLE_GRID_LINE_LIGHT"], "#86C5EB")
-        self.assertEqual(assignments["TABLE_GRID_BORDER_WIDTH"], 1)
+        self.assertEqual(assignments["TABLE_GRID_LINE_DARK"], "STREAM_DESK_DARK['border']")
+        self.assertEqual(assignments["TABLE_GRID_LINE_LIGHT"], "STREAM_DESK_LIGHT['border']")
+        self.assertEqual(assignments["TABLE_GRID_BORDER_WIDTH"], "1")
 
 
 if __name__ == "__main__":

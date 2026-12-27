@@ -243,7 +243,9 @@ class RetroArchSameWindowTests(unittest.TestCase):
             {
                 "title": "New Hack",
                 "_retroarch_force_fresh_process": True,
-            }
+            },
+            "RetroArch",
+            None,
         )
 
     def test_file_drop_accepts_64_bit_window_and_memory_handles(self):

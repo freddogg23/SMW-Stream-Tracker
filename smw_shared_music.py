@@ -1,4 +1,4 @@
-"""Community answers for unknown AddmusicK tracks. All network I/O is off Tk."""
+"""Community answers for unknown game tracks. All network I/O is off Tk."""
 from __future__ import annotations
 
 import hashlib
@@ -106,7 +106,9 @@ class SharedSongs:
             return False
         now = time.monotonic()
         if self.pending:
-            return now - self.pending[1] < 1.5
+            # A slow reply is still pending. The request has its own timeout
+            # and always queues a result, including on connection failure.
+            return True
         if self.visit == (key, visit) or now < self.backoff:
             return False
         self.visit = (key, visit)

@@ -159,7 +159,7 @@ class DropdownAlignmentTests(unittest.TestCase):
         self.assertIn("YellowCanvasScrollbar", called_names)
         self.assertNotIn(("tk", "Scrollbar"), called_attributes)
 
-    def test_catalog_and_downloader_dropdown_arrows_use_blue_style(self):
+    def test_catalog_and_downloader_dropdown_arrows_use_star_road_style(self):
         source = MODULE_PATH.read_text(encoding="utf-8")
         tree = ast.parse(source)
         for method_name in (
@@ -174,9 +174,10 @@ class DropdownAlignmentTests(unittest.TestCase):
             )
             method_source = ast.get_source_segment(source, method)
             self.assertIn(
-                'background=THEME["blue"]',
+                'background=STREAM_DESK["action"]',
                 method_source,
             )
+            self.assertIn('arrowcolor=STREAM_DESK["purple"]', method_source)
             self.assertNotIn(
                 'background=THEME["yellow"] if dark_mode',
                 method_source,

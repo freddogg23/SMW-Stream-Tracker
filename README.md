@@ -1,14 +1,52 @@
 # SMW Stream Tracker
 
-**Version 2.4.0**
+**Windows · v3.0.0** &nbsp; [Download for Windows](https://github.com/freddogg23/SMW-Stream-Tracker/releases/tag/v3.0.0) · [Screenshots](#screenshots) · [Setup guide](#table-of-contents) · [Release notes](release/DESKTOP_RELEASE_NOTES_3.0.0.md)
 
-SMW Stream Tracker is a Windows application for tracking Super Mario World ROM-hack progress, timers, exits, ratings, and stream text. It supports three playable platforms:
+Track deaths, exits, timers and music while playing Super Mario World ROM hacks on **MiSTer FPGA**, **FXPAK Pro / SD2SNES** or **RetroArch on Windows**. Keep your session on the dashboard and send live stats to your stream.
 
-- FXPAK Pro / SD2SNES hardware
-- RetroArch on Windows
-- MiSTer FPGA over the local network
+![The Star Road dashboard with a live session, Game Music, run statistics, the queue and MiSTer save status](docs/screenshots/main-dashboard.png)
+
+*The screenshots show the Windows app with sample games, session stats and connection data.*
+
+## What’s new in v3.0.0
+
+- **Make the dashboard yours.** Choose Customize to snap widgets to a finer grid, resize them from the corners and undo changes. Use Layouts to save, switch, export or import a setup.
+- **Start a game from the dashboard.** Add a widget for a favorite game mode. Keep Up next and Recently Played together with thumbnails, or remove either one.
+- **Play a track where you found it.** Game Music can recognize more songs directly from supported games. Use Play on a matched track or enable automatic listening for songs the tracker cannot identify.
+- **Browse by type.** Filter the Game Library by Standard, Kaizo, Puzzle, Tool-Assisted or Pit. Expand Hack Details for larger screenshots. The tracker caches them locally until the submission changes.
+- **Resume a session.** The tracker recognizes more games already running on all three platforms. On MiSTer, it detects the installed SNES core and checks pending saves before switching games.
+
+Use the **installer** for a new PC, the **updater** for an existing installation or the **standalone EXE** to run the app directly. [Choose a download](https://github.com/freddogg23/SMW-Stream-Tracker/releases/tag/v3.0.0). The Windows executables are unsigned.
 
 The app does **not** include, download, or upload a commercial Super Mario World base ROM. To build playable ROMs from moderated patches, you must provide your own legally obtained clean base ROM.
+
+## Screenshots
+
+Select any screenshot for a closer look.
+
+<table>
+  <tr>
+    <td width="50%" valign="top"><a href="docs/screenshots/main-dashboard-light.png"><img src="docs/screenshots/main-dashboard-light.png" alt="Star Road dashboard in light mode"></a><br><strong>Light mode</strong><br>Switch themes in the top bar.</td>
+    <td width="50%" valign="top"><a href="docs/screenshots/dashboard-editor.png"><img src="docs/screenshots/dashboard-editor.png" alt="Dashboard editor with widget handles and a snapping grid"></a><br><strong>Customize</strong><br>Move, resize and remove widgets in place.</td>
+  </tr>
+  <tr>
+    <td valign="top"><a href="docs/screenshots/game-library.png"><img src="docs/screenshots/game-library.png" alt="Game Library showing sample games and the selected hack"></a><br><strong>Game Library</strong><br>Find a game, inspect its details and launch it.</td>
+    <td valign="top"><a href="docs/screenshots/game-modes.png"><img src="docs/screenshots/game-modes.png" alt="Game modes with illustrated launch buttons"></a><br><strong>Game Modes</strong><br>Pick a challenge for the next session.</td>
+  </tr>
+  <tr>
+    <td valign="top"><a href="docs/screenshots/my-tracker.png"><img src="docs/screenshots/my-tracker.png" alt="My Tracker showing sample progress and ratings"></a><br><strong>My Tracker</strong><br>Search and update tracked games.</td>
+    <td valign="top"><a href="docs/screenshots/stats-overview.png"><img src="docs/screenshots/stats-overview.png" alt="Overview of tracked games and completion statistics"></a><br><strong>Overview</strong><br>Review progress across games.</td>
+  </tr>
+  <tr>
+    <td valign="top"><a href="docs/screenshots/settings.png"><img src="docs/screenshots/settings.png" alt="Settings for the selected platform and launch behavior"></a><br><strong>Settings</strong><br>Choose a platform and configure integrations.</td>
+    <td valign="top"><a href="docs/screenshots/smw-central-catalog.png"><img src="docs/screenshots/smw-central-catalog.png" alt="SMW Central hub with its illustrated banner"></a><br><strong>SMW Central</strong><br>Open the catalog and community tools.</td>
+  </tr>
+</table>
+
+[Language selection](docs/screenshots/language.png) · [RetroAchievements with sample data](docs/screenshots/retroachievements.png)
+
+<details>
+<summary>Earlier releases</summary>
 
 ## What’s new in v2.4.0
 
@@ -62,7 +100,7 @@ See the [Windows release notes](release/DESKTOP_RELEASE_NOTES_2.4.0.md) for down
 
 - Buttons and panels adapt to the window size. Long forms scroll, and the
   ROM Builder keeps its import actions accessible on smaller displays.
-- **Music Identifier & Radio → Game Music & Twitch** identifies music in
+- **Settings → Music → Game Music & Twitch** identifies music in
   supported games. You can let the tracker listen for unknown songs and
   remember strong matches for that game.
 - Optional Twitch sharing shows viewers your game, level, room and song.
@@ -340,91 +378,7 @@ macOS build has not been tested.
 - **About** includes a translated **Join Discord** button for help and
   contact: <https://discord.gg/fHkTRgqjcr>
 
-## Screenshots
-
-### Main dashboard
-
-<p align="center">
-  <img src="docs/screenshots/main-dashboard.png" alt="SMW Stream Tracker v2.2.0 Stream Desk dashboard with live-session controls, timeline, counters, and playlist">
-</p>
-
-The current Stream Desk dashboard keeps the active hack, session timeline,
-death and exit counters, finish controls, and upcoming playlist together in one
-responsive view.
-
-### Settings
-
-<p align="center">
-  <img src="docs/screenshots/settings.png" alt="Current SMW Stream Tracker Settings page with colored navigation and MiSTer platform controls">
-</p>
-
-Settings groups platform, file, storage, Streamer.bot, OBS, timer, help, and
-update controls into one labeled menu with dedicated color symbols.
-
-### RetroAchievements
-
-<p align="center">
-  <img src="docs/screenshots/retroachievements.png" alt="Expanded RetroAchievements list for the selected Game Library title with badges, requirements, points, and lock status">
-</p>
-
-Select the RetroAchievements card in Game Library to expand every badge,
-requirement, point value, and locked or unlocked state for that game.
-
-<table>
-  <tr>
-    <td width="50%" valign="top">
-      <img src="docs/screenshots/my-tracker.png" alt="My Tracker searchable progress table"><br>
-      <strong>My Tracker</strong><br>
-      Search, filter, sort, rate, launch, and manage every tracked hack, including editable total-death history.
-    </td>
-    <td width="50%" valign="top">
-      <img src="docs/screenshots/stats-overview.png" alt="Tracker statistics, difficulty progress, and recent activity"><br>
-      <strong>Overview</strong><br>
-      Review completion, playtime, ratings, difficulty progress, and recent activity.
-    </td>
-  </tr>
-</table>
-
-### Game library
-
-<p align="center">
-  <img src="docs/screenshots/game-library.png" alt="Responsive Game Library with advanced filters, difficulty pills, RetroAchievements trophies, and hack details">
-</p>
-
-Search and filter ready-to-play ROMs, launch a selected hack, open its details
-and screenshots, import a save file, or download and patch anything missing.
-Gold trophies identify RetroAchievements-supported releases.
-
-### SMW Central hub
-
-<p align="center">
-  <img src="docs/screenshots/smw-central-catalog.png" alt="SMW Central hub with updates, radio, login, and website actions">
-</p>
-
-Open SMW Central updates and radio, sign in through SMW Central, or visit the
-site directly without leaving the Stream Desk navigation.
-
-<table>
-  <tr>
-    <td width="50%" valign="top">
-      <img src="docs/screenshots/livesplit-setup.jpg" alt="Current Stream Desk Game and Level LiveSplit setup guide"><br>
-      <strong>Two LiveSplit timers</strong><br>
-      Download and configure separate game and level timers with the correct ports and automatic TCP server startup.
-    </td>
-    <td width="50%" valign="top">
-      <img src="docs/screenshots/obs-text-setup.jpg" alt="Current Stream Desk OBS text-file setup and reusable source paths"><br>
-      <strong>OBS text files</strong><br>
-      Copy the live text-file paths or replace an existing OBS or Streamlabs text source so it updates automatically.
-    </td>
-  </tr>
-  <tr>
-    <td colspan="2" valign="top">
-      <img src="docs/screenshots/about-discord.jpg" alt="Current Stream Desk About page with community and support buttons"><br>
-      <strong>Help and contact</strong><br>
-      Open the Discord community directly from the translated About page.
-    </td>
-  </tr>
-</table>
+</details>
 
 ## Plain-text guides in other languages
 

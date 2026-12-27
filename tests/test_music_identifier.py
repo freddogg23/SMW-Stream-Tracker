@@ -268,23 +268,24 @@ class MusicIdentifierTests(unittest.TestCase):
     def setUpClass(cls):
         cls.tracker = load_tracker_module()
 
-    def test_music_identifier_is_directly_above_settings(self):
+    def test_music_identifier_shortcut_opens_settings_music(self):
         sections = [
             section
             for section, _icon, _label
             in self.tracker.STREAM_DESK_NAVIGATION_ITEMS
         ]
-        settings_index = sections.index("settings")
-        self.assertEqual(sections[settings_index - 1], "music_identifier")
-        music_item = self.tracker.STREAM_DESK_NAVIGATION_ITEMS[
-            settings_index - 1
-        ]
-        self.assertEqual(music_item[1], "music_note")
-        self.assertEqual(music_item[2], "Music Identifier & Radio")
+        self.assertNotIn("music_identifier", sections)
+        self.assertIn("settings", sections)
+        app = self.tracker.TrackerApp.__new__(self.tracker.TrackerApp)
+        for key in ("settings", "music", "music_identifier"):
+            self.assertEqual(app._navigation_section_for_page(key), "settings")
+        with patch.object(app, "_open_settings_dialog") as open_settings:
+            app._open_music_identifier_page()
+            open_settings.assert_called_once_with("Music")
 
     def test_radio_and_found_song_player_are_on_the_music_page(self):
         page_source = inspect.getsource(
-            self.tracker.TrackerApp._open_music_identifier_page
+            self.tracker.TrackerApp._build_music_identifier_panel
         )
         player_source = inspect.getsource(
             self.tracker.TrackerApp._play_music_identifier_match
@@ -292,7 +293,7 @@ class MusicIdentifierTests(unittest.TestCase):
         state_source = inspect.getsource(
             self.tracker.TrackerApp._set_music_identifier_running_ui
         )
-        self.assertIn('"Music Identifier & Radio"', page_source)
+        self.assertEqual(self.tracker.MENU_SCENES["music_identifier"][1], "Music Identifier & Radio")
         self.assertIn('text="Play SMW Central Radio"', page_source)
         self.assertIn("command=self._open_smwcentral_radio", page_source)
         self.assertIn('text="Play Found Song"', page_source)
@@ -309,7 +310,7 @@ class MusicIdentifierTests(unittest.TestCase):
 
     def test_community_results_are_opt_in_and_identification_is_cloud_only(self):
         page_source = inspect.getsource(
-            self.tracker.TrackerApp._open_music_identifier_page
+            self.tracker.TrackerApp._build_music_identifier_panel
         )
         identify_source = inspect.getsource(
             self.tracker.TrackerApp._start_music_identifier

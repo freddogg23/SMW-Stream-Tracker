@@ -101,13 +101,14 @@ class StreamDeskConsistencyTests(unittest.TestCase):
     def test_global_menu_and_scrollbar_defaults_use_shared_palette(self):
         source = self.methods["_build_ui"]
         self.assertIn('option_add("*Menu.background"', source)
-        self.assertIn('"#FFD43B"', source)
-        self.assertIn('"#FFE66D"', source)
+        self.assertIn("star_theme.install(self.root, STREAM_DESK", source)
+        self.assertIn('self._thumb_color = STREAM_DESK["scroll"]', self.source)
+        self.assertIn('self._active_thumb_color = STREAM_DESK["purple"]', self.source)
 
     def test_every_checkbox_uses_the_large_mario_checkbox(self):
         self.assertIn("class MarioCheckbutton(tk.Checkbutton):", self.source)
         self.assertIn("BASE_INDICATOR_SIZE = 24", self.source)
-        self.assertIn('CHECKED_FILL = "#2FAF73"', self.source)
+        self.assertIn('CHECKED_FILL = "#6950B3"', self.source)
         app_body = self.source.split(
             "class MarioCheckbutton(tk.Checkbutton):",
             1,
@@ -115,12 +116,12 @@ class StreamDeskConsistencyTests(unittest.TestCase):
         self.assertNotIn("tk.Checkbutton(", app_body)
         self.assertGreaterEqual(app_body.count("MarioCheckbutton("), 10)
 
-    def test_tracker_add_remove_controls_use_green_and_soft_red(self):
+    def test_tracker_add_remove_controls_use_themed_primary_and_destructive_actions(self):
         source = self.methods["open_my_tracker"]
-        self.assertIn('STREAM_DESK["green"]', source)
-        self.assertIn('STREAM_DESK["green_dark"]', source)
-        self.assertIn('"#D86B72"', source)
-        self.assertIn('"#BE5961"', source)
+        self.assertIn('self._add_tracker_record, primary=True', source)
+        self.assertIn('self._remove_tracker_record, destructive=True', source)
+        self.assertIn('bg=STREAM_DESK["alert"]', source)
+        self.assertIn('active_bg=STREAM_DESK["alert_hover"]', source)
 
     def test_message_dialog_reserves_button_footer_before_expanding_card(self):
         source = self.methods["_show_stream_desk_message_dialog"]
@@ -156,14 +157,40 @@ class StreamDeskConsistencyTests(unittest.TestCase):
         self.assertIn("row_y + (row_height / 2)", source)
         self.assertIn('anchor="center"', source)
 
-    def test_installer_and_updater_share_dark_banner_theme(self):
+    def test_installer_and_updater_share_star_road_theme(self):
+        theme = INSTALLER_PATH.with_name("StarRoadTheme.iss").read_text(encoding="utf-8")
+        for dark, light in (
+            ("#100F20", "#F2F0FB"), ("#1B192E", "#FFFFFF"), ("#FBFAFF", "#211C39"),
+            ("#C4BFDC", "#5F577A"), ("#71EDD0", "#08695F"), ("#D3BDFF", "#6337A7"),
+        ):
+            self.assertIn(f"RoadColor('{dark}', '{light}')", theme)
+        self.assertIn("RoadLight := not IsDarkInstallMode", theme)
+        self.assertIn('"ui_theme":"light"', theme)
+        self.assertNotIn("SaveStringToFile", theme)
+        self.assertIn("if RoadLight then BannerFile", theme)
         for path in (INSTALLER_PATH, UPDATER_PATH):
             source = path.read_text(encoding="utf-8")
-            self.assertIn("WizardStyle=modern dark", source)
-            self.assertIn("WizardBackColor=#0D1216", source)
-            self.assertIn("smw_installer_banner.png", source)
-            self.assertIn("#F2F6F8", source)
-            self.assertIn("#9AA7B0", source)
+            self.assertIn("WizardStyle=modern dynamic", source)
+            self.assertIn("WizardBackColor=#F2F0FB", source)
+            self.assertIn("WizardBackColorDynamicDark=#100F20", source)
+            self.assertIn("SetupIconFile=star_road.ico", source)
+            self.assertIn("star_road_banner.png", source)
+            self.assertIn("star_road_banner_light.png", source)
+            self.assertIn('#include "StarRoadTheme.iss"', source)
+            self.assertIn("ConfigureStarRoad(", source)
+
+    def test_updater_checkpoints_follow_verified_update_state(self):
+        updater = UPDATER_PATH.read_text(encoding="utf-8")
+        preparation = updater.split("function PrepareToInstall(", 1)[1]
+        self.assertLess(preparation.index("RoadStep(1, False)"), preparation.index("CopyFile("))
+        self.assertIn("if Result <> '' then RoadStep(1, True);", preparation)
+        self.assertIn("if CurPageID = wpInstalling then RoadStep(2, False)", updater)
+        postinstall = updater.split("procedure CurStepChanged(", 1)[1]
+        self.assertLess(postinstall.index("RoadStep(3, False)"), postinstall.index("--startup-check"))
+        self.assertIn("RoadStep(3, True)", postinstall)
+        finished = updater.split("if CurPageID = wpFinished then", 1)[1]
+        failure = finished.split("if not UpdatedAppStartupCheckPassed then", 1)[1]
+        self.assertLess(failure.index("Exit;"), failure.index("RoadStep(4, False)"))
 
 
 if __name__ == "__main__":

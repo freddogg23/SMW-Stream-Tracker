@@ -1,0 +1,733 @@
+{
+  "schema": 1,
+  "key": "SMW-fixed-bank-v1",
+  "tracks": [
+    [
+      "Super Mario All-Stars - Game Select",
+      [
+        "22c159a7ac1cf3a8307162ea13f8c4223f90722476ad17b386bf8c22437a3853",
+        "39123327ff68416b5753990888aa856baa41a0317af18a458b87e123ecf4f512",
+        "82363a31ecb63967fbcbf2679913f8737e7d283b3b24e18ccb0154aed51208e2",
+        "93eef661da043983749a3bb91de863afdfe06c72f07f33f11a3bfcad4fc25bbe"
+      ]
+    ],
+    [
+      "Super Mario All-Stars - Invincibility",
+      [
+        "06948d556f67504fe48b222fe98e16a1a6b682a7fef259b38ec93bcd10f92164",
+        "33651dfb8f766594f43d338cdc5339da1c562b3d2841c9ee40c1481db43586ab",
+        "33a095debb44a9fa4d6bc856d55a67ec1bd61efeec61eff0da6ee829ba542a08",
+        "3ba8e4ef24b57ec1f4751d8d7ac03653c3e71c60ad87957ad530e978731f64ac",
+        "6e976801c472a8cfaa4a683fd8f5b0457bb308fcc19d05b0fd29f206e7978eaf",
+        "8faf035faa39b37d0a7b40925fa3a7b6ecc6c34f313a1a3cd07e7a1df56fb9c2",
+        "a90f96cc3045a647c7576839b69584d1002c4b09d7692e72d212feae0e4322a4",
+        "db0f6bb20743aa7c76251fd1f249fcb79f0a0699d8675cf5ce928e778d6745a3"
+      ]
+    ],
+    [
+      "Super Mario All-Stars - Title Screen",
+      [
+        "ab75076c7b06a291da974011634a35560e4fb1011990e100ce87e49712d478e2"
+      ]
+    ],
+    [
+      "Super Mario All-Stars - Underground",
+      [
+        "4b7f6f72a15e5f7ee5c43e00002fcc4b36a447b6882c321fec4497b9ea65f50f",
+        "4d9ea5543c13adb3857f7e3df2e9a1915f0f8465089bb9c33a7da5bd88d4ac4c",
+        "6ad81c7159afba784115d535cad7af64fea22d76ba503d998d5d689f2dc20a55"
+      ]
+    ],
+    [
+      "Super Mario Bros. - Bonus Room",
+      [
+        "109411bfbf221be274dc8b19c5e3735f4acfe72b4d3c821ced8b7940e110ddd2",
+        "49633347fbdfffa9e8f9c2e683ab6efffc63526ebe41a4a056e1357400fec483",
+        "859806fcf743e62b2ba429a52212726e68ae14bb0e40e04c005447c48215f867",
+        "95d3a51494337e7b986a66df2898e8ac256182cbee4c362de42c08195eb3fe79",
+        "a4a87d5b26a9cc6acdc58e9548086ec7545f032513654a4ac12fbf04649def5a"
+      ]
+    ],
+    [
+      "Super Mario Bros. - Boss Clear",
+      [
+        "5efd06223b387fc76b00b598ed98750f04c67bf748783f7a59cb4ee753107a7d",
+        "97d380633b95ebac3e9aa53e11c3ffae9863850ef58a9c3953fb6fd5a3a77183",
+        "d98314078b38f2e2f3321280fdba1f1db114ef13633dc6d376a5a7b3e09bc471"
+      ]
+    ],
+    [
+      "Super Mario Bros. - Boss Clear (Variation)",
+      [
+        "171de9263ef7aa8b06ffc565c451eea1f9c3832f446d85d10867e2dee1cd0716"
+      ]
+    ],
+    [
+      "Super Mario Bros. - Bowser Battle",
+      [
+        "0b713f1905b7bf52a41ba4c1cdff981cee2928845a1ab045c7b65fd9942a9ba3",
+        "4a438c70093fc1abdbe0a0bd236334c871059ca6b99cb4ced5af0a482d1ae0b0",
+        "4f9e7a034bc589937662debbd3ebbbc55a18ac36afaaf08f0e39e6f6b7ca6b20",
+        "90524ad1d30d3c686cc03999d0156b34badd09fa96094d776397723af3662cfb",
+        "a6732e7d29bfced1a2186dd65fd9dacc3e79dc39da183c4328f059790097eee3",
+        "bc904da4d47eea613ea0c22a9429365caa722b26423c0eb221a5ed0c66d78dd5"
+      ]
+    ],
+    [
+      "Super Mario Bros. - Castle",
+      [
+        "1efe78f8ebb3a4bda86befc1a55c3aa741bcd63e6c0d2584699f27a549394e90",
+        "2701b74a87e35299c44b20ab3c08e8aa7f6a341ec394b043262e5cdf33c0ac2f",
+        "3e9454f610170f372fb95d6c7604e7d17b42b9db614637cadb9081943ccc1ee3",
+        "53bb46e39bd7daf7175b11ff4073a597e22a3822798309a2f395144df4d88d14",
+        "5cb85e468d3d01af4ae883f91c7e3c3c8628e6ec5ed1e5c2bacb828f22e6a064",
+        "5da989b68836ce933fbe63dca2aa32ad5766d727fc01bfb60b2ee63bc99753d8",
+        "ff9a9beedf0c35d85f378d56436e4d5cbcaa4201ffde0c68bbfac44627d9e543"
+      ]
+    ],
+    [
+      "Super Mario Bros. - Death",
+      [
+        "027eda2b5add91acdf4e4dcbacb68a87ade089f2dff5a33ad96b114e86e3fb72",
+        "b6103de883b4b0374bf1ca9a15b32db20a169dbb10ed84fe42e2db22eda89258",
+        "c1ba52c804f52178ddc056249bfdedaed5362774ef346f032d81cfcf0b54b480"
+      ]
+    ],
+    [
+      "Super Mario Bros. - Enter Pipe",
+      [
+        "3337eace6efc275a78403b2b903f4711053d06d140a810f2590c3fd0e7ce0ff1",
+        "5c82fa76f1af1f8d3f446a786761bb15e0fcaeeb6db3bd4a5833fb26016b7ffc"
+      ]
+    ],
+    [
+      "Super Mario Bros. - Final Bowser Battle",
+      [
+        "156637cc983f3eff1dda064f3a03dc0ac268406115fe3bc93c823c6cbf540873",
+        "509e94950861fa238d7392f1a18207aecdc1233ca52fa4554af9c4be53278d78",
+        "76995d7a567fda0d72b712304a90315d237457ef038e61057241639142fa33ac",
+        "997acc5db3dc0ec6dada73d90832a5a10f85e03c2981c5602bf40ab0232c9762",
+        "c142cfe7933ee62c5977a5f84aa379982608e1fb107afdc3258106fe991fa4b7",
+        "c8faaab8689e32f191f694b32d11ac743e4c22c84bb81f0bdc5632b99b6aca0f",
+        "cb819f5a5b8f25e3ef7f1d25edcb13517d029b2fafff629f0fc91f4b357f931f"
+      ]
+    ],
+    [
+      "Super Mario Bros. - Game Over",
+      [
+        "198149577dd9458b9e5bb1f5ecbffde9df3aab018efff20fefd8a4bd39c60a4f",
+        "22c8b80b6b01a9b1d4a69fccd420b5b0601197716148c70e93a0292b27d1953f",
+        "89d58815a78573819c18a1ef2a476a32cf996d7655d8acc900c10b71f38c01e0",
+        "d6ac8b552c5aefe83cf370a3578acba529f27d3933b4a7a23f831ff64a5cd299"
+      ]
+    ],
+    [
+      "Super Mario Bros. - Level Clear",
+      [
+        "087ead00bce4e3515b3272a6dfc14c49e77b869fc321602a2692588809826645",
+        "09831ee4a3b3e7ff0e3be3260a3cce7180dc07d11333cc85b3aed868fa2fc23f",
+        "1e1c6ef221d76486f755a177c907adf5fc1b87b0d582a20d9a304654cb4ab055",
+        "207593d6d3eaa4dccd977c331985332aaa48c03f3c060c17b8f770adaf0442df",
+        "7ba97a67782447e9b6bfbea62b5c3786078ce8fb782668624d3c4065f4a58a2b",
+        "89ddd55677c9b9b3b6693190f0a733d575ed56a1cd9e38609d9dd79a1b062950",
+        "f0212485d87b60acf53ad48e059ecc15fbf6914e989c22a505b1368ac98004a9"
+      ]
+    ],
+    [
+      "Super Mario Bros. - Overworld",
+      [
+        "226c080d9e38405c037be3389a5b9c7a3edd649996e8d00f058ed2453a92e11d",
+        "3ac6c54f39320042402b29bd4fdfbb32c2cc4411c4c247fe4e9262b7ef76692b",
+        "453a981e3dc5424114a44db179c1da18f541c4d5ef7d7730ed91b4d5fb487a0b",
+        "b26b9ed46bfd2365fd03ee1ced2f25f023496a0659d6468814b9992b92f67372",
+        "c33de67ab5fd477150cdeb9550f98f9807594cf99488d90c10fe467b38d9d7a5",
+        "d071498d12ffd4d68e14e41ab9a28e0e2d66f5e3eca0ec79468866b99e2e3e38",
+        "e541419239c6f09b83e78aed0a2dd31efeeaf5ed539f35f6c2900bc4c2696d61",
+        "f87015551f40565370f1e454c73545168aca6143acc5fc1f7e5de28ec1936890"
+      ]
+    ],
+    [
+      "Super Mario Bros. - Peach Rescued",
+      [
+        "0f1ca9945510be55bd3ea84853982c5a9a3eb48776108d96b64c5791acb97a16",
+        "dc2d1b500753bfa68b86301531a4c8689db4a6f4a5423ea2ea4b3d2cfc8294be"
+      ]
+    ],
+    [
+      "Super Mario Bros. - Title Screen",
+      [
+        "62986f2186485b1e7ce40c92152f8914f12ecb9ba7fcabd1bae1f34434ca31d8",
+        "6f749880a5e708fe629a72d946d035f9f480608e6e8b2d1b39102899e2f7ff5e",
+        "e0ff681f100b69aeb75606e27a5286498171de1550f07f54a95fa5084cedc733"
+      ]
+    ],
+    [
+      "Super Mario Bros. - Underground",
+      [
+        "5a1ed8ec8a1fdbf4a69315ae7d86a910823c917b467115fb38fbfdf65408852f",
+        "f687b3be1e68dc6b83b97b358a7b04367106cac5900ac437803cb2153d6b95cf"
+      ]
+    ],
+    [
+      "Super Mario Bros. - Underwater",
+      [
+        "6c299704449fbb61f65340fb68457bf3abe4af3e14ce86367c1fff22a056a03d",
+        "8aca8ea2b2ba40b55ca73bb05b2db5aac1941a59d5c2459b74e00861a035667a",
+        "9ca5f6b920be6270fe5a9d28675b10557f159ec375e47e94479761aaeaf35389",
+        "9db349a11243fdc9909748fc8eb14cfbbb1942731be2c20acec75a673d6edb68",
+        "aa1c513a47568f3098d3580a206c84c0bd7f053905d86f60dee7294cfdfaaded",
+        "b29fa09cc3bf589e4b3a4b756cfd9886c73688a0ca2cae6239ae2a3c14d08bb1",
+        "c2a17f2f4d1c85a356299e69ca312aced4c7afdac1aa5b7d5fab18110ef2ae13",
+        "d18701bccd7471ce659fd544857208158033fd146600f5802a6fd80ed8c18d3d"
+      ]
+    ],
+    [
+      "Super Mario Bros. 2 - Character Select",
+      [
+        "7ee494291c28446177ccc7c6849e9ed4f0d82ded30bf2dc141deed0101ff382b",
+        "e376f8d9f56452991286d4529f2645347b8daa1af93073ca76aa136c66e9a00c"
+      ]
+    ],
+    [
+      "Super Mario Bros. 2 - Danger",
+      [
+        "0d79312bebdfd099e3a7a8c7c64017916e39a67e8869de9d78f0c43cfd26af95",
+        "3a662b185310083248a0b771ba0025d58d7056a2eac4e6c908402b257e841fe1",
+        "61c125e757bd3376798d4b756e1e1bb0274f6660d0ac7d0b69f29d99443408f4",
+        "7c7570fe620a0437aaa9c03997db613c0a6a6070ec5c0cb06e717251bdda6f8d",
+        "83ecfadc77ae6a9596157d8a37626868a9277cde439a13d77404efd1cec80a6a",
+        "a9519644dc7233bafde0a4428d530c1bf980599ccc38516b306a278395b5eb0f",
+        "c6a60fcda6006aa1bbb8755e3cb3ce32683a8301483382585ec6742a28b1c238",
+        "f49d11d7c802649e8ab2b946aabd7c28dfa5853aaa31b96f6dd255e086fa1f62"
+      ]
+    ],
+    [
+      "Super Mario Bros. 2 - Death",
+      [
+        "057d7f5a4522919d9afc4407f35c8226c604be1f5cfe9584510d45a813f1be73",
+        "70ddfa6ea9fde5e8d65e0880c0f07a1f5b9fdea9a10bc11c7008bb2ab1725103",
+        "d7f0f60cef5d7097e2ed7442c60c2e36eb40aaa7ecaaf43eeebb3b1837a286c6",
+        "e2edfe5b395416a7ee4f269e85089c35ef1dbe8bac12d71c92af0b885108749a"
+      ]
+    ],
+    [
+      "Super Mario Bros. 2 - Ending",
+      [
+        "1ac47119664bdb8230873f3894357e391676061eda02c6ebef5b4b1f55c10e3e",
+        "395050f1838135f92ad27669c709b072b82ef128b26d01ffd16fd9ff18a2f187"
+      ]
+    ],
+    [
+      "Super Mario Bros. 2 - Fanfare",
+      [
+        "161eba7dffb82839a9afbc77ff7ebf91098b1d2e332ee5568c1dbef2fa7a7fb6",
+        "ed4ecdb00528c7df16fcbc82c66344ab9532b4763ab8cec1b8758a43c173225e"
+      ]
+    ],
+    [
+      "Super Mario Bros. 2 - Game Over",
+      [
+        "2361394e8efc9c6ce883bbd488947509bc1f42fd55cd3cae1486848a7adfd567",
+        "ccecda3ae9768195620e98c2502c890fcb0443c7db1a63da9758005645834ac3",
+        "d03a4c0c1dc77a0654015cb0527269d5d478ae4f37c790d1b66c68d73b9cbccb"
+      ]
+    ],
+    [
+      "Super Mario Bros. 2 - Overworld",
+      [
+        "02683c6a3a1b8dd4438af89965294625c906f93f7b5a4f5a9d07cc9c90372442",
+        "0c12ec187074440b7c88f860fe3a6f12b242b40e50b93fa494510c57c0bf522d",
+        "1cbfb3dbfced41d678f7e46558e5992b98b05b8241a12c4119daff66315e85f4",
+        "3889c21fbf16099f229139c3e174c18c39b00249ea675cc771cf8059dcdec2fe",
+        "7e874bddaeacf6b4c21a49df230ae9cabe3b6778abe806f047adda7c61259d3a"
+      ]
+    ],
+    [
+      "Super Mario Bros. 2 - Slot Machine Win",
+      [
+        "22be91f25414f65886f3c9d4ebe5711ceddd4f0506c58fd0348d516304acab01",
+        "88b1e7d7eb01fffd66ed57876eed127998528f178f433c02540556e4732a8ee4",
+        "c403ebf37a19e4131887dc66cbafc1f33f4fcb7c385cf0c19f20356e4728cce4"
+      ]
+    ],
+    [
+      "Super Mario Bros. 2 - Subspace",
+      [
+        "ada63dd294c930c299bf2ecfc37f0e2bf56d55a6986e02b565634e54ceccff20",
+        "aec08d3b1c0d957c36eee73ddb84d0f7f6a5c5fe4812b91100283d5884edf676"
+      ]
+    ],
+    [
+      "Super Mario Bros. 2 - Title Screen",
+      [
+        "59e17ff6b482c36d2949961327a6953d5aaa1a6fd6aa11a1abe00babdde55a93",
+        "6389563e0b80bcb4c8ed4d7febfe7755fd0f8d4175e2065da98c91f3afd32495"
+      ]
+    ],
+    [
+      "Super Mario Bros. 2 - Underground",
+      [
+        "1373835484bb334255dac2f963a3749061313244e706f3d7d4558d92bf999975",
+        "2f7a1632ed721dbd2bdad968eadfd421ae5cb01cccb96a94994dc1057af11643",
+        "40213770dee473dad8f3c69d0a83d45159cd33e864c3c9f4fd5d13676df7138a",
+        "830242018071b5e884295a47a63594c24a06a38348184676c7f9ba4041cf0160",
+        "b60c7ff028029fac7ad5b8bd32ee5fb27ccb7e1f1a7e81fa0caff245f7b0b706",
+        "d69453a701f6dffe84095047991ba4217a32c12b69fad20ba95af01f41cb9d52",
+        "f9d63dd543ebb851ce3d1f9fdd8ceca511fd18112c091711523abf1e4cf68466"
+      ]
+    ],
+    [
+      "Super Mario Bros. 2 - Unused Fanfare",
+      [
+        "02d56d08ad90e7a935910e7ae72199aba61847a50a38c3030810290b0fb94fae",
+        "4ddb7956dc06873d18658dced2f8463a2d5b82639f52feb4f6abd282fbb8128b"
+      ]
+    ],
+    [
+      "Super Mario Bros. 2 - Warp Zone",
+      [
+        "52731af0a76f95f9d4f5395e12ac67be82015ba1bd942836176bdb5f54ccdd34",
+        "b5532e0396311ef64608fbe5cb7d010c98b20256c0dd1dbf91bbb11cbcfec7f5"
+      ]
+    ],
+    [
+      "Super Mario Bros. 2 - Wart Battle",
+      [
+        "67b73f303692ac194750f7d49dfee65b8919795285a1c312165089fc823c2540",
+        "9309665bf6eeaff9955a36cb332b7e899e05c022cabca90780da3f319fe82e33",
+        "b59a1eb10ad91b293d22b72257f03c6b3f7a9d52666bd504166fef3892c11f8f",
+        "d996cab3512eacf05107c79cf53170f351198bb115546bfbdc2d85573c3c8357",
+        "f9a6586977b362965e42a60b29ccdf5a16fcea3131aae464b1af9a8637da2895"
+      ]
+    ],
+    [
+      "Super Mario Bros. 2 - Wart Battle (Variation)",
+      [
+        "1962fe69e44deb5a472e65ec2fec29e31a6bd52b4a4ff43aa6443aaa3bc4f924",
+        "f1205ca958774ab1e6aeb1f8afbcd9f8ffb316b1f48c3cc61983755cf8f1d137"
+      ]
+    ],
+    [
+      "Super Mario Bros. 2 - World Clear",
+      [
+        "3727d4b39c9c8c7ae9c4b83e3c7a377cb5fb5c501f202a9e3376e38c851022b4",
+        "4538107155341a7bff0ac01b376477fd2012413d0e0417018017523d1e6396c8",
+        "960db26a9ae92e2b4234cf23fa9e0f39f197c5d335deca946175dc74af7509f6"
+      ]
+    ],
+    [
+      "Super Mario Bros. 3 - Airship",
+      [
+        "07411244dcb1333d10a2ec31a5989b4029dda11fd15a9e89664f1591d6c21e07",
+        "07de8425bcac688f6d2270597a9591bd835e955108d6c0df7ce6bbbc4cc5c949",
+        "212abaccaa600b7f719f40db654aab60c7910f63e3b43e1ea6a12b5bd237237b",
+        "2a54b37ebb8a7119dd6186b4e8d479e57157b3661f0465f556e3d92d99a39230",
+        "2e6fc4af7a345d3955d2180ff115573f1b2f79919646f1752f549910bf1d4016",
+        "9dd70a6c79a80002d3e1616a771d9825dc002ae5fa0a04f59812cab2cdde956d",
+        "cfa279118769e5ca655b723452f127f38f10eed00c835251347439bd1d40db8e"
+      ]
+    ],
+    [
+      "Super Mario Bros. 3 - Athletic",
+      [
+        "28ce78f21e7337ce535c2c3ad734f10f4ac30caa2a75febe96dd074837ed1543",
+        "403bf224d084d1c6a05722e968f44684b04da64a8d3e2dccded704acdaa72911",
+        "79d505c50c16a4e580b9baa9bd22c5aa4814d0c24ba38598d45a56638414e5ec",
+        "b2ba2b6c9b2302ec6779ba97f1aa2ad8dd1d99def172e12f9b6ba39d9113dad9",
+        "c1d9368295e8229aecc7cabc2c392398e3b6470f7e0e872becb1e6754597cbe5",
+        "c667dfb2eac0fca9b3a6d0f25be57c7b59001bc383e2b0d209ef5092cc7ec93e",
+        "c7ac66c73b9b33029b756eb70ef39e2ed978e5dfc3f83d5bbd371070c89ee572"
+      ]
+    ],
+    [
+      "Super Mario Bros. 3 - Battle Mode",
+      [
+        "28772b8908340da0a361c9955b713552e683f00a118b4cad8ff78a458e6a7613",
+        "3b7799965175bba199442ca348c331822a433d183e9386948896f59c3a200461"
+      ]
+    ],
+    [
+      "Super Mario Bros. 3 - Boss Battle",
+      [
+        "285877c9806117046cd37da7b6ca1889ded4f4f8cd473da863505421616a2fbd",
+        "40757efe71e4d619cba4c4c72b3510de681b74c73da45655c9fd562f13ed4044",
+        "7e4336f0fdece769e74b12182372d1430b2ffcfc3532d6e4f3eae9da74736b83",
+        "9ec5736467817ae10450e4e65edd36526091a127572aa6409682f6fc3dfb371c",
+        "d5433dc552a556efcfb9c1ac68c45e4e6d826f61188e37fa355a2eea140a50ca",
+        "d5653b23da0c25b7f561f4eefd04359b44aca905e7f16571cc10e127bbe5d2e5",
+        "e47734113f6cf2626f1268427bf1aa9ff43bdd70093e429cf54c3a19b90b5ce1",
+        "ea0da81d5d97caf151f8842a590b8c2c5b28a9fb14bc15deba42e7d81031ff9a"
+      ]
+    ],
+    [
+      "Super Mario Bros. 3 - Boss Clear",
+      [
+        "0d3c8677f0ddc8322481e4ba736697196208097c6b540a6b8646ad6598853445",
+        "2dc72a68f9dfcefb82a908eed72deaf653e851da8d635403fb3451dd31f89ffe",
+        "31907215b63575794f4912df8519c36cc048f3e584758afa2bfe9458c70dfefb",
+        "795d41475e8320352c2e294f0ead3421c8698dd420fd1b8ef125c04d69771d02",
+        "b268d5ae3bfd942aadd44c45f40e43b8514051a85a7a718873bcb86333044830",
+        "ce0713c86e236ad6cf418f311ebfd1724e6341dd921a14c643fe1e11b48a92b8",
+        "e7896d494f62dbd19a08ddec392c1c26a36779b487e333a5e3f955084a685539"
+      ]
+    ],
+    [
+      "Super Mario Bros. 3 - Bowser Battle",
+      [
+        "305adea7e128c0dc0db77e9423634145841c24aa7647e63422422abad67e95dd",
+        "9d92ec747020d15db4bbf8656ea3d4d44ee8c21499388ffe3523e809f8919841",
+        "b1dc3815221ca4b30b1a6f752841683f17ed4471b05c05abc19efd978d99b8e5",
+        "b7fd0f3776f98c3f29d9fa8b98ccad4f0dd293bebf37262652b1c7e48083ca0e",
+        "c20c7398ed62df9c086b5298cde6bb739eb93aab7786f5286b0139c79816f99c",
+        "f16dd80ecc3e7fa0281f14f7cd8d7f70b5ccf43174d853dea394395156856daa",
+        "fb0e932192e4d5bad45c5a80c505b36ca02335060e9ac036d340de0aa85b445d"
+      ]
+    ],
+    [
+      "Super Mario Bros. 3 - Bowser Defeated",
+      [
+        "047ce5a4243afd76b1846744d1f2b84beef2559753e89aa8fc05f7a363ed9ea2",
+        "19d571c3b629103928ad353f4552cb294c225733698f576323963306b748f896"
+      ]
+    ],
+    [
+      "Super Mario Bros. 3 - Bowser's Letter",
+      [
+        "01b07cbbb74e6f9f230268e626caf56d8ebd6b62c60652c7c85c3d28786212d1",
+        "36329c3bf6a15d6332eaa0fe80bdb470fbd5e781041382733aa528b853da3920"
+      ]
+    ],
+    [
+      "Super Mario Bros. 3 - Cloud Bonus Room",
+      [
+        "0b8f10522218694c23c763ca12388da56e995a7df37bdb687753879bf2923d89",
+        "10a964c430db404b49f8e469537ae8ea3cd95d1aebfc4c923c0ddfce3255ccaa",
+        "125e24af9dd7161a461dee7297bb7e58820bcc666682f2dfbe868c5bef39e8c4",
+        "32bdb8c5fcfe50735c35594e72c7b8d903f56eb1f084814d902041b4d8121b98",
+        "3ad0e7a4240996bb4e3f1f8207caa354ec2b92d38a13b4c85a4cb742a481eb47",
+        "3b8a86cc817895ab1057a5d7a425b100618839230736f21c42cd0e66b998a6e2",
+        "612f280fdc9a218c3ee5e1dbb021677e5ab1db80e3127393c15c21f361e8203f",
+        "6bd17e299aecd5a6fc1bc649c9540b6d8f7311ccacf09779558e5a21123d8da4",
+        "6f2a75716123b17c34f78de929f1135e9ec0b488dfaa1fe0831bcf104495336c",
+        "d679de055d5d2df41807922f843f87e2c6d215e0f718404f10c119b033310981",
+        "dbc6a788ce12e14ff54455d4ce408b1643ed8bafb61a84eea0290663a3d74ea3"
+      ]
+    ],
+    [
+      "Super Mario Bros. 3 - Death",
+      [
+        "0fda90679927ab69b60d4a358c67e5be40b508bc2b1dd35d6e4288fcf65f566b",
+        "126decc76bf4aea4070a029f731f56057faaee515f9dda2248d6f28db42438c6",
+        "3f7f5826e265dc268f1a0802ce93b6e0d270a463ee542aae695f7f6d1b9fc569",
+        "a91bd728fe11aac3ae2e86760f89203ea11f6b4f22e66249c28e5012b437f239",
+        "d5b9b47d7706e19b45128f58a84489e8e14aa5d819ed9a2072756ef7ea348044",
+        "d5dcda738a0875b4aa734780a7cf867ae86df91d9e712278be36a9c48fc2e29d"
+      ]
+    ],
+    [
+      "Super Mario Bros. 3 - Fortress",
+      [
+        "0710f006539c838cef8b463e5036a02f81ce8b332118fb4500952cc12222e598",
+        "1d076e9d760d63b02c77498b2fd110ff320aab205e343aaf73ae5c90d96b8491",
+        "67f6b25175d240abaef9827add5e9ff262805ae1e7fbde969f58317e27867859",
+        "b2a18d127b30c75d16598572d93903df4b22115b099a16ba308d7bee22c0a0b3",
+        "e27bac7e9483835b25e0e11ab9f4b44751c05af343588d8fd2634576512dd54d",
+        "e73ddc578cbfad2797c1526e0d06669870df82cbedd75f5fd1b965374abee222",
+        "f2052c2612f707822cdd02df6fa79db9b51557095caee749b89f0d71fbedded0"
+      ]
+    ],
+    [
+      "Super Mario Bros. 3 - Game Over",
+      [
+        "2b2392dcafabfaef8820dc2f0d5470735b22944f92bb552864c2a864daa9a001",
+        "47c6b76d1b85b7146ed46a7c93b82fe2dbd3c870661101775523099e33a2a6f7",
+        "a29791e75af560838885e562d63e53b26ca2234b4a4dafbb98f3fc69a24ea248",
+        "a4f416e998fd3b8835f3bd49e995691556df11b7ab5d987ca9a482d8fc936229",
+        "b8e9779eee10ce5d04f34612a8b4497b0e7cc836bfe204b250354ed4c0588f64",
+        "fb8981d783bb573b27f589ba60b3d5462950a103187f7652f1b1b73e2562f95c"
+      ]
+    ],
+    [
+      "Super Mario Bros. 3 - Hammer Bro Encounter",
+      [
+        "03e22faa5798d82acb4bbfe52a9194ee805918b0c8a9b3c77abaea2b3994643b",
+        "3b2549eae2c3f708718b2c8bc51e78897ec397e6462946bc2122c2a178008300",
+        "5996ac0c399d560fccd727a572f4893a6ab3d199b47053da97f9164efca3d867",
+        "88ad70ceb221a43ec62bf04004ddedcb275dbadc132e4176dda1c8d431ad99e5",
+        "8a6f074eecbbe5d80d8d8e14cd19ddd01ae0c2297611d79f76f5b0458a665cb1",
+        "9d42bcacdcadb6986246b4ce37312cd5c03f1367f1a08fdb9fa517321cb23f11",
+        "b234d42bbdc041f9d7a778266b64d1d2137b2a72f34eb8e4ed0da6d294fb8907"
+      ]
+    ],
+    [
+      "Super Mario Bros. 3 - Level Clear",
+      [
+        "2a6c490079513aaebe9c8bf6bdef3f361ab2de727b3f55dcd1c1644986b9b34a",
+        "3ad2f0e95903190130ebfe03f8bbbf1a240800affd139b599b4fa854e42ae375",
+        "629c1850f4554d129b712d85566b12487c08b29cdc2deba1aa25a5e798c50883",
+        "a7792201c5703f92c10972830f3c3d2ff4c52ee158e9592f679381393088d094",
+        "ac377baabb1f1a3b2b75595f9a1740ae0b1f7a61480d8cc03da02766a2efcd76",
+        "e9575124a63caf2d19b6951aebe8201ff4da9cfd5594d0833a110725df9eeb7d"
+      ]
+    ],
+    [
+      "Super Mario Bros. 3 - Minigame",
+      [
+        "49ef8f57472bc419880b8152d02c176fa70228be356e9579d2f2d1dec4807d5a",
+        "4c968a9dfddd2803642c5d3c4bd6ec69239e81cd2182387bb964339a37d1941a",
+        "c83da4c7a213b27b66b197e9ef5b62a005154bf85889941c717dfd75e417402d",
+        "d96790c5c462a980bcb03984686674c356b016e84c789b60f161be81696f4586"
+      ]
+    ],
+    [
+      "Super Mario Bros. 3 - Music Box",
+      [
+        "1d21aba18cd1e5015353ec8de2426503dfdbc9689a50a414647b66eb4390d657",
+        "5a52e1d3e4eddfc3af4e1b354b79b032c26ae49e34b607b4c6638865ece78b74",
+        "83690a05a77f7596f06f1a72f13f04198eb46cffb1e989bad7acd134e5ca825c",
+        "e28ab66273add41039b02d010e7f97c76317aea8f5cb99e11308e8de691e3643"
+      ]
+    ],
+    [
+      "Super Mario Bros. 3 - Overworld",
+      [
+        "07c9cbd30ac50ab1b7d67b1424b9cd3d8f6c3ff0e38d4e7fbc6e3906359f2ba7",
+        "0cfad79c1c0b0ac445194ae92aefa7065643b03e4b835b51a0e568f8e4d9280e",
+        "3ec8bda92ca42f93746a36aa84816f184712b7f74f643b8b527e1b6280829e5a",
+        "73d8bac52f9a10e05a48103fae10694ebf7fb7002eed98eea7fbdfe615afb106",
+        "827ab3870e8b6088da3f7ed4654bf2a0e3f94961cbb07e184b0d299af4bcdb41",
+        "f811ecfd7c95456fb0d8ed2f44918f5ae3a69a42d7608e544421192a119b6032"
+      ]
+    ],
+    [
+      "Super Mario Bros. 3 - Peach Rescued",
+      [
+        "4024d377b75d4a9e288c1d43d6b0089079ab90ad777d8ba608bd2667dc8204e1",
+        "5a6fef3149901b39dbc07e52e0abe829f0c9202844df5147dc25503d79868979",
+        "c2c378d03d278b758b18d8225350a11146f483ddd58a569b4c3fc947c731bc30"
+      ]
+    ],
+    [
+      "Super Mario Bros. 3 - Peach's Letter",
+      [
+        "a0dc92d80880807e13dd090b6cd491efad5545aff0e47bd6682b3897241a9f6d",
+        "e0b215ece6d45d34af83584f53cbea93a523da4cc688f3cf1f71a2d2a67708ea"
+      ]
+    ],
+    [
+      "Super Mario Bros. 3 - Throne Room",
+      [
+        "141174e35019c4234d3069521023717ba3544685925c8a07ce38ee4932c414b9",
+        "2c2ff5f62ad855ab2a6f6e6467b46f523ff9c68ebbc05d7bf475af42e57aed0a",
+        "35d6d1825b79b8e33f11d72d4b8ef8a062882ec40fd8d7764c6f97d3c16b54a2",
+        "758094e7c663f3588b3164a54fdfc8d3846537e3660403f874dcbcfab2be3080",
+        "bbf82e6ab29729220bd5b1abf35cc96a10f6bd221a0fda673c97fa52be596d02",
+        "d3d0697e70532bd0ceb9b0015dfcd6df8b4fb369087b30d7cbaed5a581c16f3d",
+        "ffba54acc02e2628461bbc975b6185b815c35e8d25ee433a2db92d1050bda5ae"
+      ]
+    ],
+    [
+      "Super Mario Bros. 3 - Title Screen",
+      [
+        "21cef042eea9137f87e1a462f2b9c32041345e429160e9c45df13f27d05391c8",
+        "24990b6a18ee702020ad81770963fb04e795ffb6a1263410664943c1c2538a84",
+        "d74843ba442ea048155b1915ef2772ba58df0099d37db24020357d69c15daf43",
+        "f2be337bd69286c05a6541b703587c104afe5b231149ee1799bd63bb6ec41f71",
+        "fb34d228b17f1a58c55d70015ea2d97f3474741c48eb2097a747f1092a063858"
+      ]
+    ],
+    [
+      "Super Mario Bros. 3 - Toad House",
+      [
+        "1beaedc2190cf3a4d078593ba6afc52482de415262e0cbb11ca1d569e7532b9a",
+        "366404b1f410697de3c50b5855e6b3f985e8a3921669a76de91d370aac7dea46",
+        "4ff0adadcc1fb47e9051c4f3cff1058324cc3cc0b378e2a28c0d18d8b0925d5f",
+        "55362c8ad155e183f37edc85c21eae94725c0a84429c011d3fabe6d5ddd23439",
+        "78cc22a1be05cd2e025f4a842c6c2ff91d6dedf308a1a9ee7604904b713bf54e",
+        "87294f2cf8a5c5fe14ce607b04a9e60a65284de53d43b1ae520d803beae4b1d9",
+        "a03325d2df6ccde85212692b23cfa6fa92466a1b36159ac52d266f1c67763ad7",
+        "d8f87053d6e2525080ba388ce28e3fc7ac8fa6e931a5b0501604f0a5ccb12bea",
+        "ed5869ac6004493483734c1a0e83527ac351d5f2c538c076191fe44f3cb6dfb1",
+        "f1cbf6abbe001e8c19869c0fb1e0e616bf2bc6446910ee1bddc658dbbeda78f4",
+        "fe6aac837ffcde91369da90239ddd1fe33420619e93daf39d268ad8ea1181952"
+      ]
+    ],
+    [
+      "Super Mario Bros. 3 - Underground",
+      [
+        "0ad943180648efc9f0e0090263580cd876a36ea7d4c6287d50281f99869b0b9d",
+        "1f710c7e6fefd5b46f3a75056da15b507b3f7823b94bde7ec151e9d815e5a9a5",
+        "260fa56cd9d4ef43e173606d8774c8ee2864dbe498c7dc8d85a11e69c58f3dec",
+        "3dfe1ff45eb44cad91416d538c19996731898fad421f0ef04575e510265c172c",
+        "6cfaf2016a0a8e7c0eebcf15c3ecf14c1c36e00d64cdb116086f5b1f915a267c",
+        "98124b56db20132eb0eddd1348fc8d4c2a0d4815f850f8303956800e0881df06",
+        "bf97f36b4e5864b6c4254c1d8867bf38e4cf3e9688ed430be1c6136ca4ebdfe1",
+        "f80f77c7efad359004f58b8733743100a6e2491f280332cf4620b9eb27bd1df8"
+      ]
+    ],
+    [
+      "Super Mario Bros. 3 - Underwater",
+      [
+        "0d08ca55a4e8ae3f3ca02cffd19b45f38dda0fd0332e2e1ae6fff0273767d50c",
+        "23044bc36163e6384780c7a0373274a6039ebed41b3102998f671e3a7a718e66",
+        "b1866948aa3c48bb537008baf39f89757bc093546b7487265494677941c7af96",
+        "d1ded5cc15d7c15c37d2e1e9bf6448c3080209538e8efecb656cab6183d8ac7e",
+        "e2f4e2d4e9a57a5aea780d423c02f55de3bc03018afa967501f2064ea820623e",
+        "e8e603d9e079529214c44faf2c5e5406e40bcedca580ee4e9883ba678045de05"
+      ]
+    ],
+    [
+      "Super Mario Bros. 3 - Victory",
+      [
+        "000463084ef4679e8324e3a540e46699c0b595e0371f0f721c889fd708001642",
+        "0a1b998549d04008fd3ed19bd94652f92ed7b342f4b6c41de105c0545b940483",
+        "36217069b4e229b3403d2068e089b2c0039df22e6bd3567d54a90f39b619f692",
+        "388b7493c95a7bb1d689fbfa6d184ed52bd037706ab111951a3a246f93ef7ff5",
+        "63f29f0fa6559a4873e31dd10d20bd22c5562a4d9d7ac8274ec8aea05d89188a",
+        "89b47168aa715df3ca41966e8e6215ff3f3b6ac83dd7b94db89384a22c825ff3",
+        "ec272aa7b643abf6ec7d105ba19af3afc8e5d051d752861853a9ac1466720d98",
+        "f8ba5964ec5ce69775f949117966dc378263efe54063095875da0850ff15e8fb"
+      ]
+    ],
+    [
+      "Super Mario Bros. 3 - Warp Whistle",
+      [
+        "0b92c56b4567110ff53da59aa39bd7f531908b72836d3a69f01fd1490147df26",
+        "57c4456e6779bc324b3eeb2f6cb5eba63c345ca90f54063ef02b31ac7bb810e5",
+        "5ab1a8fc7d3c225d9294bc33402bdd55ba3a027e9eda12294980602f797ee4cf",
+        "67fe54b46ac3638e67ea420fcedc08b398de1f9de0e4340aebbacb311509973d"
+      ]
+    ],
+    [
+      "Super Mario Bros. 3 - World 1 Map",
+      [
+        "aa62e1f395d8d87eafb6a9d712f66e4b2bc66cb603a8be027eff1f889eb78f47",
+        "c259b9ae4a93e2585a2634678424b6ccc32090909dcffe8f9283a578f8d510d2",
+        "ea79731c90e29bbaaac05e1033c7e7f4ce0cf73d9165ca1dd6a2b65b490c0122"
+      ]
+    ],
+    [
+      "Super Mario Bros. 3 - World 2 Map",
+      [
+        "56c80bc5e31e46727052a3e05471b2146290a0ddf7804434472b0b8d2a81fceb",
+        "d994cc9b49b339f9cd482340c30034fae37730c5f85f35ba77e5ef0d345e7f0d",
+        "dbfd931f297efc86c5677ad7f2d6c20a539e549af4881c35557d87d195adfb13",
+        "ed93887084c83e857c1b7ec6af737a1e8d5956a19270f0eba555ab0ec08b0cf3"
+      ]
+    ],
+    [
+      "Super Mario Bros. 3 - World 3 Map",
+      [
+        "30a8cf04b908843007773ac29c49ed42bdf57f7c87d08300197eb6849b37bac8",
+        "54fe8c93af473d96a73b03c33d05fd1a85bdaf12bbee29e70a6e76c8f5acefc9",
+        "935b5b304d0f9ba3b1bc4b36bf85d1689ba55d37b058c9b348a88748b8097778",
+        "cfd83814a443362c8cf00b99c2ae944286ffc5ee36702116ec09b686a2cdec74",
+        "f093d676f21188d7d90b88e72ed524b05362fac0662d0a095dce136fd712b1e4"
+      ]
+    ],
+    [
+      "Super Mario Bros. 3 - World 4 Map",
+      [
+        "05298c73ae750cc2fa4420776fd85b01bdcb30f2d0a41a4c1ff47fee271dcb8f",
+        "072bff3fea56a8e40ca22f17f3ecbcd2ab5d3521c80046bbd7bc92157b99c058",
+        "46150c97da6e17315de62af12fc6220d9776b2ce432c7fb869a99155b23007e7",
+        "6cd7c9b113377da15e702eba46dc04e4bff72b3a2158e8255e847de6e0f0ccc3"
+      ]
+    ],
+    [
+      "Super Mario Bros. 3 - World 5 Map",
+      [
+        "a87920f9c7c0b6783d4270f34db69270036bf82da5343966befb53c9b05034a2",
+        "a9c3a0df66d042f461be40ef564498ab215124922e05deed21a0ae2c4389177b",
+        "d4fd196f66124e66b3b03998ef2b5aa2fff3d39cc6b41becbecb789867170ea5",
+        "e122a7ef1b690db4e485a2a0359f3b54c8652176a34a7af35d515da9d5d63abe"
+      ]
+    ],
+    [
+      "Super Mario Bros. 3 - World 6 Map",
+      [
+        "20b4691bbd700f1961aedefac37f0be54396aa400dac7b721fed0394a4f798e5",
+        "4855d172dcfb4cc5e0d287b945b28bca62343a8eea11b53f557c8ede5be8fd52",
+        "57a6114c69386b428f1816b2eb157231d274bd74306b8ae561696a1a82a3d147",
+        "6e569549f3167f670534a4d577ee3ddbf60081fe1c154df53a82415b0436dd68"
+      ]
+    ],
+    [
+      "Super Mario Bros. 3 - World 7 Map",
+      [
+        "07153212471ec44bfa331d1d848ce3bd4d3a51a039e5f5e3309a94cbf3daa2be",
+        "07d0f41bb07e77f9a0da9fcbd228037d237bd932a899e130514ae3cd74dda506",
+        "1cb5e7e51ff5fdecbee713c106620b87150bbb586d6b7b411403c88af61798a5",
+        "5d962fd73fbb37be72fb64f2afd85a5b50d159813fb3215d2283ba4dcf6a74d4",
+        "690d73c8beda05f047935c74fecaa6a8b43d620cfee2124d8102aa678179b345",
+        "cb94830be4f8d33fc47508ededa577ecabf181edbb4dd9ce94ee811fbed544c6",
+        "d4ed0ac54a3833273fa4240931e81c75c724e1cc2d206e51ad76473c608a9330",
+        "dff1aecb1cdbb22e784c18f3f336a5c7ec49d73402b9e61f2c1c245e6554daaf"
+      ]
+    ],
+    [
+      "Super Mario Bros. 3 - World 8 Map",
+      [
+        "3f7932291b56515f10830854abc2fc54600425765b0c8327a62950db318497dd",
+        "a70f5f0b8c242c8dfcab46276b9a20f8ca5dee5d454702ad0d06d7635d495600",
+        "d2705ec1c796d3b475d40f30e13b93f8daa83ad6dba77696df8df591611d1e51",
+        "f71e19e843a6cae6abdb59b3c0b5beeab024a9e8f3ba9458665fad512515ab62"
+      ]
+    ],
+    [
+      "Super Mario Bros. 3 - World Clear",
+      [
+        "076281cb5f944b6fbb9aad50ca726aa571ea97ac7595825313ebe363a402908f",
+        "1a4990844c8ddc0391fb0558d027c642cc694fd07ae4e9427598c92787f5927a",
+        "5397f1bdf109fdb52ad733312e9be56658829bb3df0193396abfb1c104d07079",
+        "a21be65d9a580bb591fd9fb490061be4e6ac66fd1877d2f545e933f6dcc3070a"
+      ]
+    ],
+    [
+      "Super Mario Bros.: The Lost Levels - Title Screen",
+      [
+        "7d6597215f8df42e102aedb4a095c545a61161c2ac4d8976b6ea71f88a632a40",
+        "fd8f44ee14d0242ad085384801767c747a4ca4fad9e1ee114aa6d386fd048bff"
+      ]
+    ],
+    [
+      "Super Mario World - Castle (Variation)",
+      [
+        "b6f3b1a92d6ea040f44d9936d4bb86aa44ec0a864f576025fa6a8bb9df2b92c7"
+      ]
+    ],
+    [
+      "Super Mario World - Vanilla Dome (Variation)",
+      [
+        "13b8f8b1965f6bc874944a73fad6fc71b11a8f48ad9a67f714e18b1a1bd32c0f"
+      ]
+    ],
+    [
+      "Super Mario World 2: Yoshi's Island - Map (Part 1)",
+      [
+        "1f6c1f8ccfde99d7f283372ff5cf79b89fc3e3811b6ef69a8f5b7653d42922f3",
+        "fbf2d5551b3e39308cffd3dc10a42056ecb2661ba9c53c581afff8df2bc70d5e"
+      ]
+    ],
+    [
+      "Super Mario World 2: Yoshi's Island - Star",
+      [
+        "52e648b2d0b38b3da06003c41b78d9a9798db2a084b476354d4e5c97b34ae473",
+        "77890cdfa0ecc42c56a0fb960b42b1e606aef1fc6bb48bd22c6800d5f2cbfaf0",
+        "80dfdd3901ca6414f87a85b86c376190d8d93018d395808b81198985c298719c"
+      ]
+    ],
+    [
+      "The Legend of Zelda: A Link to the Past - Black Mist",
+      [
+        "92966c238f6daae2db5479f13bc1f4608117d80a49ac3069f4db0eab7d609ca2"
+      ]
+    ],
+    [
+      "Yoshi's Cookie - High-Speed Baking Action!",
+      [
+        "5b20fd5a2a7521c173501f22a3739ecbba01510d508d85af17b831ef02e3fa1b"
+      ]
+    ]
+  ]
+}

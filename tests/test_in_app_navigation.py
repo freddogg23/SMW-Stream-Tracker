@@ -92,33 +92,24 @@ class InAppNavigationTests(unittest.TestCase):
         self.assertIsInstance(action_assignment.value, ast.Tuple)
         self.assertEqual(len(action_assignment.value.elts), 4)
 
-    def test_tracker_has_adjacent_add_and_remove_circles(self):
+    def test_tracker_has_adjacent_add_and_remove_banner_actions(self):
         method = self.methods["open_my_tracker"]
         source = ast.get_source_segment(self.source, method)
         self.assertIn('uniform="tracker_filter_controls"', source)
         self.assertIn("minsize=self._ui_px(300)", source)
-        self.assertIn("Image.Resampling.LANCZOS", source)
-        self.assertIn("ImageTk.PhotoImage", source)
-        self.assertIn("supersample = 6", source)
-        circle_calls = [
-            node
+        controls = [
+            (node.args[0].args[0].value, node.args[1].attr)
             for node in ast.walk(method)
             if isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and node.func.id == "make_tracker_circle_action"
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "add_action"
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "title_bar"
         ]
-        controls = {
-            (
-                node.args[0].value,
-                node.args[3].attr,
-            )
-            for node in circle_calls
-            if len(node.args) >= 4
-            and isinstance(node.args[0], ast.Constant)
-            and isinstance(node.args[3], ast.Attribute)
-        }
-        self.assertIn(("+", "_add_tracker_record"), controls)
-        self.assertIn(("−", "_remove_tracker_record"), controls)
+        self.assertEqual(controls, [
+            ("Add hack", "_add_tracker_record"),
+            ("Remove hack", "_remove_tracker_record"),
+        ])
 
     def test_page_host_has_a_home_action(self):
         method = self.methods["_open_in_app_page"]
@@ -434,6 +425,7 @@ class InAppNavigationTests(unittest.TestCase):
         }
         for section_name in (
             "Platform",
+            "Music",
             "File Locations",
             "Storage",
             "Streamer.bot",
@@ -459,6 +451,9 @@ class InAppNavigationTests(unittest.TestCase):
         ]
         self.assertNotIn('"Language"', sidebar_source)
         self.assertNotIn('"SMW Central"', sidebar_source)
+        self.assertIn('"Music"', sidebar_source)
+        self.assertIn('"Music": "music_note"', source)
+        self.assertIn('settings_section_builders["Music"] = build_music_settings_page', source)
         self.assertGreater(
             sidebar_source.index('"About & Updates"'),
             sidebar_source.index('"Help"'),
@@ -560,7 +555,8 @@ class InAppNavigationTests(unittest.TestCase):
             source,
         )
         self.assertIn("location_card.configure(", source)
-        self.assertIn("title_bar.configure(", source)
+        self.assertIn("title_bar = MenuBanner(", source)
+        self.assertIn("title_bar.add_control(_SettingsSearch,", source)
         self.assertIn("platform_option_widgets", source)
         self.assertIn("platform_setup_pages", source)
         self.assertIn("platform_icon_photos", source)
@@ -1020,7 +1016,6 @@ class InAppNavigationTests(unittest.TestCase):
                 ("modes", "super_famicom_controller", "Game Modes"),
                 ("smwcentral", "smw_central", "SMW Central"),
                 ("language", "language", "Language"),
-                ("music_identifier", "music_note", "Music Identifier & Radio"),
                 ("settings", "settings", "Settings"),
             ),
         )

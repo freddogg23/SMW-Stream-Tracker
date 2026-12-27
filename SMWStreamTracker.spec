@@ -168,6 +168,13 @@ a = Analysis(
         + [('tools\\chromaprint\\fpcalc.exe', 'chromaprint')]
     ),
     datas=_preview_data + [
+        ('music_index/arrangements-v1.bin', 'music_index'),
+        ('music_index/short-v1.json.gz', 'music_index'),
+        ('music_index/patterns-v1.json.gz', 'music_index'),
+        ('music_index/credits-v1.json.gz', 'music_index'),
+        ('music_index/credit-slots-v1.json.gz', 'music_index'),
+        ('music_index/variants-v1.json.gz', 'music_preview'),
+        ('release_tools/verified_music.json', 'music_preview'),
         ('banner_background_assets', 'banner_background_assets'),
         ('banner_character_assets', 'banner_character_assets'),
         ('banner_character_assets_user', 'banner_character_assets_user'),

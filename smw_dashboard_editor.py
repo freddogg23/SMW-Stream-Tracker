@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+from collections import deque
+from copy import deepcopy
 import tkinter as tk
-from math import ceil
+
 import smw_dashboard_layouts as layouts
+from smw_dashboard_modes import MODE_TITLES
+from smw_star_theme import button_ink
 from smw_dashboard import (COLUMNS, MAX_TOP, ROW_HEIGHT, PANEL_TITLES, RUN_PARTS, RUN_STATS,
                            default_panel, minimum_span, normalize_panels)
 
@@ -98,7 +102,183 @@ class DashboardDraft:
                 "dashboard_show_banner": self.show_banner}
 
 
-class DashboardEditor(DashboardDraft):
+class EditorToolbar:
+    """Common controls for the live grid and illustrated dashboard."""
+    star_road = False
+    widget_caption = "Add widget"
+    instructions = "Drag a widget to a grid space. Drag a corner to resize."
+
+    def _init_history(self):
+        # Store only this editor's geometry. Never roll back a game session,
+        # a background settings change, or another named layout.
+        self._undo, self._redo = deque(maxlen=64), deque(maxlen=64)
+        self._shortcuts = {}
+        self._editor_buttons = []
+
+    def _snapshot(self):
+        return deepcopy(self.draft if self.star_road else self.panels)
+
+    def _edited(self, before):
+        if before != (self.draft if self.star_road else self.panels):
+            self._undo.append(before)
+            self._redo.clear()
+            self._history_state()
+        self._refresh()
+
+    def _history_state(self):
+        if hasattr(self, "undo_button"):
+            self.undo_button.configure(state="normal" if self._undo else "disabled")
+            self.redo_button.configure(state="normal" if self._redo else "disabled")
+
+    def _history_step(self, redo):
+        source, target = (self._redo, self._undo) if redo else (self._undo, self._redo)
+        if not source or self.press or getattr(self, "sizing", None) or getattr(self, "removing", None):
+            return "break"
+        target.append(self._snapshot())
+        if self.star_road:
+            self.draft = source.pop()
+            if self.selection not in self.layout["order"] or self.selection in self.layout["hidden"]:
+                self.selection = None
+            self.reveal_on_draw = self.selection
+        else:
+            self._close_gallery()
+            self.panels = source.pop()
+        self._history_state()
+        self._refresh()
+        return "break"
+
+    def undo(self):
+        return self._history_step(False)
+
+    def redo(self):
+        return self._history_step(True)
+
+    def _history_key(self, event):
+        if event.widget.winfo_toplevel() is not self.root or event.widget.winfo_class() in (
+                "Entry", "TEntry", "TCombobox", "Text", "Spinbox", "TSpinbox"):
+            return
+        return self._history_step(event.keysym.lower() == "y" or bool(event.state & 1))
+
+    def _unbind_shortcuts(self):
+        for event, binding in self._shortcuts.items():
+            self.root.unbind(event, binding)
+        self._shortcuts.clear()
+
+    def layout_name(self):
+        return self.app.config.get("dashboard_active_layout", "Default")
+
+    def _toolbar(self):
+        px, c = self.px, self.colors
+        self.bar = tk.Frame(self.app.main_shell, bg=c["surface"], padx=px(16), pady=px(9),
+                            highlightbackground=c["border"], highlightthickness=1)
+        self.bar.grid(row=0, column=0, columnspan=2, sticky="ew")
+        self.bar.columnconfigure(0, weight=1)
+        self._button_rows = []
+        self._bar_signature = None
+        self.add_button = self._action(self.bar, self.widget_caption, self._gallery)
+        self.undo_button = self._action(self.bar, "Undo", self.undo)
+        self.redo_button = self._action(self.bar, "Redo", self.redo)
+        self._history_state()
+        for key in ("z", "y", "Z", "Y"):
+            event = f"<Control-{key}>"
+            self._shortcuts[event] = self.root.bind(event, self._history_key, add="+")
+        self.app._bind_pointer_tooltip(self.undo_button, self.tr("Undo") + "   Ctrl+Z")
+        self.app._bind_pointer_tooltip(self.redo_button, self.tr("Redo") + "   Ctrl+Y")
+        self.hint = tk.Label(self.bar, anchor="w", justify="left", font=("Segoe UI", 10),
+                             text=self.tr(self.instructions),
+                             fg=c["text"], bg=c["surface"], width=1)
+        self.app._wrap_to_label_width(self.hint)
+        self.reset_button = self._action(self.bar, "Reset layout", self.reset)
+        self.save_as_button = self._action(self.bar, "Save as…", self.save_as, icon="Save")
+        self.cancel_button = self._action(self.bar, "Cancel", self.cancel)
+        self.done_button = self._action(self.bar, "Done", self.done, primary=True, icon="Save")
+        self.bar.bind("<Configure>", self._fit_toolbar)
+
+    def _action(self, parent, text, command, *, primary=False, icon=None):
+        c = self.colors
+        bg = c["green" if primary else "action"]
+        button = self.app._make_action_button(
+            parent, text=self.tr(text), command=command, width=0, font_size=10, pad_y=4,
+            bg=bg, active_bg=c["green_dark" if primary else "selected"],
+            image=self._editor_icon(parent, icon or text, button_ink(bg)),
+        )
+        self._editor_buttons.append((button, primary, icon or text))
+        return button
+
+    def _editor_icon(self, parent, text, ink):
+        if text in ("Undo", "Redo") and Image is not None:
+            art = Image.new("RGBA", (64, 64))
+            pen = ImageDraw.Draw(art)
+            pen.line([(12, 23), (32, 23)], fill=ink, width=7)
+            pen.arc((10, 20, 59, 72), start=270, end=385, fill=ink, width=7)
+            pen.polygon([(4, 23), (24, 6), (24, 40)], fill=ink)
+            if text == "Redo":
+                art = art.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+            size = max(14, self.px(16))
+            return ImageTk.PhotoImage(art.resize((size, size), Image.Resampling.LANCZOS), master=parent)
+        return self.app._stream_action_button_icon(text, ink)
+
+    def _refresh_toolbar(self):
+        c = self.colors
+        self.bar.configure(bg=c["surface"], highlightbackground=c["border"])
+        self.hint.configure(bg=c["surface"], fg=c["text"])
+        for row in self._button_rows:
+            row.configure(bg=c["surface"])
+        # Fixed-image buttons need a matching glyph as well as a new label
+        # color. Repaint in place so theme changes preserve keyboard focus.
+        for button, primary, icon in self._editor_buttons:
+            bg = c["green" if primary else "action"]
+            hover = c["green_dark" if primary else "selected"]
+            ink = button_ink(bg)
+            button.configure(bg=bg, fg=ink, activebackground=hover, activeforeground=button_ink(hover),
+                             disabledforeground=c["muted_dim"], image=self._editor_icon(button, icon, ink))
+
+    def _fit_toolbar(self, event):
+        name = layouts.fit_name(self.app.stream_top_title_label,
+                                self.layout_name(),
+                                max(0, event.width - self.px(580)))
+        self.app.stream_top_title_var.set(self.tr("Customize dashboard") + ("   ·   " + name if name else ""))
+        # Measure translated button labels at the user's actual display scale.
+        # Use independent rows so one wide caption can't enlarge its neighbors.
+        groups = ((self.add_button, self.undo_button, self.redo_button),
+                  (self.reset_button, self.cancel_button, self.save_as_button, self.done_button))
+        gap, available = self.px(8), event.width - self.px(16)*2 - 2
+        rows, used = [[]], 0
+        for group in groups:
+            if used and used + sum(b.winfo_reqwidth()+gap for b in group) > available:
+                rows.append([])
+                used = 0
+            for button in group:
+                if used and used+gap+button.winfo_reqwidth() > available:
+                    rows.append([])
+                    used = 0
+                rows[-1].append(button)
+                used += button.winfo_reqwidth() + (gap if used else 0)
+        inline = len(rows) == 1 and available-used >= self.px(330)
+        signature = tuple(map(len, rows)), inline
+        if signature == self._bar_signature:
+            return
+        self._bar_signature = signature
+        self.hint.grid_forget()
+        for row in self._button_rows:
+            row.destroy()
+        self._button_rows.clear()
+        for i, buttons in enumerate(rows):
+            row = tk.Frame(self.bar, bg=self.colors["surface"])
+            self._button_rows.append(row)
+            row.lower()
+            row.grid(row=i, column=0, sticky="ew", pady=(gap if i else 0, 0))
+            spacer = min(len(groups[0]), len(buttons)) if i == 0 else 0
+            row.columnconfigure(spacer, weight=1)
+            for j, button in enumerate(buttons):
+                button.grid(in_=row, row=0, column=j+(j >= spacer), padx=(gap if j else 0, 0))
+        if inline:
+            self.hint.grid(in_=row, row=0, column=spacer, sticky="ew", padx=gap)
+        else:
+            self.hint.grid(row=len(rows), column=0, sticky="ew", pady=(self.px(6), 0))
+
+
+class DashboardEditor(DashboardDraft, EditorToolbar):
     """Add temporary controls to the original cards without recreating their data."""
 
     def __init__(self, app, colors, save):
@@ -125,6 +305,7 @@ class DashboardEditor(DashboardDraft):
         self.saved_bindings = {}
         self.drag_key = self.press = self.scroll_job = None
         self.gallery = None
+        self._init_history()
 
     def open(self):
         app = self.app
@@ -158,47 +339,6 @@ class DashboardEditor(DashboardDraft):
         self._refresh()
         self.bar.focus_set()
 
-    def _toolbar(self):
-        px, c = self.px, self.colors
-        self.bar = tk.Frame(self.app.main_shell, bg=c["surface"], padx=px(16), pady=px(9),
-                            highlightbackground=c["border"], highlightthickness=1)
-        self.bar.grid(row=0, column=0, columnspan=2, sticky="ew")
-        self.bar.columnconfigure(1, weight=1)
-        self.add_button = self._action(self.bar, "Add widget", self._gallery)
-        self.add_button.grid(row=0, column=0, sticky="w")
-        self.hint = tk.Label(self.bar, anchor="w", justify="left", font=("Segoe UI", 10),
-                             text=self.tr("Drag a widget to a grid space. Drag a corner to resize."),
-                             fg=c["text"], bg=c["surface"], width=1)
-        self.hint.grid(row=0, column=1, sticky="ew", padx=px(14))
-        self.app._wrap_to_label_width(self.hint)
-        self.reset_button = self._action(self.bar, "Reset layout", self.reset)
-        self.save_as_button = self._action(self.bar, "Save as…", self.save_as, icon="Save")
-        self.cancel_button = self._action(self.bar, "Cancel", self.cancel)
-        self.done_button = self._action(self.bar, "Done", self.done, primary=True, icon="Save")
-        for col, button in enumerate((self.reset_button, self.cancel_button, self.save_as_button, self.done_button), 2):
-            button.grid(row=0, column=col, padx=(px(8), 0))
-        self.bar.bind("<Configure>", self._fit_toolbar)
-
-    def _action(self, parent, text, command, *, primary=False, icon=None):
-        c = self.colors
-        return self.app._make_action_button(
-            parent, text=self.tr(text), command=command, width=0, font_size=10, pad_y=4,
-            bg=c["green" if primary else "surface_alt"],
-            active_bg=c["green_dark" if primary else "selected"],
-            image=self.app._stream_action_button_icon(icon or text, c["window" if primary else "text_strong"]),
-        )
-
-    def _fit_toolbar(self, event):
-        name = layouts.fit_name(self.app.stream_top_title_label,
-                                self.app.config.get("dashboard_active_layout", "Default"),
-                                max(0, event.width - self.px(580)))
-        self.app.stream_top_title_var.set(self.tr("Customize dashboard") + ("   ·   " + name if name else ""))
-        buttons = (self.add_button, self.reset_button, self.cancel_button, self.save_as_button, self.done_button)
-        if event.width - sum(b.winfo_reqwidth() for b in buttons) < self.px(355):
-            self.hint.grid_configure(row=1, column=0, columnspan=6, padx=0, pady=(self.px(6), 0))
-        else:
-            self.hint.grid_configure(row=0, column=1, columnspan=1, padx=self.px(14), pady=0)
-
     def _close_gallery(self):
         if self.gallery:
             self.gallery.destroy()
@@ -209,33 +349,52 @@ class DashboardEditor(DashboardDraft):
         if self.gallery:
             self._close_gallery()
             return
-        self.gallery = tk.Frame(self.bar, bg=self.colors["surface"])
-        self.gallery.grid(row=2, column=0, columnspan=6, sticky="ew", pady=(self.px(8), 0))
+        c, px = self.colors, self.px
+        gallery = self.gallery = self.app._form_viewport(self.bar, bg=c["surface"], step=px(18))
+        gallery.grid(row=8, column=0, columnspan=6, sticky="ew", pady=(px(8), 0))
+        gallery.pack_propagate(False)
+        gallery.fit_contents = True
+        panel = tk.Frame(gallery.canvas, bg=c["surface"])
+        gallery.attach(panel)
+        top = self.bar.winfo_toplevel()
+
+        def fit(_event=None):
+            # Reserve room for the editor toolbar and part of the live board.
+            available = top.winfo_height() // 2
+            height = max(px(30), min(panel.winfo_reqheight(), available))
+            if int(gallery.cget("height")) != height:
+                gallery.configure(height=height)
+
+        panel.bind("<Configure>", fit, add="+")
+        resized = top.bind("<Configure>", lambda e: fit() if e.widget is top else None, add="+")
+        gallery.bind("<Destroy>", lambda e: top.unbind("<Configure>", resized), add="+")
         hidden = {p["id"] for p in self.panels if not p["visible"]} - self.unavailable
         if not hidden:
-            tk.Label(self.gallery, text=self.tr("All widgets are visible."),
+            tk.Label(panel, text=self.tr("All widgets are visible."),
                      bg=self.colors["surface"], fg=self.colors["text"],
                      font=("Segoe UI", 10)).pack(anchor="w")
+            fit()
             return
         groups = {
             "Widgets": ("banner", "game", "sram", "timeline", "run", "queue", "recent"),
             "Stats": (*RUN_STATS, "progress"),
-            "Shortcuts": ("song", "controls", "library", "radio", "identify"),
+            "Shortcuts": ("song", "controls", "library", "modes", "radio", "identify"),
+            "Game Modes": tuple(MODE_TITLES),
         }
-        c, px = self.colors, self.px
         for col, (heading, keys) in enumerate(groups.items()):
             if not hidden.intersection(keys):
                 continue
-            group = tk.Frame(self.gallery, bg=c["surface"])
+            group = tk.Frame(panel, bg=c["surface"])
             group.grid(row=0, column=col, sticky="new", padx=px(4))
-            self.gallery.columnconfigure(col, weight=1, uniform="gallery")
+            panel.columnconfigure(col, weight=1, uniform="gallery")
             tk.Label(group, text=self.tr(heading), fg=c["muted"], bg=c["surface"],
                      font=("Segoe UI", 9, "bold")).pack(anchor="w", pady=(0, px(3)))
             for key in keys:
                 if key not in hidden:
                     continue
+                title = self.tr("All Game Modes") if key == "modes" else self._title(key)
                 button = tk.Button(
-                    group, text="+   " + self._title(key), command=lambda k=key: self._visible(k, True),
+                    group, text="+   " + title, command=lambda k=key: self._visible(k, True),
                     anchor="w", justify="left", padx=px(10), pady=px(5), relief="flat",
                     bg=c["surface_alt"], fg=c["text_strong"], activeforeground=c["text_strong"],
                     activebackground=c["selected"], cursor="hand2", bd=0, font=("Segoe UI", 10, "bold"),
@@ -244,6 +403,7 @@ class DashboardEditor(DashboardDraft):
                 button.pack(fill="x", pady=px(2))
                 self.app._wrap_to_label_width(button)
                 self.add_buttons[key] = button
+        fit()
 
     def _title(self, key):
         if key == "current_exit":
@@ -347,21 +507,30 @@ class DashboardEditor(DashboardDraft):
 
     def refresh_theme(self):
         c, px = self.colors, self.px
-        accent = "#006BBC" if self.app.appearance_var.get() == "light" else "#60DBFF"
+        self._refresh_toolbar()
+        accent = c["purple"]
         for line in self.outline:
             line.configure(bg=accent)
-        self.badge.configure(bg=accent, fg=c["window"])
+        self.badge.configure(bg=accent, fg=button_ink(accent))
         self.grid_canvas.configure(bg=c["window"])
         self.grid_signature = None
         if self.grid:
             self._draw_grid()
         for key, grip in self.grips.items():
             self.cards[key].configure(highlightbackground=c["green"])
+            surface = self.cards[key]["bg"]
+            self.strips[key].configure(bg=surface)
+            self.handles[key].configure(bg=surface, fg=c["text_strong"], highlightbackground=surface,
+                                        highlightcolor=c["green"])
+            self.size_labels[key].configure(bg=surface, fg=c["muted"])
+            self.remove_buttons[key].configure(bg=surface, highlightbackground=surface, highlightcolor=c["green"])
+            grip.configure(bg=surface)
             grip.delete("all")
             for x in (4, 10):
                 for y in (6, 13, 20):
                     grip.create_oval(px(x-1), px(y-1), px(x+1), px(y+1),
                                      fill=c["muted"], outline=c["muted"])
+        fill, ink = c["alert"], button_ink(c["alert"])
         for button in self.remove_buttons.values():
             button.delete("all")
             extent = px(30)
@@ -370,14 +539,17 @@ class DashboardEditor(DashboardDraft):
                 icon = Image.new("RGBA", (n, n))
                 pen = ImageDraw.Draw(icon)
                 inset = n // 12
-                pen.ellipse((inset, inset, n-inset-1, n-inset-1), fill="#E5EAF0")
-                pen.rounded_rectangle((n*.27, n*.45, n*.73, n*.55), radius=n*.05, fill="#19232B")
+                pen.ellipse((inset, inset, n-inset-1, n-inset-1), fill=fill)
+                low, high = round(n * .33), round(n * .67)
+                for start, end in ((low, high), (high, low)):
+                    pen.line((low, start, high, end), width=max(2, round(n*.085)), fill=ink)
                 button.icon = ImageTk.PhotoImage(icon.resize((extent, extent), Image.Resampling.LANCZOS),
                                                 master=button)
                 button.create_image(1, 1, anchor="nw", image=button.icon)
             else:
-                button.create_oval(2, 2, extent, extent, fill="#E5EAF0", outline="")
-                button.create_text(extent//2+1, extent//2+1, text="−", fill="#19232B")
+                button.create_oval(2, 2, extent, extent, fill=fill, outline="")
+                button.create_text(extent//2+1, extent//2+1, text="×", fill=ink,
+                                   font=("Segoe UI", -px(20), "bold"))
         for (key, corner), handle in self.corners.items():
             handle.delete("all")
             handle.configure(bg=self.cards[key]["bg"])
@@ -415,6 +587,29 @@ class DashboardEditor(DashboardDraft):
             if label.cget("text") != text:
                 label.configure(text=text)
 
+    def fit_header(self, key, width, height):
+        """Free space for the title and × on short or narrow cards."""
+        if key == "banner":
+            return
+        px, strip = self.px, self.strips[key]
+        narrow = width < px(350 if key == "run" else 245)
+        compact = narrow or 0 < height < 155
+        strip.configure(padx=0 if key == "timeline" else px(6 if compact else 14),
+                        pady=0 if compact or key == "timeline" else px(10))
+        handle = self.handles[key]
+        handle.configure(font=("Segoe UI", -px(13) if compact else 11, "bold"))
+        if key == "run":
+            # Keep Split usable without squeezing the title into a few letters.
+            self.split_button.pack_configure(side="bottom" if width < px(290) else "right")
+        self.remove_buttons[key].pack_configure(padx=(0, px(3 if narrow else 10)))
+        grip, size = self.grips[key], self.size_labels[key]
+        if narrow:
+            grip.pack_forget()
+            size.pack_forget()
+        elif not grip.winfo_manager():
+            grip.pack(side="left", before=handle, padx=(0, px(6)))
+            size.pack(side="right", before=handle, padx=(px(5), px(4)))
+
     def content_height(self, key):
         # Reserve room for the regular header if it is taller than the
         # temporary edit controls. It returns as soon as Done is pressed.
@@ -428,8 +623,9 @@ class DashboardEditor(DashboardDraft):
     def _default_size(self, key):
         self._release()
         self.app._hide_pointer_tooltip()
+        before = self._snapshot()
         self.item(key).update(width=default_panel(key)["width"], height=0)
-        self._refresh()
+        self._edited(before)
         self._reveal(self.cards[key])
         return "break"
 
@@ -455,9 +651,9 @@ class DashboardEditor(DashboardDraft):
         canvas.place(x=0, y=0, width=grid.width, height=self.board_height)
         canvas.delete("all")
         canvas.create_rectangle(0, 0, 0, 0, outline="", tags="drop",
-                                fill="#D7EEFF" if self.app.appearance_var.get() == "light" else "#123748")
+                                fill=self.colors["selected"])
         # Draw only a background lattice. Tk clips it behind the real cards.
-        border = self.colors["border"]
+        border = self.colors["border_strong"]
         for col in range(COLUMNS + 1):
             x = round(col * grid.pitch - grid.gap / 2)
             canvas.create_line(x, 0, x, self.board_height, fill=border, dash=(3, 5))
@@ -493,8 +689,10 @@ class DashboardEditor(DashboardDraft):
         return "break"
 
     def _resized(self, key, cell, corner, dx, dy):
-        minimum = ceil(minimum_span(key, self.layout_width, self.px) * COLUMNS / 100)
-        min_rows = 2 if key == "banner" else self.grid.rows_for(self.content_height(key))
+        minimum = minimum_span(key, self.layout_width, self.px, steps=COLUMNS)
+        # Don't clamp a resize to the previous layout's requested height.
+        # Once the contents reflow, arrange() measures the new minimum.
+        min_rows = 1 if key in MODE_TITLES or key in RUN_STATS or key == "progress" else 2
         return self.grid.resize(cell, corner, dx, dy, minimum, min_rows, key == "banner")
 
     def _refresh(self):
@@ -516,8 +714,9 @@ class DashboardEditor(DashboardDraft):
 
     def _visible(self, key, visible):
         self._close_gallery()
+        before = self._snapshot()
         self.set_visible(key, visible)
-        self._refresh()
+        self._edited(before)
         if visible:
             self._reveal(self.cards[key])
         elif not self.visible():
@@ -527,8 +726,9 @@ class DashboardEditor(DashboardDraft):
     def _split(self):
         self._close_gallery()
         self.app._hide_pointer_tooltip()
+        before = self._snapshot()
         parts = self.split_run()
-        self._refresh()
+        self._edited(before)
         if parts:
             first = parts[0]["id"]
             self.handles[first].focus_set()
@@ -553,6 +753,7 @@ class DashboardEditor(DashboardDraft):
     def _commit(self, key, target):
         if key not in self.slots or target is None or target == self.slots[key]:
             return
+        before = self._snapshot()
         start = self.slots[key]
         resolved = self.grid.resolve(self.slots, key, target)
         gaps = self.grid.empty_rows(resolved)
@@ -576,7 +777,7 @@ class DashboardEditor(DashboardDraft):
                 item["width"] = slot.cols * 100 / COLUMNS
             if other == key and start.rows != slot.rows:
                 item["height"] = slot.rows * ROW_HEIGHT - 9
-        self._refresh()
+        self._edited(before)
 
     def _press(self, event, key):
         if self.sizing or key not in self.slots:
@@ -700,8 +901,9 @@ class DashboardEditor(DashboardDraft):
     def reset(self):
         self._release()
         self._close_gallery()
+        before = self._snapshot()
         self.panels = normalize_panels()
-        self._refresh()
+        self._edited(before)
         self.canvas.yview_moveto(0)
 
     def _grid_values(self):
@@ -747,6 +949,7 @@ class DashboardEditor(DashboardDraft):
     def _close(self):
         app = self.app
         app._hide_pointer_tooltip()
+        self._unbind_shortcuts()
         self.root.unbind("<Escape>", self.escape_binding)
         for w, (tags, cursor) in self.saved_bindings.items():
             if w.winfo_exists():

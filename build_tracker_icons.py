@@ -1,151 +1,105 @@
-"""Build the app's idle and tracking icons from the supplied star artwork."""
-
+"""Render the Star Road desktop mark and the shared app / setup masthead."""
 from __future__ import annotations
 
-from collections import deque
-import math
+from math import sin, cos, pi
 from pathlib import Path
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageColor
+
+from smw_star_shell import masthead
 
 
 ROOT = Path(__file__).resolve().parent
-ASSET_DIR = ROOT / "app_assets"
-SOURCE = ASSET_DIR / "smw_stream_tracker_star.jpg"
-IDLE_PNG = ASSET_DIR / "smw_stream_tracker_icon.png"
-TRACKING_PNG = ASSET_DIR / "smw_stream_tracker_icon_tracking.png"
-IDLE_ICO = ASSET_DIR / "smw_stream_tracker_icon.ico"
-TRACKING_ICO = ASSET_DIR / "smw_stream_tracker_icon_tracking.ico"
-PREVIEW = ASSET_DIR / "smw_stream_tracker_icon_preview.png"
-
-RED_BACKGROUND = (224, 44, 38, 255)
-GREEN_STAR = (38, 190, 74, 255)
-GREEN_OUTLINE = (8, 92, 34, 255)
+ASSETS = ROOT / "app_assets"
+SETUP = ROOT / "installer"
+SIZES = (16, 20, 24, 32, 40, 48, 64, 96, 128, 256)
 
 
-def _is_checkerboard(pixel: tuple[int, int, int, int]) -> bool:
-    red, green, blue, alpha = pixel
-    return (
-        alpha > 0
-        and min(red, green, blue) >= 185
-        and max(red, green, blue) - min(red, green, blue) <= 22
-    )
+def mark(active=False):
+    # Use a 256-unit drawing grid, then antialias all the curves and bevels.
+    s = 4
+    size = (256*s,)*2
+    im = Image.new("RGBA", size)
+    d = ImageDraw.Draw(im)
+    def box(*bounds):
+        return tuple(round(x*s) for x in bounds)
+
+    def gradient(mask, *colors):
+        strip = Image.new("RGB", (1, len(colors)))
+        strip.putdata([ImageColor.getrgb(c) for c in colors])
+        im.paste(strip.resize(size, Image.Resampling.BILINEAR), (0, 0), mask)
+
+    for margin, tone in ((3, "#221942"), (6, "#B4A2FF"), (10, "#352362")):
+        d.rounded_rectangle(box(margin, margin, 256-margin, 256-margin), (62-margin)*s, tone)
+    face = Image.new("L", size)
+    ImageDraw.Draw(face).rounded_rectangle(box(12, 12, 244, 243), 49*s, 255)
+    gradient(face, "#6C4AC1", "#392B70", "#191731", "#18152F")
+    for x, y, r, tint in ((49, 54, 13, "#71EDD0"), (196, 45, 9, "#F1DAFF"),
+                           (34, 177, 7, "#B995FF"), (225, 155, 6, "#71EDD0")):
+        d.polygon([box(x+dx*r, y+dy*r) for dx, dy in
+                   ((0,-1), (.25,-.22), (.89,0), (.25,.22), (0,1),
+                    (-.25,.22), (-.89,0), (-.25,-.22))], tint)
+    for x, y in ((81, 36), (213, 70), (57, 154), (135, 218), (196, 147)):
+        d.ellipse(box(x-2, y-2, x+2, y+2), "#D3BDFF")
+
+    def star(radius, offset):
+        shape = Image.new("L", size)
+        brush = ImageDraw.Draw(shape)
+        pts = []
+        for j in range(10):
+            angle = j*pi/5
+            distance = 102 if j%2 == 0 else 58
+            pts.append(box(128 + sin(angle)*distance, 132+offset - cos(angle)*distance*.95))
+        brush.polygon(pts, 255)
+        brush.line(pts + pts[:1], 255, width=2*s*radius, joint="curve")
+        for x, y in pts[::2]:
+            r = s*radius
+            brush.ellipse((x-r,y-r,x+r,y+r), 255)
+        return shape
+
+    im.paste("#110D33", (0, 0, *size), star(12, 5))
+    gradient(star(8, 2), "#FFFCC1", "#FFF1A0", "#FC972D", "#E36527")
+    gradient(star(5, 0), "#FFF999", "#FFE14C", "#FFBE28", "#FF931E")
+    d.line([box(48, 104), box(97, 99), box(109, 75)], width=4*s,
+           fill="#FFFBB9", joint="curve")
+    for x in (107, 149):
+        d.rounded_rectangle(box(x-9, 100, x+9, 154), radius=9*s, fill="#24163A")
+        d.ellipse(box(x-5, 105, x+2, 118), "#FFFFFF")
+    if active:
+        for r, tone in ((38, "#16112B"), (30, "#71EDD0")):
+            d.ellipse(box(210-r, 208-r, 210+r, 208+r), tone)
+        d.line([box(196,208), box(206,218), box(224,198)], "#13393E", width=7*s, joint="curve")
+    return im.resize((256, 256), Image.Resampling.LANCZOS)
 
 
-def replace_connected_checkerboard(source: Image.Image) -> Image.Image:
-    """Replace only checkerboard pixels connected to the outer border."""
-    image = source.convert("RGBA").copy()
-    pixels = image.load()
-    width, height = image.size
-    pending: deque[tuple[int, int]] = deque()
-    visited = bytearray(width * height)
+def main():
+    preview = Image.new("RGB", (630, 178), "#18162B")
+    for row, suffix in enumerate(("", "_tracking")):
+        icon = mark(bool(row))
+        stem = ASSETS / ("smw_stream_tracker_icon" + suffix)
+        icon.save(stem.with_suffix(".png"))
+        icon.save(stem.with_suffix(".ico"), sizes=[(v, v) for v in SIZES])
+        for x, y, length in ((25, 89, 128), (199, 89, 64), (310, 89, 32), (376, 89, 16)):
+            if row and length > 64:
+                continue
+            if not row and length == 128:
+                pos = (x, y-length//2)
+            else:
+                pos = (x, 48+row*82-length//2)
+            art = icon.resize((length, length), Image.Resampling.LANCZOS)
+            preview.paste(art, pos, art)
+        art = icon.resize((96,96),Image.Resampling.LANCZOS)
+        if row:
+            preview.paste(art,(470,41),art)
+    preview.save(ASSETS / "smw_stream_tracker_icon_preview.png")
+    (SETUP / "star_road.ico").write_bytes((ASSETS / "smw_stream_tracker_icon.ico").read_bytes())
 
-    for x in range(width):
-        pending.append((x, 0))
-        pending.append((x, height - 1))
-    for y in range(1, height - 1):
-        pending.append((0, y))
-        pending.append((width - 1, y))
-
-    while pending:
-        x, y = pending.popleft()
-        index = y * width + x
-        if visited[index]:
-            continue
-        visited[index] = 1
-        if not _is_checkerboard(pixels[x, y]):
-            continue
-
-        pixels[x, y] = RED_BACKGROUND
-        if x:
-            pending.append((x - 1, y))
-        if x + 1 < width:
-            pending.append((x + 1, y))
-        if y:
-            pending.append((x, y - 1))
-        if y + 1 < height:
-            pending.append((x, y + 1))
-
-    return image
-
-
-def star_points(
-    center_x: float,
-    center_y: float,
-    outer_radius: float,
-    inner_radius: float,
-) -> list[tuple[float, float]]:
-    points: list[tuple[float, float]] = []
-    for point_index in range(10):
-        angle = -math.pi / 2 + point_index * math.pi / 5
-        radius = outer_radius if point_index % 2 == 0 else inner_radius
-        points.append(
-            (
-                center_x + math.cos(angle) * radius,
-                center_y + math.sin(angle) * radius,
-            )
-        )
-    return points
-
-
-def add_tracking_star(idle_icon: Image.Image) -> Image.Image:
-    tracking = idle_icon.copy()
-    draw = ImageDraw.Draw(tracking)
-    center_x = tracking.width * 0.83
-    center_y = tracking.height * 0.82
-    radius = tracking.width * 0.125
-
-    draw.polygon(
-        star_points(center_x, center_y, radius + 5, radius * 0.47 + 3),
-        fill=(255, 255, 255, 255),
-    )
-    draw.polygon(
-        star_points(center_x, center_y, radius + 2, radius * 0.47 + 1),
-        fill=GREEN_OUTLINE,
-    )
-    draw.polygon(
-        star_points(center_x, center_y, radius - 2, radius * 0.43),
-        fill=GREEN_STAR,
-    )
-    return tracking
-
-
-def save_ico(image: Image.Image, destination: Path) -> None:
-    image.save(
-        destination,
-        format="ICO",
-        sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)],
-    )
-
-
-def build_preview(idle: Image.Image, tracking: Image.Image) -> None:
-    preview = Image.new("RGBA", (640, 360), (245, 245, 245, 255))
-    preview.alpha_composite(idle.resize((256, 256), Image.Resampling.LANCZOS), (32, 24))
-    preview.alpha_composite(
-        tracking.resize((256, 256), Image.Resampling.LANCZOS),
-        (352, 24),
-    )
-    draw = ImageDraw.Draw(preview)
-    draw.text((120, 298), "Idle", fill=(25, 25, 25, 255), anchor="ma")
-    draw.text((448, 298), "Tracking", fill=(25, 25, 25, 255), anchor="ma")
-    for index, icon in enumerate((idle, tracking)):
-        icon_32 = icon.resize((32, 32), Image.Resampling.LANCZOS)
-        preview.alpha_composite(icon_32, (128 + index * 320, 316))
-    preview.convert("RGB").save(PREVIEW, quality=95)
-
-
-def main() -> None:
-    ASSET_DIR.mkdir(parents=True, exist_ok=True)
-    with Image.open(SOURCE) as supplied_star:
-        idle = replace_connected_checkerboard(supplied_star)
-    idle = idle.resize((256, 256), Image.Resampling.LANCZOS)
-    tracking = add_tracking_star(idle)
-
-    idle.save(IDLE_PNG)
-    tracking.save(TRACKING_PNG)
-    save_ico(idle, IDLE_ICO)
-    save_ico(tracking, TRACKING_ICO)
-    build_preview(idle, tracking)
+    for suffix, bg in (("", "#100F20"), ("_light", "#F2F0FB")):
+        sky = Image.new("RGB", (1500, 300), bg)
+        layer = masthead(ROOT, *sky.size, light=bool(suffix))
+        sky.paste(layer, (0, 0), layer)
+        for folder in (SETUP, ASSETS):
+            sky.save(folder / f"star_road_banner{suffix}.png")
 
 
 if __name__ == "__main__":

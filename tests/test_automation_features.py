@@ -1,6 +1,7 @@
 import importlib.util
 from pathlib import Path
 import queue
+import re
 import sys
 import tempfile
 import unittest
@@ -193,14 +194,9 @@ class AutomationFeatureTests(unittest.TestCase):
 
     def test_tracker_automation_is_on_platform_not_timers(self):
         source = MODULE_PATH.read_text(encoding="utf-8")
-        self.assertIn(
-            'automation_card = tk.Frame(\n            platform_form,',
-            source,
-        )
-        self.assertNotIn(
-            'automation_card = tk.Frame(\n            body,',
-            source,
-        )
+        # The parent determines the settings page, independent of the card theme.
+        parents = re.findall(r"automation_card\s*=\s*[\w.]+\(\s*(\w+)\s*,", source)
+        self.assertEqual(parents, ["platform_form"])
 
     def test_platform_setup_only_sizes_the_selected_platform_page(self):
         source = MODULE_PATH.read_text(encoding="utf-8")

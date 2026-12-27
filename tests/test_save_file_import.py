@@ -1,6 +1,9 @@
 import importlib.util
 import inspect
+import io
 from pathlib import Path
+import shlex
+import stat
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -49,18 +52,18 @@ class SaveFileImportTests(unittest.TestCase):
             root = Path(temporary_directory)
             source = root / "downloaded-save-with-another-name.sav"
             destination = root / "saves" / "Actual Hack Name.srm"
-            source.write_bytes(b"new-save")
+            source.write_bytes(b"new-save" * 256)
             destination.parent.mkdir()
-            destination.write_bytes(b"old-save")
+            destination.write_bytes(b"old-save" * 256)
 
             backup = self.tracker.TrackerApp._install_local_save_file(
                 source,
                 destination,
             )
 
-            self.assertEqual(destination.read_bytes(), b"new-save")
+            self.assertEqual(destination.read_bytes(), b"new-save" * 256)
             self.assertIsNotNone(backup)
-            self.assertEqual(backup.read_bytes(), b"old-save")
+            self.assertEqual(backup.read_bytes(), b"old-save" * 256)
             self.assertIn(".backup-", backup.name)
             self.assertTrue(source.is_file())
 
@@ -172,21 +175,224 @@ class SaveFileImportTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Save states"):
                 self.tracker.TrackerApp._normalized_snes_save_payload(source)
 
-    def test_mister_import_releases_core_verifies_bytes_and_relaunches(self):
-        source = inspect.getsource(
-            self.tracker.TrackerApp._perform_mister_save_import
-        )
-        self.assertIn("_release_mister_save_for_import", source)
-        self.assertIn("uploaded_payload != payload", source)
-        self.assertIn("MiSTer could not commit the imported save file.", source)
-        self.assertIn("_run_mister_game_launch(dict(game))", source)
+    def make_mister_import(self):
+        app = self.make_app()
+        app.mister_session_password = ""
+        client, card = mock.Mock(), mock.Mock()
+        card.open.side_effect = FileNotFoundError()
+        client.open_sftp.return_value = card
+        app._open_mister_ssh_client = mock.Mock(return_value=client)
+        app._verified_mister_peer = mock.Mock()
+        app._run_mister_game_launch = mock.Mock(return_value={"confirmation": "game"})
+        app._normalized_snes_save_payload = mock.Mock(return_value=(b"N" * 2048, False))
+        app._mister_sftp_makedirs = mock.Mock()
+        card.rom = "/media/fat/games/SNES/On Card/Hack's Name.sfc"
+        app._mister_rom_on_card = mock.Mock(return_value=card.rom)
+        card.save = "/media/fat/saves/SNES/Hack's Name.sav"
+        card.files = {card.save: b"O" * 2048}
+        card.core = "MENU"
+        app._mister_launch_marker = lambda sftp, path: (0, sftp.core)
 
-    def test_mister_release_returns_to_menu_before_import(self):
-        source = inspect.getsource(
-            self.tracker.TrackerApp._release_mister_save_for_import
+        def entry(path):
+            if path not in card.files:
+                raise FileNotFoundError(path)
+            return SimpleNamespace(st_mode=stat.S_IFREG)
+
+        def move(src, dst):
+            card.files[dst] = card.files.pop(src)
+
+        def command(_client, cmd, _message):
+            if "load_core menu.rbf" in cmd:
+                card.core = "MENU"
+            elif cmd.startswith("mv -f "):
+                move(*shlex.split(cmd)[2:])
+            else:
+                self.assertEqual(cmd, "sync")
+
+        card.lstat.side_effect = entry
+        card.rename.side_effect = card.posix_rename.side_effect = move
+        card.remove.side_effect = card.files.pop
+        app._mister_run_checked = mock.Mock(side_effect=command)
+        app._mister_sftp_write = mock.Mock(side_effect=lambda s, p, b: s.files.update({p: b}))
+        app._mister_sftp_read = mock.Mock(side_effect=lambda s, p, **_: s.files[p])
+        return app, card
+
+    def test_mister_import_releases_core_verifies_bytes_and_relaunches(self):
+        app, card = self.make_mister_import()
+        card.core = "SNES"
+        game = {"title": "Different local name"}
+        result = app._perform_mister_save_import(game, Path("test.sav"))
+        commands = [call.args[1] for call in app._mister_run_checked.call_args_list]
+        self.assertIn("load_core menu.rbf", commands[0])
+        self.assertEqual(commands[1:], ["sync"] * 3)
+        self.assertEqual(result["destination"], card.save)
+        self.assertEqual(card.files, {card.save: b"N" * 2048, result["backup"]: b"O" * 2048})
+        card.posix_rename.assert_called_once()
+        card.remove.assert_not_called()
+        self.assertNotIn("rom_path", game)
+        app._run_mister_game_launch.assert_called_once_with(
+            {**game, "rom_path": card.rom}, expected_target=app._mister_launch_target(),
+            expected_storage_root="/media/fat",
         )
-        self.assertIn("load_core menu.rbf", source)
-        self.assertIn('"sync"', source)
+        self.assertEqual(result["launch"], app._run_mister_game_launch.return_value)
+
+    def test_mister_usb_primary_import_and_backup_leave_sd_copy_alone(self):
+        for rom_drive in ("/media/fat", "/media/usb2"):
+            with self.subTest(rom_drive=rom_drive):
+                app, card = self.make_mister_import()
+                card.open.side_effect = lambda path, _: io.BytesIO(
+                    (1).to_bytes(4, "little") if path.endswith("device.bin")
+                    else b"/dev/sda1 /media/usb2 exfat rw 0 0\n"
+                )
+                app._mister_rom_on_card.return_value = card.rom.replace("/media/fat", rom_drive)
+                usb_save = card.save.replace("/media/fat", "/media/usb2")
+                card.files[usb_save] = b"U" * 2048
+                result = app._perform_mister_save_import({}, Path("test.sav"))
+                self.assertEqual(result["destination"], usb_save)
+                self.assertTrue(result["backup"].startswith(usb_save + ".backup-"))
+                self.assertEqual(card.files[result["backup"]], b"U" * 2048)
+                self.assertEqual(card.files[usb_save], b"N" * 2048)
+                self.assertEqual(card.files[card.save], b"O" * 2048)
+                self.assertEqual(app._run_mister_game_launch.call_args.kwargs["expected_storage_root"],
+                                 "/media/usb2")
+
+    def test_mister_storage_switch_during_import_never_commits(self):
+        app, card = self.make_mister_import()
+        with mock.patch.object(self.tracker, "mister_storage_root",
+                               side_effect=["/media/fat", "/media/fat", "/media/usb1"]):
+            with self.assertRaisesRegex(RuntimeError, "storage changed"):
+                app._perform_mister_save_import({}, Path("test.sav"))
+        self.assertEqual(card.files[card.save], b"O" * 2048)
+        card.posix_rename.assert_not_called()
+        app._run_mister_game_launch.assert_not_called()
+
+    def test_mister_first_save_uses_non_replacing_rename(self):
+        app, card = self.make_mister_import()
+        card.files.clear()
+        result = app._perform_mister_save_import({}, Path("test.sav"))
+        self.assertEqual(result["backup"], "")
+        self.assertEqual(card.files, {card.save: b"N" * 2048})
+        card.rename.assert_called_once()
+        card.posix_rename.assert_not_called()
+
+    def test_mister_fingerprint_mismatch_prevents_unload_and_transfer(self):
+        app, card = self.make_mister_import()
+        app.config["mister_ssh_fingerprint"] = "expected"
+        app._mister_host_key_fingerprint = mock.Mock(return_value="unexpected")
+        requested = app._mister_launch_target()
+        with self.assertRaisesRegex(RuntimeError, "saved console"):
+            app._perform_mister_save_import({}, Path("test.sav"), expected_target=requested)
+        app._mister_run_checked.assert_not_called()
+        app._mister_sftp_write.assert_not_called()
+        app._run_mister_game_launch.assert_not_called()
+        self.assertEqual(card.files, {card.save: b"O" * 2048})
+
+    def test_mister_queued_import_never_connects_after_profile_switch(self):
+        app, _card = self.make_mister_import()
+        requested = app._mister_launch_target()
+        app.config["active_mister_profile"] = "Other console"
+        with self.assertRaisesRegex(RuntimeError, "changed"):
+            app._perform_mister_save_import({}, Path("test.sav"), expected_target=requested)
+        app._open_mister_ssh_client.assert_not_called()
+
+    def test_mister_missing_menu_or_mounted_session_prevents_import(self):
+        for core in ("SNES", "MENU"):
+            with self.subTest(core=core):
+                app, card = self.make_mister_import()
+                card.core = core
+                if core == "MENU":
+                    card.files["/tmp/smw_sram_session"] = b"still mounted"
+                app._mister_run_checked.side_effect = None
+                with mock.patch.object(self.tracker.time, "monotonic", side_effect=[0, 11]):
+                    with self.assertRaisesRegex(RuntimeError, "returned to the menu"):
+                        app._perform_mister_save_import({}, Path("test.sav"))
+                app._mister_sftp_write.assert_not_called()
+                app._run_mister_game_launch.assert_not_called()
+
+    def test_mister_read_failures_never_treated_as_first_save(self):
+        for error in (PermissionError("denied"), OSError("lost link"), FileNotFoundError("race")):
+            with self.subTest(error=error):
+                app, card = self.make_mister_import()
+                app._mister_sftp_read.side_effect = error
+                with self.assertRaises(type(error)):
+                    app._perform_mister_save_import({}, Path("test.sav"))
+                app._mister_sftp_write.assert_not_called()
+                app._run_mister_game_launch.assert_not_called()
+                self.assertEqual(card.files[card.save], b"O" * 2048)
+
+    def test_mister_corrupt_backup_or_staged_upload_does_not_touch_original(self):
+        for fragment in (".backup-", ".tmp"):
+            with self.subTest(fragment=fragment):
+                app, card = self.make_mister_import()
+                def write(s, path, payload):
+                    s.files[path] = b"corrupted" if fragment in path else payload
+                app._mister_sftp_write.side_effect = write
+                with self.assertRaisesRegex(RuntimeError, "verify"):
+                    app._perform_mister_save_import({}, Path("test.sav"))
+                self.assertEqual(card.files[card.save], b"O" * 2048)
+                self.assertFalse(any(p.endswith((".tmp", ".part")) for p in card.files))
+                self.assertNotIn(b"corrupted", card.files.values())
+                card.posix_rename.assert_not_called()
+                app._run_mister_game_launch.assert_not_called()
+
+    def test_mister_post_commit_failure_reports_backup_and_skips_relaunch(self):
+        app, card = self.make_mister_import()
+        def corrupt_move(staged, destination):
+            card.files.pop(staged)
+            card.files[destination] = b"corrupted"
+        card.posix_rename.side_effect = corrupt_move
+        with self.assertRaisesRegex(RuntimeError, "did not store") as caught:
+            app._perform_mister_save_import({}, Path("test.sav"))
+        backup = next(path for path in card.files if ".backup-" in path)
+        self.assertIn(backup, str(caught.exception))
+        self.assertEqual(card.files[backup], b"O" * 2048)
+        app._run_mister_game_launch.assert_not_called()
+
+    def test_mister_rename_error_does_not_delete_original_or_retry_ambiguous_failure(self):
+        app, card = self.make_mister_import()
+        card.posix_rename.side_effect = PermissionError("denied")
+        with self.assertRaisesRegex(RuntimeError, "denied.*backup-"):
+            app._perform_mister_save_import({}, Path("test.sav"))
+        self.assertEqual(card.files[card.save], b"O" * 2048)
+        self.assertFalse(any(p.endswith(".tmp") for p in card.files))
+        app._run_mister_game_launch.assert_not_called()
+
+    def test_mister_old_sftp_falls_back_to_quoted_same_directory_move(self):
+        app, card = self.make_mister_import()
+        card.posix_rename.side_effect = OSError("Operation unsupported")
+        result = app._perform_mister_save_import({}, Path("test.sav"))
+        self.assertEqual(card.files, {card.save: b"N" * 2048, result["backup"]: b"O" * 2048})
+        card.remove.assert_not_called()
+
+    def test_mister_concurrent_save_or_core_change_aborts_before_replacement(self):
+        for change in ("save", "core", "target"):
+            with self.subTest(change=change):
+                app, card = self.make_mister_import()
+                def write(s, path, payload):
+                    s.files[path] = payload
+                    if path.endswith(".tmp"):
+                        if change == "save":
+                            s.files[s.save] = b"newer"
+                        elif change == "core":
+                            s.core = "SNES"
+                        else:
+                            app.config["active_mister_profile"] = "Other console"
+                app._mister_sftp_write.side_effect = write
+                with self.assertRaises(RuntimeError):
+                    app._perform_mister_save_import({}, Path("test.sav"))
+                self.assertEqual(card.files[card.save], b"newer" if change == "save" else b"O" * 2048)
+                card.posix_rename.assert_not_called()
+                app._run_mister_game_launch.assert_not_called()
+
+    def test_mister_switch_after_commit_skips_relaunch(self):
+        app, card = self.make_mister_import()
+        def switch_target():
+            app.config["active_mister_profile"] = "Other console"
+        card.close.side_effect = switch_target
+        result = app._perform_mister_save_import({}, Path("test.sav"))
+        self.assertIn("changed", result["launch_error"])
+        self.assertFalse(result["relaunched"])
+        app._run_mister_game_launch.assert_not_called()
 
     def test_fxpak_mounted_destination_uses_firmware_save_folder(self):
         with tempfile.TemporaryDirectory() as temporary_directory:

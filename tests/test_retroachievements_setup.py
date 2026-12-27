@@ -449,7 +449,7 @@ class RetroAchievementsSetupTests(unittest.TestCase):
         self.assertIn("_retroachievements_game_id", launch_source)
         self.assertIn("messagebox.askyesnocancel", launch_source)
         self.assertIn("_mister_use_retroachievements_core", launch_source)
-        self.assertIn("/media/fat/_RA_Cores/Cores/SNES.rbf", mister_source)
+        self.assertIn("detect_snes_core(sftp, retroachievements=use_retroachievements_core)", mister_source)
         self.assertIn("retroachievements=use_retroachievements_core", mister_source)
         self.assertIn("_configure_mister_snes_live_tracking", mister_source)
 

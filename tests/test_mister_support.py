@@ -7,11 +7,14 @@ import json
 from pathlib import Path
 import queue
 import shlex
+import stat
 import sys
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest import mock
+import xml.etree.ElementTree as ET
 
 
 MODULE_PATH = (
@@ -212,6 +215,7 @@ class MisterSupportTests(unittest.TestCase):
     def test_sram_dashboard_records_the_last_verified_save(self):
         app = object.__new__(self.tracker.TrackerApp)
         app.config = {
+            "active_mister_profile": "D-10 Nano",
             "selected_platform": "MiSTer",
             "mister_save_sram_after_level": True,
         }
@@ -465,7 +469,10 @@ class MisterSupportTests(unittest.TestCase):
                     )
                 if path in self.directories:
                     return SimpleNamespace(st_size=0)
-                raise OSError(path)
+                raise FileNotFoundError(path)
+
+            def get_channel(self):
+                return SimpleNamespace(settimeout=lambda seconds: None)
 
             def mkdir(self, path):
                 self.directories.add(path)
@@ -475,7 +482,7 @@ class MisterSupportTests(unittest.TestCase):
                     return WriteBuffer(self.files, path)
                 if mode == "rb" and path in self.files:
                     return io.BytesIO(self.files[path])
-                raise OSError(path)
+                raise FileNotFoundError(path)
 
             def remove(self, path):
                 if path not in self.files:
@@ -575,7 +582,7 @@ class MisterSupportTests(unittest.TestCase):
         )
         self.assertEqual(
             app.config["mister_last_sram_saved_verification"],
-            "core write and SRAM match",
+            "partial SRAM match (2048 of 131072 bytes)",
         )
         app._mister_run_checked.assert_called_once_with(
             client,
@@ -588,7 +595,7 @@ class MisterSupportTests(unittest.TestCase):
         live = b"s" * self.tracker.MISTER_SRAM_SIZE
         self.assertEqual(
             verify("saved", live, live + b"padding"),
-            "core write and SRAM match",
+            "partial SRAM match (2048 of 2055 bytes)",
         )
         self.assertEqual(
             verify("no-write", live, live),
@@ -635,7 +642,7 @@ class MisterSupportTests(unittest.TestCase):
 
     def test_mister_sram_flush_rejects_acknowledgement_from_another_mount(self):
         class FakeOutput(io.BytesIO):
-            channel = SimpleNamespace(recv_exit_status=lambda: 0)
+            channel = SimpleNamespace(exit_status_ready=lambda: True, recv_exit_status=lambda: 0)
 
         request = "1" * 32
         session = "2" * 32
@@ -684,7 +691,7 @@ class MisterSupportTests(unittest.TestCase):
                     return SimpleNamespace(st_size=len(self.files[path]))
                 if path in self.directories:
                     return SimpleNamespace(st_size=0)
-                raise OSError(path)
+                raise FileNotFoundError(path)
 
             def mkdir(self, path):
                 self.directories.add(path)
@@ -704,7 +711,9 @@ class MisterSupportTests(unittest.TestCase):
                     raise OSError(path)
                 del self.files[path]
 
-            def posix_rename(self, source, destination):
+            def rename(self, source, destination):
+                if destination in self.files:
+                    raise FileExistsError(destination)
                 self.files[destination] = self.files.pop(source)
 
         app = object.__new__(self.tracker.TrackerApp)
@@ -722,7 +731,7 @@ class MisterSupportTests(unittest.TestCase):
             )
             self.assertEqual(status, "uploaded")
             self.assertEqual(sftp.files[remote_path], payload)
-            self.assertNotIn(remote_path + ".smwtracker-upload", sftp.files)
+            self.assertEqual(sftp.files, {remote_path: payload})
 
             repeated_path, repeated_status = app._upload_rom_to_mister_sd(
                 mock.Mock(),
@@ -787,7 +796,9 @@ class MisterSupportTests(unittest.TestCase):
                     raise OSError(path)
                 del self.files[path]
 
-            def posix_rename(self, source, destination):
+            def rename(self, source, destination):
+                if destination in self.files:
+                    raise FileExistsError(destination)
                 self.files[destination] = self.files.pop(source)
 
         class FakeChannel:
@@ -1080,7 +1091,7 @@ class MisterSupportTests(unittest.TestCase):
         )
         self.assertIn('(\"SNES\", \"RA_SNES\")', source)
         self.assertIn(
-            'f\"/media/fat/config/uartmode.{core_name}\"',
+            'f"{storage_root}/config/uartmode.{core_name}"',
             source,
         )
         install_source = inspect.getsource(
@@ -1410,7 +1421,7 @@ class MisterSupportTests(unittest.TestCase):
         )
         self.assertIn("_Console/SNES", text)
         self.assertNotIn("RA_SNES", text)
-        self.assertIn('index="0"', text)
+        self.assertIn('index="1"', text)
         self.assertIn(
             'path="/media/fat/games/SNES/SMW Stream Tracker/My Hack.sfc"',
             text,
@@ -1423,11 +1434,149 @@ class MisterSupportTests(unittest.TestCase):
         )
         self.assertIn("_RA_Cores/Cores/SNES", text)
         self.assertIn('<setname same_dir="1">RA_SNES</setname>', text)
-        self.assertIn('index="0"', text)
+        self.assertIn('index="1"', text)
         self.assertIn(
             'path="/media/fat/games/SNES/SMW Stream Tracker/My Hack.sfc"',
             text,
         )
+
+    def test_snes_mgl_matches_cartridge_entry_with_or_without_menu_fallback(self):
+        # MiSTer Main matches the digit after the F/S/C flags. Older versions
+        # defaulted to the first menu entry, newer ones skip an unknown slot.
+        entries = {("f", "1"): "cartridge", ("f", "4"): "spc"}
+        path = "/media/fat/games/SNES/SMW Stream Tracker/A & B.sfc"
+        for ra in (False, True):
+            xml = self.tracker.mister_mgl_text(path, retroachievements=ra)
+            item = ET.fromstring(xml).find("file")
+            self.assertEqual(item.get("path"), path)
+            for fallback in ("cartridge", None):
+                self.assertEqual(entries.get((item.get("type"), item.get("index")), fallback),
+                                 "cartridge")
+
+    def test_mister_launch_waits_for_fresh_matching_mount_and_handles_case(self):
+        app = self.tracker.TrackerApp.__new__(self.tracker.TrackerApp)
+        app.config = {"mister_host": "mister.local"}
+        app.mister_session_password = ""
+        client, sftp, output = mock.Mock(), mock.Mock(), mock.Mock()
+        client.open_sftp.return_value = sftp
+        client.exec_command.return_value = (None, output, io.BytesIO())
+        output.channel.recv_exit_status.return_value = 0
+        app._open_mister_ssh_client = mock.Mock(return_value=client)
+        app._verified_mister_peer = mock.Mock()
+        app._resolve_local_rom_path = mock.Mock(return_value=(Path("Hack.sfc"), "test"))
+        app._mister_sftp_makedirs = mock.Mock()
+        app._mister_sftp_write = mock.Mock()
+        remote = self.tracker.MISTER_DEFAULT_ROM_ROOT + "/Hack.sfc"
+        actual = remote.replace("Hack.sfc", "HACK.SFC")
+        app._upload_rom_to_mister_sd = mock.Mock(return_value=(remote, "already_on_mister"))
+        sftp.listdir.return_value = ["HACK.SFC"]
+        sftp.stat.return_value = SimpleNamespace(st_size=4096, st_mode=stat.S_IFREG)
+        sftp.open.side_effect = FileNotFoundError()
+        sftp.listdir_attr.return_value = [SimpleNamespace(
+            filename="SNES_20260603.rbf", st_size=12345, st_mode=stat.S_IFREG)]
+        sessions = iter(["1", "1", "2"])
+
+        def marker(_sftp, name):
+            if name == "/tmp/smw_sram_session":
+                return 1, f"{next(sessions) * 32}\n{actual}\n/media/fat/saves/SNES/HACK.sav"
+            return 0, ""
+
+        app._mister_launch_marker = marker
+        with mock.patch.object(self.tracker.time, "sleep") as delay:
+            result = app._run_mister_game_launch({"title": "Hack"})
+        self.assertEqual(delay.call_count, 2)
+        self.assertEqual(result["confirmation"], "rom")
+        self.assertEqual(result["path"], actual)
+        app._resolve_local_rom_path.assert_not_called()
+        app._upload_rom_to_mister_sd.assert_not_called()
+        self.assertEqual(client.exec_command.call_count, 1)
+        self.assertIn("test -p /dev/MiSTer_cmd", client.exec_command.call_args.args[0])
+        file = ET.fromstring(app._mister_sftp_write.call_args.args[2]).find("file")
+        self.assertEqual((file.get("index"), file.get("path")), ("1", actual))
+        sftp.close.assert_called_once()
+        client.close.assert_called_once()
+
+    def test_mister_confirmation_rejects_stale_and_wrong_rom(self):
+        app = self.tracker.TrackerApp.__new__(self.tracker.TrackerApp)
+        path = "/media/fat/games/SNES/Hack.sfc"
+        for token, previous, error in (("a", "a", "did not confirm"), ("b", "a", "different game")):
+            with self.subTest(error=error):
+                markers = {
+                    "/tmp/smw_sram_session": (1, token * 32 + "\n/other.sfc\n/other.sav"),
+                    "/tmp/CORENAME": (5, "SNES"),
+                }
+                app._mister_launch_marker = lambda _sftp, key: markers.get(key, (0, ""))
+                with mock.patch.object(self.tracker.time, "sleep"), mock.patch.object(
+                    self.tracker.time, "monotonic", side_effect=[0, 1, 11]
+                ), self.assertRaisesRegex(RuntimeError, error):
+                    app._confirm_mister_launch(None, path, previous * 32, (5, "SNES"), (0, ""))
+
+    def test_mister_stock_core_and_logged_rom_are_distinct(self):
+        app = self.tracker.TrackerApp.__new__(self.tracker.TrackerApp)
+        path = "/media/fat/games/SNES/Hack.sfc"
+        for logged in (False, True):
+            markers = {"/tmp/CORENAME": (5, "SNES"), "/tmp/FULLPATH": (6, path)}
+            if logged:
+                markers["/tmp/GAMEID"] = (6, "CRC32: 1234ABCD")
+            app._mister_launch_marker = lambda _sftp, key: markers.get(key, (0, ""))
+            with mock.patch.object(self.tracker.time, "sleep"), mock.patch.object(
+                self.tracker.time, "monotonic", side_effect=[0, 1, 2, 7, 11]
+            ):
+                self.assertEqual(
+                    app._confirm_mister_launch(None, path, "", (1, "MENU"), (0, "")), logged
+                )
+
+    def test_empty_network_errors_and_core_only_never_mark_game_played(self):
+        app = self.tracker.TrackerApp.__new__(self.tracker.TrackerApp)
+        app.config = {"mister_host": "console", "platform_last_roms": {"MiSTer": {"title": "Previous"}}}
+        app.root = SimpleNamespace(after=lambda delay, callback: callback())
+        app.worker = None
+        app.game_library_dialog = None
+        app.status_var = mock.Mock()
+        app.platform_var = SimpleNamespace(get=lambda: "MiSTer")
+        app._show_localized_info = mock.Mock()
+        app._ask_localized_yes_no = mock.Mock(return_value=False)
+        app._remember_last_launched_hack = mock.Mock()
+        app._run_mister_game_launch = mock.Mock(side_effect=[
+            EOFError(), TimeoutError(), {"confirmation": "core", "device": "MiSTer", "host": "console"}
+        ])
+        with mock.patch.object(self.tracker, "append_error_log"):
+            for _ in range(3):
+                app._launch_catalog_game_thread({"title": "Hack"})
+        self.assertEqual(app._show_localized_info.call_count, 2)
+        app._ask_localized_yes_no.assert_called_once()
+        self.assertNotIn("MiSTer", app.config["platform_last_roms"])
+        self.assertIn("could not confirm", app.status_var.set.call_args.args[0])
+        app._remember_last_launched_hack.assert_not_called()
+        self.assertFalse(app.game_library_launching)
+
+    def test_user_can_confirm_stock_mister_without_file_logging(self):
+        app = self.tracker.TrackerApp.__new__(self.tracker.TrackerApp)
+        app.config = {"mister_host": "console"}
+        app.worker = mock.Mock(config={})
+        app.game_library_dialog = None
+        app.root = object()
+        app.status_var = mock.Mock()
+        app.platform_var = SimpleNamespace(get=lambda: "MiSTer")
+        app._ask_localized_yes_no = mock.Mock(return_value=True)
+        app._remember_last_launched_hack = mock.Mock()
+        app._save_platform_rom_mapping = mock.Mock()
+        game = {"title": "Hack"}
+        result = {"confirmation": "core", "device": "MiSTer", "host": "console",
+                  "path": "/media/fat/games/SNES/Hack.sfc"}
+        with mock.patch.object(self.tracker, "save_config"):
+            app._finish_catalog_game_launch(game, result, None)
+        app._remember_last_launched_hack.assert_called_once_with(game)
+        app.worker.notify_catalog_launch.assert_called_once_with(game, result["path"])
+
+    def test_tracker_resumes_if_bridge_pause_times_out(self):
+        worker = self.tracker.TrackerWorker.__new__(self.tracker.TrackerWorker)
+        worker.connection_gate_lock = threading.Lock()
+        worker.connection_pause_event = threading.Event()
+        worker.connection_released_event = mock.Mock()
+        worker.connection_released_event.wait.return_value = False
+        self.assertFalse(worker.pause_connection())
+        self.assertFalse(worker.connection_pause_event.is_set())
 
     def test_mister_setup_strings_exist_in_every_language(self):
         for language in ("au", "es", "fr", "de", "pt-BR"):

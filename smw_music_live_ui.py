@@ -7,7 +7,7 @@ import time
 import tkinter as tk
 import webbrowser
 
-from smw_game_music import GameMusic, PreviewCatalog, details_url
+from smw_game_music import AUDIO_ONLY_SLOT, GameMusic, PreviewCatalog, details_url
 from smw_live_share import LiveSharing, fetch_channel
 
 # Twitch user credentials are only sent to the production service, never
@@ -50,6 +50,8 @@ def fit_music_buttons(parent, gap):
 
 
 def _screen_name(state):
+    if (state.get("song") or {}).get("embedded"):
+        return "Video"
     if state.get("title_screen"):
         return "Title screen"
     if state.get("overworld"):
@@ -58,12 +60,17 @@ def _screen_name(state):
 
 
 def _label(state):
+    if (state.get("song") or {}).get("embedded"):
+        return state["hack"] + "   ·   Embedded soundtrack"
     location = _screen_name(state)
     if not location:
         location = f"Level {state['level']:02X}   ·   Room {state['room']:03X}"
-    label = f"{state['hack']}   ·   {location}   ·   Music {state['slot']:02X}"
+    music = f"Music {state['slot']:02X}" if state["slot"] else "Game audio"
+    label = f"{state['hack']}   ·   {location}   ·   {music}"
     if (state.get("song") or {}).get("stock") is True:
         label += "   ·   Original SMW · Koji Kondo"
+    elif (state.get("song") or {}).get("bank"):
+        label += "   ·   Identified from ROM"
     return label
 
 
@@ -82,7 +89,7 @@ def _now_playing(state):
     if not song and not screen:
         return ""
     prefix = f"♪  {screen} · " if screen else "♪  "
-    title = song["title"] if song else f"Unidentified track {state['slot']:02X}"
+    title = song["title"] if song else (f"Unidentified track {state['slot']:02X}" if state["slot"] else "Game audio")
     if len(prefix + title) > 65:
         # SMW Central often uses "Game - Song". Keep the song visible in
         # compact labels. The details dialog, rewards and OBS use the full title.
@@ -148,6 +155,7 @@ class LiveMusicUI:
             import smw_twitch_credentials as credentials
         self.sharing = LiveSharing(LIVE_ORIGIN, credentials=credentials)
         self.line = tk.StringVar(master=app.root, value="")
+        self.activity = ""
         self.state = self.dialog = self.after = None
 
     def tick(self):
@@ -155,12 +163,23 @@ class LiveMusicUI:
             return
         try:
             previous = self.state
+            previous_message = self.dashboard_song()[0]
             self.state = self.game.tick(self.app.worker)
             audio = getattr(self.app, "game_audio", None)
             activity = audio.tick(self.state) if audio else ""
-            if activity and activity != "Choose game audio":
-                self.game.message = activity
-            self.sharing.update(self.state)
+            # Transient recording status must not replace a durable song
+            # lookup error or survive the end of a recording.
+            self.activity = activity if activity != "Choose game audio" else ""
+            # The public feed requires a verified track number on the map
+            # and title screen. Never invent one for an audio-only match.
+            local_only = self.state and ((not self.state["slot"] and _screen_name(self.state))
+                                         or (self.state.get("song") or {}).get("embedded"))
+            public = None if local_only else self.state
+            if public and (public.get("song") or {}).get("bank"):
+                # The live feed currently accepts only stock songs and
+                # catalog IDs. Keep the game and area without inventing a link.
+                public = dict(public, song=None)
+            self.sharing.update(public)
             if previous != self.state:
                 self.app._refresh_obs_widget_state()
             text = _now_playing(self.state)
@@ -169,10 +188,35 @@ class LiveMusicUI:
                 text = "♪  " + (screen + " · " if screen else "") + activity
             if self.sharing.status()["enabled"]:
                 text = ("● Twitch   " if self.sharing.status()["channel"] else "● Signing in   ") + text
-            if self.line.get() != text:
+            # Dashboard cards use the full title and submission ID. Two songs
+            # can have identical abbreviated timeline text, even when empty.
+            if self.line.get() != text or previous != self.state or previous_message != self.dashboard_song()[0]:
                 self.line.set(text)
         finally:
             self.after = self.app.root.after(500, self.tick)
+
+    def dashboard_song(self):
+        """Use the live game only. A manual lookup can be from a different app."""
+        song = (self.state or {}).get("song")
+        if song:
+            return song["title"], _submission_link(self.state)
+        return getattr(self, "activity", "") or self.game.message, ""
+
+    def current_song_link(self):
+        """Validate both Play and Copy link against any intervening level change."""
+        url = _submission_link(self.state)
+        if url and self.app.worker is not None:
+            current = self.game.current(self.app.worker)
+            if _submission_link({"song": current}) == url:
+                return url
+        return ""
+
+    def play_current_song(self, *, inline=False):
+        if url := self.current_song_link():
+            if inline:
+                self.app._open_smwcentral_music_player(url, inline=True)
+            else:
+                self.app._open_smwcentral_music_player(url)
 
     def close(self):
         if self.after:
@@ -199,7 +243,8 @@ class LiveMusicUI:
         window.rowconfigure(0, weight=1)
         canvas = tk.Canvas(window, bg=colors["window"], bd=0, highlightthickness=0)
         canvas.grid(row=0, column=0, sticky="nsew")
-        bar = tk.Scrollbar(window, orient="vertical", command=canvas.yview)
+        from smw_star_theme import Card, constellation
+        bar = getattr(app, "_themed_scrollbar", tk.Scrollbar)(window, orient="vertical", command=canvas.yview)
         canvas.configure(yscrollcommand=bar.set)
         frame = tk.Frame(canvas, bg=colors["window"], padx=px(16), pady=px(12))
         surface = canvas.create_window(0, 0, window=frame, anchor="nw")
@@ -223,11 +268,15 @@ class LiveMusicUI:
         wrap = min(px(625), int(window.winfo_screenwidth() * 0.79))
 
         def panel(row, heading):
-            box = tk.Frame(frame, bg=colors["panel"], padx=px(15), pady=px(10),
+            box = Card(frame, bg=colors["panel"], padx=px(15), pady=px(10),
                            highlightbackground=colors["border"], highlightthickness=1)
             box.grid(row=row, column=0, sticky="ew", pady=px(4))
             box.columnconfigure(0, weight=1)
-            label(box, heading, 0, bold=True, size=13).grid_configure(columnspan=2)
+            head = tk.Frame(box, bg=colors["panel"])
+            head.grid(row=0, column=0, columnspan=2, sticky="ew")
+            head.columnconfigure(0, weight=1)
+            caption = label(head, heading, 0, bold=True, size=13)
+            constellation(app, head, [caption])
             return box
 
         def label(parent, value, row, bold=False, size=10):
@@ -311,7 +360,7 @@ class LiveMusicUI:
         option(mine, "Share new game matches", contribute, change_sharing).grid(
             row=4, column=0, columnspan=2, sticky="ew")
         forget_button = button(mine, "Forget Match", forget, 14)
-        sound_help.configure(text="Select Use for Game Audio in Music Identifier & Radio. Listening retries until "
+        sound_help.configure(text="Select Use for Game Audio in Settings → Music. Listening retries until "
                              "a match or until you stop it. Sharing sends verified matches with a per-song ID. "
                              "Uncheck sharing to keep new matches on this PC. No ROM or recording is uploaded.")
         share = panel(1, "Twitch sharing")
@@ -387,7 +436,17 @@ class LiveMusicUI:
         close_button.grid(
             row=1, column=0, columnspan=2, sticky="e", padx=px(16), pady=(px(4), px(10)))
 
+        refresh_job = None
+
+        def cancel_refresh(event):
+            if event.widget is window and refresh_job is not None:
+                window.after_cancel(refresh_job)
+
+        window.bind("<Destroy>", cancel_refresh, add="+")
+
         def refresh():
+            nonlocal refresh_job
+            refresh_job = None
             viewer.tick()
             current = self.sharing.status()
             if enabled.get() != current["enabled"]:
@@ -414,22 +473,32 @@ class LiveMusicUI:
                 activation.grid_remove()
             match = self.game.current(app.worker)
             cloud_status.configure(text=audio.shared.status if audio.shared else "")
+            # Label the displayed snapshot, even if the worker is already
+            # sampling the next area or the panel opens before the first poll.
+            audio_only = (self.state or {}).get("slot") == AUDIO_ONLY_SLOT
             extra = ""
             if match.get("_game_audio_key") or match.get("_community_sequence"):
                 community = bool(match.get("_community_sequence"))
                 forget_button.configure(text="Ignore Match" if community else "Forget Match")
                 forget_button.grid(row=3, column=1, sticky="e", padx=(px(10), 0))
-                extra = "   ·   Community match" if community else "   ·   Saved audio match"
+                if audio_only:
+                    extra = "   ·   Matched for this visit"
+                else:
+                    extra = "   ·   Community match" if community else "   ·   Saved audio match"
             else:
                 forget_button.grid_remove()
             if not ((self.state or {}).get("song") or {}).get("stock"):
+                if match.get("strategy") == "Alternate ROM arrangement":
+                    extra = "   ·   Play opens another arrangement of this song"
+                elif match.get("strategy") == "ROM song title":
+                    extra = "   ·   Matching title across multiple ports"
                 if not extra and match.get("submission_id") and match.get("author"):
                     extra = "   ·   Port by " + match["author"]
-                if isinstance(self.game.catalog, PreviewCatalog):
+                if not audio_only and isinstance(self.game.catalog, PreviewCatalog):
                     extra += "   ·   Preview index"
-            render_mine(self.game.message, extra)
+            render_mine(self.dashboard_song()[0], extra)
             render_view(viewer.message or "No verified match for this music slot.")
-            window.after(500, refresh)
+            refresh_job = window.after(500, refresh)
         refresh()
         window.update_idletasks()
         width = min(max(frame.winfo_reqwidth(), wrap + px(82), inline_width + px(110)),

@@ -70,6 +70,11 @@ def _stock_result(title):
     }
 
 
+def verified_stock_title(title):
+    """Only the built-in soundtrack can supply a title without a catalog ID."""
+    return _stock_result(title) if title in _STOCK_TITLES.values() else None
+
+
 def is_stock_song(result) -> bool:
     """A title-only result must come from the known original soundtrack."""
     if not isinstance(result, dict) or result.get("strategy") != "Stock SMW":
@@ -93,8 +98,10 @@ class OriginalMusic:
     submaps: bytes
     title_slot: int = 1
     level_slots = frozenset(_LEVEL)
+    map_slots = frozenset(_MAP)
 
-    def resolve(self, slot, overworld):
+    @staticmethod
+    def resolve(slot, overworld):
         title = (_MAP if overworld else _LEVEL).get(slot)
         return _stock_result(title) if title else None
 
@@ -114,9 +121,11 @@ def original_music(rom):
     if hashlib.sha256(hooks).hexdigest() != (
             "0c850a410013b2e51576fa422f76dc4cec8c0f001dedca58993d73c7329ffd90"):
         return None
-    # The two map-selection paths must agree. Read each hack's own table.
+    # The two map-selection paths must agree. A hack can leave custom
+    # numbers in individual submaps even with both stock banks intact.
+    # Test those entries only when the player visits the relevant map.
     submaps = rom[0x20D8A:0x20D91]
-    if submaps != rom[0x25BC8:0x25BCF] or any(n not in _MAP and n != 0 for n in submaps):
+    if submaps != rom[0x25BC8:0x25BCF]:
         return None
     # The title loads the overworld bank and requests its own track.
     # A patched call site is not evidence that the default title plays.

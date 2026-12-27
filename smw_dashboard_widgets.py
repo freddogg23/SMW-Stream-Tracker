@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import tkinter as tk
+from pathlib import Path
 from tkinter import font as tkfont
+
+from smw_dashboard_modes import MODE_TITLES
 
 
 WIDGET_TITLES = {
@@ -15,8 +18,10 @@ WIDGET_TITLES = {
     "progress": "Run progress",
     "song": "Now playing",
     "library": "Game Library",
+    "modes": "Game Modes",
     "radio": "SMW Central Radio",
     "identify": "Music Identifier",
+    **MODE_TITLES,
 }
 
 
@@ -31,6 +36,7 @@ def _stat(body, variable, px, colors, *, progress=False):
     if progress:
         track = tk.Frame(body, height=px(6), bg=colors["border"])
         track.pack(side="bottom", fill="x", pady=(px(6), 0))
+        body.progress_track = track
         fill = tk.Frame(track, bg=colors["green"])
 
         def display_progress(*_):
@@ -72,24 +78,199 @@ def _stat(body, variable, px, colors, *, progress=False):
     slot.bind("<Configure>", fit)
     slot.bind("<Map>", fit)
     _watch(slot, variable, fit)
+    return slot
 
 
-def _song(app, body, colors, checkbox):
-    line = app.live_music.line
-    shown = tk.StringVar(master=body)
-    song = tk.Label(body, textvariable=shown, width=1, justify="left", anchor="w",
-                    bg=body["bg"], fg=colors["text_strong"], font=("Segoe UI", 12, "bold"),
+def _song(app, body, colors, open_details):
+    """Both saved music cards follow the existing game detector."""
+    live, px = app.live_music, app._ui_px
+    body.columnconfigure(0, weight=1)
+    body.rowconfigure(0, weight=1)
+    song = tk.Label(body, width=1, justify="left", anchor="w", padx=0, pady=0,
+                    bg=body["bg"], fg=colors["text_strong"], font=("Segoe UI", 11, "bold"),
                     cursor="hand2", takefocus=True, highlightthickness=1,
                     highlightbackground=body["bg"], highlightcolor=colors["green"])
-    song.pack(fill="both", expand=True)
+    song.grid(row=0, column=0, sticky="nsew")
     app._wrap_to_label_width(song)
+    for event in ("<Button-1>", "<Return>", "<space>"):
+        song.bind(event, lambda _e: open_details())
+
+    def active():
+        return getattr(app, "smwcentral_spc_inline", False) and app.smwcentral_spc_overlay_mode == "spc_player"
+
+    def play_or_stop():
+        if active():
+            app._stop_smwcentral_webview_process()
+        else:
+            live.play_current_song(inline=True)
+
+    play = app._make_action_button(
+        body, text=app._translate_ui_text("Play"), command=play_or_stop,
+        width=0, bg=colors["surface_alt"], active_bg=colors["selected"],
+        image=app._stream_action_button_icon("Play", colors["green"]),
+    )
+
+    def remeasure():
+        if song.winfo_ismapped() and (resize := getattr(app, "stream_dashboard_resize_callback", None)):
+            resize()
+
+    def arrange(event):
+        available = event.width - 2 * int(body["padx"])
+        if available < play.winfo_reqwidth() + px(190):
+            play.grid(row=1, column=0, sticky="ew", padx=0, pady=(px(8), 0))
+        else:
+            play.grid(row=0, column=1, sticky="e", padx=(px(12), 0), pady=0)
+        song.after_idle(remeasure)
 
     def show(*_):
-        shown.set(line.get() or app._translate_ui_text("Waiting for game music"))
+        text, url = live.dashboard_song()
+        if active():
+            state = app.smwcentral_spc_native_state
+            text = state.get("title") or (text if url == app.smwcentral_spc_overlay_target_url
+                                          else app._translate_ui_text("Loading SPC Player…"))
+        text = text or app._translate_ui_text("Waiting for game music")
+        if song.cget("text") != text:
+            song.configure(text=text)
+            song.after_idle(remeasure)
+        play.configure(text=app._translate_ui_text("Stop" if active() else "Play"),
+                       state="normal" if active() or url else "disabled")
 
-    _watch(song, line, show)
-    for event in ("<Button-1>", "<Return>", "<space>"):
-        song.bind(event, lambda _e: app.live_music.open(checkbox))
+    play.grid(row=0, column=1, sticky="e", padx=(px(12), 0))
+    body.bind("<Configure>", arrange, add="+")
+    _watch(song, live.line, show)
+    _watch(song, app.smwcentral_spc_widget_status, show)
+
+
+def _radio(app, body, colors):
+    def active():
+        return getattr(app, "smwcentral_spc_inline", False) and app.smwcentral_spc_overlay_mode == "radio"
+
+    def listen_or_stop():
+        if active():
+            app._stop_smwcentral_webview_process()
+        else:
+            app._open_smwcentral_radio(inline=True)
+
+    button = app._make_action_button(
+        body, text=app._translate_ui_text("Listen"), command=listen_or_stop, width=0,
+        bg=colors["surface_alt"], active_bg=colors["selected"],
+    )
+    button.pack(fill="x", expand=True)
+    _watch(button, app.smwcentral_spc_widget_status, lambda *_: button.configure(
+        text=app._translate_ui_text("Stop" if active() else "Listen")))
+
+
+def _modes(app, body, colors, *, single=None):
+    """Use the menu's guarded launchers, even when a game is already running."""
+    px = app._ui_px
+    modes = (single,) if single is not None else app._dashboard_game_modes()
+    size = px(24)
+    placeholder = tk.PhotoImage(master=body, width=size, height=size)
+    buttons = []
+
+    def launch(command):
+        if getattr(app, "dashboard_editor", None) is None:
+            command()
+
+    for _, title, _, command in modes:
+        caption = "Start Mode" if single is not None else title
+        buttons.append(app._make_action_button(
+            body, text=app._translate_ui_text(caption), command=lambda fn=command: launch(fn),
+            width=0, fixed_pixel_width=px(120), font_size=-px(14), image=placeholder,
+            bg=colors["surface_alt"], active_bg=colors["selected"],
+        ))
+
+    # Hidden cards are built at startup. Decode artwork only for visible cards.
+    def load_icons(_event):
+        body.unbind("<Map>", on_map)
+        try:
+            from PIL import ImageTk
+            from smw_star_road_art import mode_icon
+        except ImportError:
+            return
+        base = Path(__file__).resolve().parent
+        for button, (_, _, filename, _) in zip(buttons, modes):
+            try:
+                image = mode_icon(base, filename, size)
+            except OSError:
+                button.configure(image=None)
+            else:
+                button.configure(image=ImageTk.PhotoImage(image, master=body))
+
+    on_map = body.bind("<Map>", load_icons, add="+")
+    if single is not None:
+        buttons[0].pack(fill="both", expand=True)
+        return buttons[0]
+
+    # Twelve tracks divide evenly into two, three or four buttons. Spread a
+    # short final row across the full width, too.
+    for index in range(12):
+        body.columnconfigure(index, weight=1, uniform="modes")
+    columns = 0
+
+    def remeasure():
+        if body.winfo_ismapped() and (resize := getattr(app, "stream_dashboard_resize_callback", None)):
+            resize()
+
+    def arrange(event=None):
+        nonlocal columns
+        available = (event.width if event else 0) - 2 * int(body["padx"])
+        count = 1 if available < px(340) else max(2, min(4, available // px(225)))
+        if count == columns:
+            return
+        columns = count
+        for row in range(len(buttons)):
+            body.rowconfigure(row, weight=int(row * count < len(buttons)))
+        for index, button in enumerate(buttons):
+            row, col = divmod(index, count)
+            span = 12 // min(count, len(buttons) - row * count)
+            button.grid(row=row, column=col * span, columnspan=span,
+                        sticky="nsew", padx=px(3), pady=px(3))
+        if event:
+            body.after_idle(remeasure)
+
+    arrange()
+    body.bind("<Configure>", arrange, add="+")
+
+
+def _fit_card(app, body, key, stat_slot, mode_button):
+    """Keep the same live controls while an optional widget changes size."""
+    px, header, label = app._ui_px, body.stream_header, body.stream_title_label
+    title = label.cget("text")
+    previous = None
+
+    def fit(width, height, editing):
+        nonlocal previous
+        one_row = 0 < height < 100
+        compact = one_row or 0 < height < 160 or width < px(215)
+        state = compact, one_row, editing
+        if state == previous:
+            return
+        previous = state
+        header.configure(padx=px(6 if compact else 18), pady=0 if one_row else px(3 if compact else 9))
+        label.configure(font=("Segoe UI", -px(13) if compact else 11, "bold"))
+        body.configure(padx=px(4 if compact else 12), pady=0 if one_row else px(4 if compact else 12))
+        if stat_slot is not None:
+            stat_slot.configure(height=px(18 if one_row else 38))
+            if key == "progress":
+                body.progress_track.configure(height=px(3 if one_row else 6))
+                body.progress_track.pack_configure(pady=(px(2 if one_row else 6), 0))
+        if mode_button is not None:
+            # One row holds a single named launch button. Its edit handle
+            # replaces it during customization so dragging never starts a game.
+            mode_button.configure(text=title if one_row else app._translate_ui_text("Start Mode"),
+                                  pady=0 if one_row else px(6))
+            if one_row and editing:
+                body.pack_forget()
+            elif not body.winfo_manager():
+                body.pack(fill="both", expand=True)
+            if not editing:
+                if one_row:
+                    header.pack_forget()
+                elif not header.winfo_manager():
+                    header.pack(fill="x", before=body.stream_card.pack_slaves()[0])
+
+    return fit
 
 
 def build_widgets(app, body, colors, edit, checkbox):
@@ -106,9 +287,8 @@ def build_widgets(app, body, colors, edit, checkbox):
     }
     shortcuts = {
         "library": ("Open", "Library", app.open_game_library),
-        "radio": ("Listen", "Play", app._open_smwcentral_radio),
-        "identify": ("Open", "Search", app._open_music_identifier_page),
     }
+    modes = {"mode_" + mode[0]: mode for mode in app._dashboard_game_modes()}
     cards = {}
     for key, title in WIDGET_TITLES.items():
         content = app._stream_desk_card(
@@ -121,10 +301,16 @@ def build_widgets(app, body, colors, edit, checkbox):
         heading.pack_configure(fill="x", expand=True)
         app._wrap_to_label_width(heading)
         bind_title_hold(heading, edit)
+        stat_slot = mode_button = None
         if key in stats:
-            _stat(content, stats[key], app._ui_px, colors, progress=key == "progress")
-        elif key == "song":
-            _song(app, content, colors, checkbox)
+            stat_slot = _stat(content, stats[key], app._ui_px, colors, progress=key == "progress")
+        elif key in ("song", "identify"):
+            details = app._open_music_identifier_page if key == "identify" else lambda: app.live_music.open(checkbox)
+            _song(app, content, colors, details)
+        elif key == "radio":
+            _radio(app, content, colors)
+        elif key == "modes" or key in MODE_TITLES:
+            mode_button = _modes(app, content, colors, single=None if key == "modes" else modes[key])
         else:
             caption, icon, command = shortcuts[key]
             button = app._make_action_button(
@@ -133,5 +319,6 @@ def build_widgets(app, body, colors, edit, checkbox):
                 image=app._stream_action_button_icon(icon, colors["text_strong"]),
             )
             button.pack(fill="x", expand=True)
+        content.stream_card.fit_dashboard = _fit_card(app, content, key, stat_slot, mode_button)
         cards[key] = content.stream_card, content.stream_header
     return cards

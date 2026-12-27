@@ -488,12 +488,10 @@ class SmwCentralCommentsTests(unittest.TestCase):
             "_draw_smwcentral_native_spc_player",
             native_player_source,
         )
-        self.assertIn('header = "#29271F"', native_player_draw_source)
-        self.assertIn('background = "#29271F"', native_player_draw_source)
-        self.assertIn('button = "#494640"', native_player_draw_source)
-        self.assertIn('button_active = "#3F5A63"', native_player_draw_source)
-        self.assertIn('progress_fill = "#16BC10"', native_player_draw_source)
-        self.assertIn('volume_fill = "#2498D2"', native_player_draw_source)
+        for part, color in (("header", "surface_alt"), ("background", "surface"),
+                            ("button", "action"), ("button_active", "selected"),
+                            ("progress_fill", "green"), ("volume_fill", "purple")):
+            self.assertIn(f'{part} = STREAM_DESK["{color}"]', native_player_draw_source)
         self.assertIn("button_size = px(34)", native_player_draw_source)
         self.assertIn("supersample = 4", native_player_draw_source)
         self.assertIn("render_supersample = 2", native_player_draw_source)
@@ -519,13 +517,13 @@ class SmwCentralCommentsTests(unittest.TestCase):
         self.assertIn('icon="loop"', native_player_draw_source)
         self.assertIn('sync_glyph = "\\uE895"', native_player_draw_source)
         self.assertIn('"segmdl2.ttf"', native_player_draw_source)
-        self.assertIn('"#B9E9F7" if active', native_player_draw_source)
+        self.assertIn('STREAM_DESK["green"] if active else local_icon_color', native_player_draw_source)
         self.assertIn("ImageFilter.MaxFilter", native_player_draw_source)
         self.assertIn("thicken_radius", native_player_draw_source)
         self.assertIn('icon="skip"', native_player_draw_source)
         self.assertIn('"restart": "Replay Track"', native_player_draw_source)
         self.assertIn('"loop": "Toggle Looping"', native_player_draw_source)
-        self.assertIn('outline="#8DD5EA" if active else None', native_player_draw_source)
+        self.assertIn('outline=STREAM_DESK["green"] if active else None', native_player_draw_source)
         self.assertIn("marquee_surface = Image.new", native_player_draw_source)
         self.assertIn("marquee_started_at", native_player_draw_source)
         self.assertIn("compact_progress_left", native_player_draw_source)

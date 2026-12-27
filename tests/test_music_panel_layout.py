@@ -42,11 +42,10 @@ class MusicLayoutTests(TestCase):
 
     def test_identifier_resizes_while_listening_with_a_long_song_name(self):
         app = self.app
-        page = tracker.InAppPage(self.root, app, "music_identifier", "Music")
+        page = tracker.InAppPage(self.root, app, "settings", "Settings")
         self.addCleanup(page._destroy_from_app)
         page.pack(fill="both", expand=True)
-        app._open_in_app_page = lambda *_: page
-        app._build_main_sidebar_page_heading = mock.Mock()
+        app.active_in_app_page = page
         app._refresh_music_identifier_sources = mock.Mock()
         app._draw_music_identifier_listening_art = mock.Mock()
         app._draw_music_identifier_progress = mock.Mock()
@@ -62,9 +61,22 @@ class MusicLayoutTests(TestCase):
                        "identifier_status", "identifier_detail", "identifier_input_status",
                        "identifier_title", "identifier_artist", "identifier_confidence", "identifier_learning"):
             setattr(app, "music_" + suffix + "_var", tk.StringVar(self.root, suffix + " " + "Long text " * 5))
-        app._open_music_identifier_page()
+        # Supply the scrollable space that the Settings viewport normally manages.
+        canvas = tk.Canvas(page, bd=0, highlightthickness=0)
+        canvas.pack(fill="both", expand=True)
+        tab = tk.Frame(canvas)
+        item = canvas.create_window(0, 0, window=tab, anchor="nw")
+        panel, controls = app._build_music_identifier_panel(tab, page)
+        def fit(_event):
+            canvas.itemconfigure(item, width=canvas.winfo_width(),
+                                 height=max(canvas.winfo_height(), panel.winfo_reqheight()))
+        canvas.bind("<Configure>", fit)
+        panel.bind("<Configure>", fit, add="+")
+        app._activate_music_identifier_panel(controls)
         app._set_music_identifier_running_ui(True)
         self.settle()
+        self.assertTrue(panel.winfo_ismapped())
+        self.assertTrue(app._music_identifier_page_is_open())
         widgets = app.music_identifier_widgets
         for name in ("identify_button", "cancel_button", "index_button", "community_toggle",
                      "play_button", "track_button", "teach_button", "reject_button", "radio_button"):
@@ -106,3 +118,8 @@ class MusicLayoutTests(TestCase):
         canvas.yview_moveto(1)
         self.settle()
         self.assert_visible(close)
+        timers = [job for job in self.root.tk.call("after", "info")
+                  if str(self.root.tk.call("after", "info", job)[0]).endswith("refresh")]
+        self.assertTrue(timers)
+        close.invoke()
+        self.assertFalse(set(timers).intersection(self.root.tk.call("after", "info")))

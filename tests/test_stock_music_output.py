@@ -74,6 +74,26 @@ class StockMusicOutputTests(unittest.TestCase):
             self.assertFalse(reply["songFound"])
             self.assertNotIn(TITLE, reply["chatMessage"])
 
+    def test_bank_title_requires_live_fingerprint_and_never_invents_a_link(self):
+        from smw_bank_titles import BankTitles
+        bank = self.app.live_music.game.bank_titles = BankTitles()
+        bank.entries = {"a"*64: "Example - Castle"}
+        match = bank.resolve(("a"*64,))
+        self.app.live_music.game.current.return_value = match
+        self.app._handle_streamerbot_control_command("identify_current_song", {
+            "directChatReply": True, "sceneName": "SNES Scene", "userName": "Viewer",
+            "rewardName": "What Song Is Playing?",
+        })
+        self.app._start_streamerbot_live_song_lookup.assert_not_called()
+        reply = self.app._dispatch_streamerbot_event.call_args.args[1]
+        self.assertTrue(reply["songFound"])
+        self.assertIn(match["title"], reply["chatMessage"])
+        self.assertFalse(reply["songListenUrl"])
+        self.assertNotIn("SMW Central", reply["chatMessage"])
+        for forged in (dict(match, title=TITLE), dict(match, _bank_key="b"*64)):
+            self.app._dispatch_streamerbot_song_response({}, result=forged)
+            self.assertFalse(self.app._dispatch_streamerbot_event.call_args.args[1]["songFound"])
+
     @patch.object(tracker, "build_obs_widget_state", side_effect=dict)
     def test_obs_shows_stock_overworld_title_and_clears_on_disconnect(self, build):
         app = self.app

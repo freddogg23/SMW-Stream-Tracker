@@ -42,9 +42,9 @@ class ManualTrackerAddTests(unittest.TestCase):
             self.methods[name],
         )
 
-    def test_add_circle_opens_the_manual_tracker_form(self):
+    def test_banner_action_opens_the_manual_tracker_form(self):
         source = self.method_source("open_my_tracker")
-        self.assertIn("make_tracker_circle_action", source)
+        self.assertIn('title_bar.add_action(self._translate_ui_text("Add hack")', source)
         self.assertIn("self._add_tracker_record", source)
 
     def test_manual_form_uses_stream_desk_style_and_refreshes_tracker(self):
