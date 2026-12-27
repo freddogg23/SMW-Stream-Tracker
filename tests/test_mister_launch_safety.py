@@ -226,6 +226,36 @@ class MisterLaunchSafetyTests(unittest.TestCase):
         self.assertFalse(app._mister_rom_on_card(self.sftp, self.game))
         self.assertEqual(platform_mapping_key(app.config, "RetroArch"), "RetroArch")
 
+    def test_level_save_copy_uses_real_mount_without_replacing_original_mapping(self):
+        from smw_mister_game_save import LURN_SIZE, LURN_SHA256, LEVEL_SAVE_SHA256
+        original = "/media/fat/games/SNES/SMW Stream Tracker/Lurn 2 Shell [SMWC 33600].sfc"
+        variant = original.replace("/Lurn", "/Tracker Autosave/Lurn")
+        game = dict(title="Lurn 2 Shell", smwc_id="33600", rom_path=original)
+        app = self.app
+        self.sftp.lstat.side_effect = lambda path: SimpleNamespace(
+            st_size=LURN_SIZE, st_mode=stat.S_IFDIR if path.endswith("Autosave") else stat.S_IFREG)
+        app._mister_remote_file_sha256 = mock.Mock(
+            side_effect=lambda client, path: {original: LURN_SHA256, variant: LEVEL_SAVE_SHA256}[path])
+        result = app._run_mister_game_launch(game)
+        xml = ElementTree.fromstring(app._mister_sftp_write.call_args.args[2])
+        self.assertEqual(xml.find("file").get("path"), variant)
+        self.assertEqual(app._confirm_mister_launch.call_args.args[1], variant)
+        self.assertEqual(tracker.mister_sram_save_destination_for_rom_path(variant),
+                         tracker.mister_sram_save_destination_for_rom_path(original))
+        app._remember_last_launched_hack = mock.Mock()
+        with mock.patch.object(tracker, "save_config"):
+            app._finish_catalog_game_launch(game, result, None)
+        mappings = platform_mapping(app.config, app.config["platform_rom_mappings"], "MiSTer")
+        self.assertEqual(mappings["smwc:33600"], original)
+        hints = platform_mapping(app.config, app.config["platform_last_roms"], "MiSTer")
+        self.assertEqual(hints["path"], variant)
+        app._mister_remote_file_sha256.reset_mock()
+        ra = app._run_mister_game_launch(dict(game, _mister_use_retroachievements_core=True))
+        self.assertEqual(ra["path"], original)
+        app.config["mister_save_sram_after_level"] = False
+        self.assertEqual(app._run_mister_game_launch(game)["path"], original)
+        app._mister_remote_file_sha256.assert_not_called()
+
     def test_legacy_hints_only_apply_to_one_console(self):
         legacy = {"MiSTer": {"path": "Previous.sfc"}}
         self.assertTrue(platform_mapping(self.app.config, legacy, "MiSTer"))
@@ -276,7 +306,6 @@ class MisterLaunchSafetyTests(unittest.TestCase):
         app.worker.send_mister_sram_save_event("checkpoint", object())
         event = app.worker.event_queue.get_nowait()
         app.mister_sram_save_thread = app.mister_sram_save_after_id = None
-        app.mister_sram_save_generation = app.mister_sram_save_last_requested_at = 0
         app.startup_check = False
         callbacks, order = [], []
         app.root.after = lambda delay, fn: callbacks.append(fn) if delay else fn()

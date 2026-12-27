@@ -160,6 +160,163 @@ class StartupGameTests(unittest.TestCase):
         self.enterContext(patch.object(tracker, "append_error_log"))
         self.enterContext(patch.object(tracker, "mister_live_sram_size", return_value=4096))
 
+    def prepare_manual_retry(self):
+        self.prepare_live_save()
+        app = self.app
+        self.enterContext(patch.object(tracker, "save_config"))
+        del app._record_mister_sram_save_failure, app._record_mister_sram_save_success
+        app._mister_sftp_write = Mock()
+        app.startup_check = False
+        app.connection_is_connected = True
+        app.mister_sram_dashboard_prompt = object()
+        app.mister_sram_dashboard_status_var = Mock()
+        app.mister_sram_save_after_id = None
+        self.w.active_save_slot, self.w.authoritative_exit_count = 0, 24
+        app._record_mister_sram_save_failure("Previous failure", target=self.target)
+        self.timers = []
+
+        def schedule(delay, callback):
+            if delay:
+                self.timers.append(callback)
+                return "scheduled"
+            callback()
+
+        app.root.after = schedule
+
+    def finish_manual_retry(self):
+        app = self.app
+        self.assertTrue(app._mister_manual_save_pending)
+        self.assertEqual(len(self.timers), 1)
+        self.timers.pop()()
+        app.mister_sram_save_thread.join(timeout=5)
+        self.assertFalse(app._mister_manual_save_pending)
+        return app.mister_sram_receipt.result(timeout=1)
+
+    def test_manual_save_forces_core_request_once_even_when_bytes_match(self):
+        self.prepare_manual_retry()
+        app = self.app
+        self.data[self.save] = self.live
+        app._manual_mister_sram_save()
+        app._manual_mister_sram_save()
+        app._request_mister_core_sram_flush.assert_not_called()
+        self.assertEqual(app._mister_dashboard_notice[2], "red")
+        self.assertTrue(self.finish_manual_retry())
+        app._request_mister_core_sram_flush.assert_called_once()
+        self.assertEqual(app._mister_dashboard_notice[2], "green")
+        self.assertEqual(app._mister_sram_saved_record()["reason"], "manual save")
+        self.assertFalse(app._mister_sram_warning(app._mister_sram_context()))
+        app._manual_mister_sram_save()
+        self.assertFalse(self.timers)
+
+    def test_manual_save_uses_fresh_bytes_and_keeps_warning_until_progress_catches_up(self):
+        self.prepare_manual_retry()
+        app = self.app
+
+        def file(exits):
+            image = bytearray(4096)
+            image[0x8C] = exits
+            image[0x8D:0x8F] = (0x5A5A - exits).to_bytes(2, "little")
+            return bytes(image)
+
+        self.live = self.data[self.save] = file(19)
+        app._manual_mister_sram_save()
+        self.assertFalse(self.finish_manual_retry())
+        self.assertEqual(app._mister_dashboard_notice[2], "red")
+        self.assertIn("game shows 24", app._mister_dashboard_notice[1])
+        app._manual_mister_sram_save()
+        self.live = file(24)
+        self.assertTrue(self.finish_manual_retry())
+        self.assertEqual(self.data[self.save], file(24))
+        self.assertEqual(app._mister_dashboard_notice[2], "green")
+        self.assertEqual(app._request_mister_core_sram_flush.call_count, 2)
+
+    def test_manual_save_blocks_newer_disk_progress_and_changed_source(self):
+        self.prepare_manual_retry()
+        app = self.app
+        self.live = bytes(4096)
+        app._manual_mister_sram_save()
+        self.assertFalse(self.finish_manual_retry())
+        self.assertIn("blank", app._mister_dashboard_notice[1])
+        self.live = b"x" * 4096
+        newer = bytearray(4096)
+        newer[0x8C] = 30
+        newer[0x8D:0x8F] = (0x5A5A - 30).to_bytes(2, "little")
+        self.data[self.save] = bytes(newer)
+        app._manual_mister_sram_save()
+        self.assertFalse(self.finish_manual_retry())
+        self.assertIn("protect newer progress", app._mister_dashboard_notice[1])
+        self.data.pop(self.save)
+        app._manual_mister_sram_save()
+        self.w.active_save_slot = 1
+        self.assertFalse(self.finish_manual_retry())
+        self.w.active_save_slot = 0
+        app._manual_mister_sram_save()
+        self.mount(CHICANERY)
+        self.assertFalse(self.finish_manual_retry())
+        self.assertEqual(app._mister_dashboard_notice[2], "red")
+        app._request_mister_core_sram_flush.assert_not_called()
+        app._mister_sftp_write.assert_not_called()
+
+    def test_manual_retry_does_not_follow_a_new_console_or_start_disconnected(self):
+        self.prepare_manual_retry()
+        app = self.app
+        app.connection_is_connected = False
+        app._manual_mister_sram_save()
+        self.assertIn("Reconnect", app.status_var.set.call_args.args[0])
+        self.assertFalse(self.timers)
+        app.connection_is_connected = True
+        app._manual_mister_sram_save()
+        app.config["mister_host"] = "other.invalid"
+        self.assertFalse(self.finish_manual_retry())
+        app._request_mister_core_sram_flush.assert_not_called()
+
+    def test_older_live_and_disk_exits_are_not_reported_as_current(self):
+        self.prepare_live_save()
+
+        def file(exits):
+            payload = bytearray(4096)
+            payload[0x8C] = exits
+            payload[0x8D:0x8F] = (0x5A5A - exits).to_bytes(2, "little")
+            return bytes(payload)
+
+        self.app._mister_sftp_write = Mock()
+        self.live = self.data[self.save] = file(19)
+        self.target.update(sram_payload=self.live[:2048], mister_slot=0, mister_exits=24)
+        self.assertFalse(self.app._flush_mister_sram_in_background(self.target))
+        warning = self.app._record_mister_sram_save_failure.call_args.args[1]
+        self.assertIn("Mario A has 19 saved exits", warning)
+        self.assertIn("24", warning)
+        self.app._request_mister_core_sram_flush.assert_not_called()
+        self.app._record_mister_sram_save_success.assert_not_called()
+
+        # The game then commits the updated progress to live memory.
+        self.live = file(24)
+        self.assertTrue(self.app._flush_mister_sram_in_background(self.target))
+        self.app._request_mister_core_sram_flush.assert_called_once()
+        self.app._record_mister_sram_save_success.assert_called_once()
+        self.assertEqual(self.data[self.save], self.live)
+        self.app._mister_sftp_write.assert_called_once_with(
+            self.sftp, self.save + ".smwtracker-previous", file(19))
+
+    def test_earlier_request_does_not_hide_later_exit_with_only_backup_valid(self):
+        self.prepare_live_save()
+        sample = bytearray(4096)
+        offset = tracker.SMW_SRAM_BACKUP_SLOT_DELTA
+        sample[offset + 0x8C] = 19
+        sample[offset + 0x8D:offset + 0x8F] = (0x5A5A - 19).to_bytes(2, "little")
+        self.live = self.data[self.save] = bytes(sample)
+        self.w.active_save_slot, self.w.authoritative_exit_count = 0, 20
+        self.target.update(sram_payload=self.live[:2048], mister_slot=0, mister_exits=19)
+        self.assertFalse(self.app._flush_mister_sram_in_background(self.target))
+        self.assertIn("game shows 20", self.app._record_mister_sram_save_failure.call_args.args[1])
+        self.app._request_mister_core_sram_flush.assert_not_called()
+
+    def test_unrecognized_slot_format_still_gets_verified_by_full_bytes(self):
+        self.prepare_live_save()
+        self.target.update(mister_slot=1, mister_exits=107)
+        self.assertTrue(self.app._flush_mister_sram_in_background(self.target))
+        self.app._record_mister_sram_save_success.assert_called_once()
+
     def test_no_filename_bridge_verifies_live_save_and_rechecks_disk(self):
         self.prepare_live_save()
         self.assertTrue(self.app._flush_mister_sram_in_background(self.target))
@@ -193,8 +350,14 @@ class StartupGameTests(unittest.TestCase):
         self.app._request_mister_core_sram_flush.assert_not_called()
         self.app._record_mister_sram_save_success.assert_not_called()
         message = self.app._record_mister_sram_save_failure.call_args
-        self.assertIn("Waiting for the game", message.args[1])
-        self.assertEqual(message.kwargs["color"], "yellow")
+        with patch.object(tracker, "save_config"):
+            tracker.TrackerApp._record_mister_sram_save_failure(
+                self.app, *message.args, **message.kwargs)
+        context, warning, color = self.app._mister_dashboard_notice
+        self.assertEqual(context, self.app._mister_sram_context(self.target))
+        self.assertEqual(color, "red")
+        self.assertIn("Save manually", warning)
+        self.assertIn("SRAM buffer is blank", warning)
 
     def test_conflicting_filename_directory_and_menu_abort_before_write(self):
         self.prepare_live_save()

@@ -74,6 +74,7 @@ from smw_stock_music import OriginalMusic, is_stock_song
 from smw_live_rom import platform_mapping_key, platform_mapping
 from smw_rom_identity import RomProbe, SAMPLE_LENGTH, SAMPLE_OFFSETS, retroarch_content
 from smw_mister_core import detect_snes_core, mister_rom_search_roots, mister_storage_root
+from smw_mister_game_save import is_lurn, prepare_level_save_launch
 
 try:
     import paramiko
@@ -2720,8 +2721,9 @@ MISTER_VIRTUAL_STATES_BINARY_SHA256 = (
     "6e65df7853ece738c6a8422e21b4b15f40a197504db94e4f706b5081c6e8f592"
 )
 MISTER_VIRTUAL_STATES_MAX_BYTES = 64 * 1024 * 1024
-MISTER_LEVEL_SRAM_SAVE_DELAY_MS = 2200
-MISTER_LEVEL_SRAM_SAVE_MIN_INTERVAL_SECONDS = 8.0
+# Allow a few game frames for a new checkpoint to reach cartridge SRAM.
+# This delay belongs to each event. New events never restart it.
+MISTER_LEVEL_SRAM_SAVE_DELAY_MS = 500
 MISTER_PERIODIC_SRAM_SAVE_INTERVAL_MS = 5 * 60 * 1000
 MISTER_VIRTUAL_STATES_UPSTREAM_COMMIT = (
     "fd9d609df72783fe550baf3a76b7064fed792da2"
@@ -29396,6 +29398,7 @@ DEFAULT_CONFIG = {
     "active_mister_profile": "",
     "mister_save_sram_after_level": True,
     "mister_sram_history": [],
+    "mister_sram_warnings": [],
     "mister_last_sram_saved_at": "",
     "mister_last_sram_saved_profile": "",
     "mister_last_sram_saved_game": "",
@@ -30055,6 +30058,10 @@ class MisterSramGameChangedError(RuntimeError):
     """The live cartridge or the console's mount changed during a save."""
 
 
+class MisterSramProgressPending(RuntimeError):
+    """The game has more confirmed exits than the active on-disk slot."""
+
+
 class MisterSramBlankError(RuntimeError):
     """The live cartridge has no usable SRAM data to write yet."""
 
@@ -30136,6 +30143,16 @@ def mister_sram_core_flush_verification(
     return "core write and SRAM match" if ack == "saved" else "already saved"
 
 
+def smw_slot_exit_count(slot_data: bytes) -> int | None:
+    """Only interpret the exit byte when the standard SMW checksum validates."""
+    if len(slot_data) != SAVE_SLOT_SIZE:
+        return None
+    checksum = int.from_bytes(slot_data[0x8D:0x8F], "little")
+    if (sum(slot_data[:0x8D]) + checksum) & 0xFFFF != 0x5A5A:
+        return None
+    return slot_data[0x8C]
+
+
 def smw_sram_valid_slot_exit_counts(payload: object) -> dict[int, int]:
     """Return validated Mario A/B/C exit counters from one SMW SRAM image."""
     if not isinstance(payload, (bytes, bytearray, memoryview)):
@@ -30150,13 +30167,9 @@ def smw_sram_valid_slot_exit_counts(payload: object) -> dict[int, int]:
             primary_offset,
             primary_offset + SMW_SRAM_BACKUP_SLOT_DELTA,
         ):
-            slot_payload = sram[offset : offset + SAVE_SLOT_SIZE]
-            if len(slot_payload) != SAVE_SLOT_SIZE:
-                continue
-            stored_checksum = int.from_bytes(slot_payload[0x8D:0x8F], "little")
-            if (sum(slot_payload[:0x8D]) + stored_checksum) & 0xFFFF != 0x5A5A:
-                continue
-            valid_counts.append(int(slot_payload[0x8C]))
+            count = smw_slot_exit_count(sram[offset : offset + SAVE_SLOT_SIZE])
+            if count is not None:
+                valid_counts.append(count)
         if valid_counts:
             counts[int(slot)] = max(valid_counts)
     return counts
@@ -30235,9 +30248,8 @@ JOYPAD_AXLR_PRESSED_ADDRESS = "F50018"  # $7E0018; newly pressed A/X/L/R
 # Read five small WRAM windows that contain every live value the tracker uses.
 # This keeps Mario's $7E:0071 death byte authoritative without restoring the
 # old burst of ten one-byte requests, and avoids transferring a full 8 KiB on
-# every RetroArch polling cycle. read_game_state() samples $7E:0071 once more
-# after these windows so a death state must agree at both ends of the shared
-# sample instead of trusting one transient RA_SNES value.
+# every RetroArch polling cycle. Confirm $09 immediately so a short death
+# does not have to outlast the other four bridge requests.
 LIVE_STATE_BASE_ADDRESS = "F50000"
 LIVE_STATE_SIZE = 0x2000
 LIVE_STATE_WINDOWS = (
@@ -30349,15 +30361,18 @@ def mister_sram_transition_reasons(
     previous_midway: int | None,
     midway: int,
     session_active: bool,
+    previous_flags: int | None = None,
+    flags: int = 0,
 ) -> tuple[str, ...]:
     """Return safe automatic SRAM-save boundaries in one live SMW sample."""
     reasons: list[str] = []
-    if (
-        session_active
-        and mode == LEVEL_MODE
-        and previous_midway == 0
-        and int(midway) != 0
-    ):
+    # Some games number checkpoints in $13CE. Others expose the midway
+    # flag via $1EA2 + translevel. Compare the latter only within one level.
+    checkpoint = (previous_midway is not None and midway > 0
+                  and midway != previous_midway)
+    flag_raised = (previous_flags is not None and not (previous_flags & 0x40)
+                   and bool(flags & 0x40) and not previous_midway)
+    if session_active and mode == LEVEL_MODE and (checkpoint or flag_raised):
         reasons.append("midpoint or checkpoint reached")
     if (
         session_active
@@ -31347,8 +31362,9 @@ def load_config() -> dict[str, Any]:
             pass
 
     config["ui_scale_percent"] = normalize_ui_scale_percent(config["ui_scale_percent"])
-    if not isinstance(config["mister_sram_history"], list):
-        config["mister_sram_history"] = []
+    for key in ("mister_sram_history", "mister_sram_warnings"):
+        if not isinstance(config[key], list):
+            config[key] = []
     config["dashboard_panels"] = normalize_panels(
         saved.get("dashboard_panels"), config.get("dashboard_show_banner", True)
     )
@@ -32042,6 +32058,11 @@ class TrackerWorker:
 
         self.previous_mode: int | None = None
         self.previous_midway_point: int | None = None
+        self._mister_level_flags: tuple[int, int] | None = None
+        self._mister_clear_recheck = False
+        self._mister_next_sram_at: float | None = None
+        self._mister_slot_watch: tuple[int, bytes] | None = None
+        self._mister_slot_check_at = 0.0
         self.previous_exit_count: int | None = None
         self.displayed_exit_count: int | None = None
         self.provisional_goal_exit = False
@@ -32152,9 +32173,6 @@ class TrackerWorker:
         # retry identity used by the no-death-byte fallback.
         self.last_gameplay_level_number: int | None = None
         self.death_retry_origin_level_number: int | None = None
-        # A short animation can precede a return to a different checkpoint
-        # room. It cannot confirm a death by itself without a matching lock.
-        self.death_retry_animation_until = 0.0
         self.intentional_level_transition_pending = False
         # File selection/loading can expose a stale $71 = 09 or a lives-byte
         # handoff. Require one normal playable sample before accepting either
@@ -32677,13 +32695,49 @@ class TrackerWorker:
             ),
         )
 
-    def request_mister_sram_snapshot(self, reason: str) -> None:
-        """Queue a live-SRAM snapshot on the worker's attached connection."""
-        payload = json.dumps(
-            {"reason": str(reason or "safe gameplay boundary")},
-            separators=(",", ":"),
-        )
-        self.command_queue.put("mister_sram_snapshot:" + payload)
+    def _check_mister_sram_interval(self, now: float, ws) -> None:
+        """Keep a five-minute deadline on the active game, independent of Tk."""
+        if (not self.game_started or not self.previous_rom_path
+                or self.config.get("selected_platform") != "MiSTer"
+                or not self.config.get("mister_save_sram_after_level", True)):
+            self._mister_next_sram_at = None
+            self._mister_slot_watch = None
+            self._mister_slot_check_at = 0.0
+            return
+        interval = MISTER_PERIODIC_SRAM_SAVE_INTERVAL_MS / 1000
+        due = self._mister_next_sram_at
+        if due is None:
+            self._mister_next_sram_at = now + interval
+        elif now >= due and ws is not None:
+            # Catch up once on the first live sample after a stall. Preserve
+            # the cadence without replaying every missed interval.
+            self._mister_next_sram_at = due + (1 + int((now - due) // interval)) * interval
+            self.send_mister_sram_save_event("five-minute interval", ws)
+
+        # A hack can defer updating its file until well after the goal, e.g.
+        # when the player accepts an in-game save prompt. Watch just the
+        # active slot and send any newly committed file through the same
+        # full-SRAM, mount and rollback checks as a normal autosave.
+        slot = self.active_save_slot
+        if ws is None or slot not in SAVE_SLOT_OFFSETS or now < self._mister_slot_check_at:
+            return
+        self._mister_slot_check_at = now + 2.0
+        try:
+            sample = self.read_save_slot_sram(ws, slot)
+        except Exception:
+            # An optional probe must not interrupt tracking or cancel a save.
+            return
+        if len(sample) != SAVE_SLOT_SIZE:
+            return
+        previous = self._mister_slot_watch
+        self._mister_slot_watch = (slot, sample)
+        count = smw_slot_exit_count(sample)
+        if count is None or previous == self._mister_slot_watch:
+            return
+        if previous is not None and previous[0] == slot:
+            self.send_mister_sram_save_event("in-game save", ws)
+        elif count < (self.authoritative_exit_count or 0):
+            self.send_mister_sram_save_event("checking saved progress", ws)
 
     def confirm_mister_sram_snapshot(
         self, host: str, rom_path: str, size: int = MISTER_SRAM_SIZE,
@@ -32762,9 +32816,15 @@ class TrackerWorker:
                 ),
             )
             return
+        slot = getattr(self, "active_save_slot", None)
+        if slot in SAVE_SLOT_OFFSETS:
+            offset = SAVE_SLOT_OFFSETS[slot]
+            self._mister_slot_watch = (slot, sram_payload[offset:offset + SAVE_SLOT_SIZE])
         self.send_event(
             "mister_sram_save",
             receipt=receipt,
+            mister_slot=slot,
+            mister_exits=getattr(self, "authoritative_exit_count", None),
             reason=str(reason or "safe gameplay boundary"),
             rom_path=rom_path,
             sram_payload=sram_payload,
@@ -33042,7 +33102,6 @@ class TrackerWorker:
         self.death_retry_origin_level = None
         self.last_gameplay_level_number = None
         self.death_retry_origin_level_number = None
-        self.death_retry_animation_until = 0.0
         self.intentional_level_transition_pending = False
         # File selection/loading can expose a stale $71 = 09 or a lives-byte
         # handoff. Require one normal playable sample before accepting either
@@ -33442,6 +33501,11 @@ class TrackerWorker:
 
         self.previous_mode = None
         self.previous_midway_point = None
+        self._mister_level_flags = None
+        self._mister_clear_recheck = False
+        self._mister_next_sram_at = None
+        self._mister_slot_watch = None
+        self._mister_slot_check_at = 0.0
         self.previous_exit_count = None
         self.previous_player_state = None
         self.previous_player_lives = None
@@ -33456,7 +33520,6 @@ class TrackerWorker:
         self.death_retry_origin_level = None
         self.last_gameplay_level_number = None
         self.death_retry_origin_level_number = None
-        self.death_retry_animation_until = 0.0
         self.intentional_level_transition_pending = False
         self.death_startup_guard_active = False
         self.displayed_exit_count = None
@@ -33767,17 +33830,6 @@ class TrackerWorker:
                 finally:
                     self.stop_event.set()
                 return
-
-            if command.startswith("mister_sram_snapshot:"):
-                try:
-                    payload = json.loads(command.split(":", 1)[1])
-                    reason = str(
-                        payload.get("reason", "five-minute interval")
-                    )
-                except (TypeError, ValueError, json.JSONDecodeError):
-                    reason = "five-minute interval"
-                self.send_mister_sram_save_event(reason, ws)
-                continue
 
             if command == "reload_spreadsheet":
                 try:
@@ -38538,9 +38590,11 @@ finally {
         if mode in TITLE_SCREEN_MODES or mode >= 0x18:
             if self._amk_level_run is not None:
                 self._clear_amk_sample(end_level=True)
-        elif raw.get("player_state") == 0x09 and self._amk_held_level is not None:
-            # read_game_state has already confirmed $71 twice. Catch the
-            # animation before the slower death counter sees the same sample.
+        elif self._amk_held_level is not None and (
+            raw.get("player_state") == 0x09 or raw.get("retry_fade")
+        ):
+            # The music reader runs before the counter confirms a reload.
+            # Hold the current song instead of starting a fresh area visit.
             self._note_amk_death()
         if self.amk_title_session and mode not in TITLE_MUSIC_MODES:
             self._clear_amk_sample()
@@ -38594,7 +38648,7 @@ finally {
                          or raw.get("player_state") in INTENTIONAL_LEVEL_TRANSITION_PLAYER_STATES)
             blocked = raw.get("paused") or raw.get("sprite_lock") or raw.get("player_state") == 0x09
             if self._amk_death_pending:
-                if blocked or traveling:
+                if blocked or traveling or self.death_retry_transition_pending:
                     return
                 # Only a death can reuse a previously confirmed checkpoint
                 # room. An unseen room must never inherit the death room's song.
@@ -38732,6 +38786,70 @@ finally {
                 self._amk_map_track = raw.get("music_track")
             self._amk_next_probe = time.monotonic() + 1.5
 
+    def _confirm_player_edge(self, ws, action: int, room: int, direction: int) -> bool:
+        """Confirm a short $71 edge with its own mode, slot and room sample."""
+        # One contiguous request from $71 through the last byte of $010B.
+        block = self.read_memory(ws, PLAYER_STATE_ADDRESS, 0x10D - 0x71)
+        mode = block[0x100 - 0x71]
+        lock = block[0x9D - 0x71]
+        # An instant retry may enter the fade while $09 is still asserted.
+        active = mode == LEVEL_MODE or (action == 9 and mode == 0x0F and lock == 0x30)
+        return bool(
+            active and block[0] == action and (action == 9 or not lock)
+            and not block[0x88 - 0x71] and block[0x89 - 0x71] == direction
+            and block[0x10A - 0x71] == self.active_save_slot
+            and int.from_bytes(block[-2:], "little") == room
+        )
+
+    def _wait_for_player_edge(self, ws, raw: dict[str, int], delay: float) -> None:
+        """Use idle time between full polls to catch $09 and short respawns.
+
+        Keep one reader on the bridge. Only a changed action needs a second
+        request and fresh level/goal checks. Never advance timers or the
+        general reconciliation filter with a partial snapshot.
+        """
+        previous = self.last_stabilized_live_state or {}
+        if not (
+            delay > 0.025 and self.current_time_key and self.level_id is not None
+            and not self.level_finished and not self.level_waiting_for_start
+            and not self.death_startup_guard_active and not self.slot_lives_baseline_pending
+            and not self.intentional_level_transition_pending
+            and not self.death_retry_transition_pending
+            and raw.get("mode") == previous.get("mode") == LEVEL_MODE
+            and raw.get("level_number") == previous.get("level_number")
+            and raw.get("translevel") == previous.get("translevel") == self.level_id
+            and raw.get("save_slot") == self.active_save_slot
+            and raw.get("exits") == previous.get("exits")
+            and not raw.get("intentional_transition") and not raw.get("pipe_timer")
+            and not raw.get("paused") and not raw.get("level_end_timer")
+            and raw.get("verified_player_action") in (0, 9)
+        ):
+            self.stop_event.wait(delay)
+            return
+
+        deadline = time.monotonic() + delay
+        # Bound the extra work on a slow bridge and leave the normal poll
+        # schedule intact. Do not continue on a timeout with a stale reply.
+        for _ in range(4):
+            if deadline - time.monotonic() < 0.025:
+                break
+            if self.stop_event.wait(0.020) or self.connection_pause_event.is_set():
+                return
+            action = self.read_byte(ws, PLAYER_STATE_ADDRESS)
+            if action not in (0, 9):
+                break
+            if action == self.previous_player_state:
+                continue
+            if not self._confirm_player_edge(ws, action, raw["level_number"], raw["pipe_action"]):
+                break
+            context = self.read_memory(ws, "F51380", 0x120)
+            if (context[0x13BF - 0x1380] != self.level_id
+                    or context[0x13D4 - 0x1380] or context[0x1493 - 0x1380]):
+                break
+            self.update_death_counter_from_state(action, LEVEL_MODE)
+            return
+        self.stop_event.wait(max(0.0, deadline - time.monotonic()))
+
     def read_game_state(
         self,
         ws: websocket.WebSocket,
@@ -38740,13 +38858,18 @@ finally {
         # only the last existing read for that layout, never add a round trip.
         submap_offset = self.music_submap_offset
         embedded = getattr(self.legacy_music, "embedded", False)
-        snapshots = [
-            (
-                int(address, 16),
-                self.read_memory(ws, address, 0xC4 if address == "F51F00" and submap_offset == 0x1FC2 else size),
-            )
-            for address, size in LIVE_STATE_WINDOWS
-        ]
+        snapshots = []
+        early_action = None
+        for address, size in LIVE_STATE_WINDOWS:
+            if address == "F51F00" and submap_offset == 0x1FC2:
+                size = 0xC4
+            chunk = self.read_memory(ws, address, size)
+            snapshots.append((int(address, 16), chunk))
+            if (address == LIVE_STATE_BASE_ADDRESS and chunk[0x71] == 0x09
+                    and chunk[0x100] in (LEVEL_MODE, 0x0F)):
+                # Check immediately. The remaining four windows can take
+                # longer than the entire death animation in a retry hack.
+                early_action = self.read_byte(ws, PLAYER_STATE_ADDRESS)
 
         if (
             snapshots
@@ -38780,7 +38903,7 @@ finally {
         player_state = byte_at(PLAYER_STATE_ADDRESS)
         primary_player_state = player_state
         try:
-            late_player_state = self.read_byte(
+            late_player_state = early_action if early_action is not None else self.read_byte(
                 ws,
                 PLAYER_STATE_ADDRESS,
             )
@@ -38789,10 +38912,15 @@ finally {
             # snapshot remains usable if a bridge disconnect begins between
             # the main reads and this optional one-byte check.
             late_player_state = None
-        # A genuine SMW death state normally persists across both reads.  A
-        # lone $09 at either edge is an incoherent bridge sample and must not
-        # become an irreversible death event.  Lives and retry transitions
-        # remain independent fallbacks for unusually short custom routines.
+        # If Mario died during the other reads, verify the trailing edge
+        # against fresh room/slot data. Never accept an isolated $09.
+        if (primary_player_state == 0 and late_player_state == 9
+                and byte_at(GAME_MODE_ADDRESS) == LEVEL_MODE
+                and byte_at(SAVE_SLOT_ADDRESS) == self.active_save_slot
+                and byte_at(TRANSLEVEL_ADDRESS) == self.level_id
+                and self._confirm_player_edge(ws, 9, little_endian_word_at(LEVEL_NUMBER_ADDRESS),
+                                              byte_at(PIPE_ACTION_ADDRESS))):
+            player_state = primary_player_state = 9
         if player_state == 0x09 and late_player_state != 0x09:
             player_state = 0x00
         elif player_state != 0x09 and late_player_state == 0x09:
@@ -38808,6 +38936,43 @@ finally {
         )
 
         translevel = byte_at(TRANSLEVEL_ADDRESS)
+        mode = byte_at(GAME_MODE_ADDRESS)
+        sprite_lock = byte_at(SPRITE_LOCK_ADDRESS)
+        previous = self.last_stabilized_live_state or {}
+        # Some instant retries briefly show $71=09, then hold $71=06 with
+        # sprites frozen during the $0F fade. Unlike a vertical pipe, travel
+        # did not start in gameplay. Classify the *raw* mode before the
+        # confirmation filter can hold $14 over the first fade sample.
+        retry_fade = bool(
+            not pipe_timer and not byte_at(PAUSE_FLAG_ADDRESS)
+            and not byte_at(LEVEL_END_TIMER_ADDRESS) and not self.level_finished
+            and not self.intentional_level_transition_pending
+            and translevel == self.level_id
+            and byte_at(SAVE_SLOT_ADDRESS) == self.active_save_slot
+            and primary_player_state in (0, 6) and late_player_state in (0, 6)
+            and (
+                (mode == 0x0F and sprite_lock == 0x30 and primary_player_state == 6)
+                # The action can clear a frame later than the mode or lock.
+                or (previous.get("retry_fade") and 0x0F <= mode <= 0x13)
+            )
+        )
+        # The confirmation read can already be in the fade while the first
+        # read is still in gameplay. Defer that lone $06 until the next mode
+        # is known. A pipe timer or a primary travel action always wins.
+        late_vertical = (
+            mode == LEVEL_MODE and primary_player_state in (0, 9)
+            and late_player_state == 6 and not pipe_timer
+        )
+        if retry_fade:
+            # Keep the physical action below for diagnostics. Let the existing
+            # retry detector confirm the return to the same uncleared room.
+            player_state = 0
+            intentional_transition = False
+        elif previous.get("late_vertical"):
+            intentional_transition = True
+        elif late_vertical:
+            intentional_transition = False
+
         # Both players' submaps and the player turn are already in the
         # standard windows. Read them for engines with separate map banks.
         music_submap = -1
@@ -38820,7 +38985,9 @@ finally {
         )
 
         return {
-            "mode": byte_at(GAME_MODE_ADDRESS),
+            "mode": mode,
+            "retry_fade": int(retry_fade),
+            "late_vertical": int(late_vertical),
             "level_number": little_endian_word_at(LEVEL_NUMBER_ADDRESS),
             "save_slot": byte_at(SAVE_SLOT_ADDRESS),
             "player_state": player_state,
@@ -38830,7 +38997,7 @@ finally {
             "pipe_timer": pipe_timer,
             "pipe_action": byte_at(PIPE_ACTION_ADDRESS),
             "intentional_transition": int(intentional_transition),
-            "sprite_lock": byte_at(SPRITE_LOCK_ADDRESS),
+            "sprite_lock": sprite_lock,
             "player_lives": byte_at(PLAYER_LIVES_ADDRESS),
             "music_track": byte_at(MUSIC_TRACK_ADDRESS),
             "music_submap": music_submap,
@@ -38900,7 +39067,9 @@ finally {
         verified_animation = (
             raw["player_state"] == 0x09
             and raw.get("verified_player_action") == 0x09
-            and raw["mode"] == previous_state.get("mode") == LEVEL_MODE
+            and previous_state.get("mode") == LEVEL_MODE
+            and (raw["mode"] == LEVEL_MODE
+                 or (raw["mode"] == 0x0F and raw.get("sprite_lock") == 0x30))
             and raw["save_slot"] == previous_state.get("save_slot") == self.active_save_slot
             and raw["translevel"] == previous_state.get("translevel") == self.level_id
             and raw["level_number"] == previous_state.get("level_number")
@@ -38922,7 +39091,6 @@ finally {
                     # The previous poll can straddle the start of the
                     # animation. Only this poll must agree at both ends.
                     and previous_state.get("verified_player_action") in (0, -1)
-                    and not previous_state.get("sprite_lock")
                     and not previous_state.get("paused")
                     and not previous_state.get("level_end_timer")
                 )
@@ -38995,22 +39163,28 @@ finally {
                     continue
                 required_samples += 3
 
-            # In Balanced mode, a gameplay freeze plus two matching reads
-            # confirms a short death even if the next poll is a retry.
-            if (
-                field == "player_state"
-                and required_samples == 2
-                and verified_animation
-                and (
-                    not self.death_detection_latched
-                    or (
-                        self.death_alive_samples > 0
-                        and raw["player_lives"] == previous_state.get("player_lives")
-                    )
-                )
-                and raw.get("sprite_lock")
-            ):
+            # The two physical $09 reads have already confirmed the edge.
+            # A freeze, lives change or another full poll is not required.
+            if field == "player_state" and verified_animation:
                 required_samples = 1
+
+            if field == "player_state" and "verified_player_action" in raw:
+                # A disputed read is neither a new death nor a respawn.
+                # Do not let several of these clear a held $09, or promote
+                # a real code from the wrong slot while its slot ID is held.
+                uncertain = raw["verified_player_action"] == -1 and (
+                    confirmed == 9 or self.previous_player_state == 9
+                )
+                invalid = value == 9 and (
+                    raw.get("paused") or raw.get("level_end_timer") or self.level_finished
+                    or raw.get("pipe_timer") or raw.get("intentional_transition")
+                    or raw["save_slot"] != self.active_save_slot
+                    or raw["mode"] not in (LEVEL_MODE, 0x0F)
+                )
+                if uncertain or invalid:
+                    self.pending_live_state_fields.pop(field, None)
+                    filtered[field] = 9 if self.previous_player_state == 9 else 0
+                    continue
 
             # Preserve a brief, coherent respawn during instant retry.
             if (
@@ -39024,6 +39198,7 @@ finally {
                 and raw["translevel"] == previous_state.get("translevel")
                 and raw["level_number"] == previous_state.get("level_number")
                 and not raw.get("sprite_lock", 0)
+                and not raw.get("paused")
                 and not death_sample_is_suspicious(
                     respawn_state,
                     previous_mode=LEVEL_MODE,
@@ -39230,6 +39405,7 @@ finally {
         # consumed, one clean sample is enough to rearm.  If no lives drop is
         # observed, accept several clean player-state samples instead; this
         # still supports hacks that never update the standard lives byte.
+        delayed_drop_on_new_edge = False
         if self.death_detection_latched:
             # A coherent clean sample followed by a fresh $71 = $09 edge is
             # a new death cycle even when an instant-retry hack respawns and
@@ -39242,6 +39418,9 @@ finally {
                 and death_context
             )
             if rapid_new_death_cycle:
+                # The filtered lives value can still belong to the previous
+                # death. Keep the normal grace for this death's own decrement.
+                delayed_drop_on_new_edge = lives_decreased and not self.death_latch_saw_lives_drop
                 self.death_detection_latched = False
                 self.death_alive_samples = 0
                 self.death_latch_saw_lives_drop = False
@@ -39253,6 +39432,8 @@ finally {
                     # but still consume the decrement as part of this death.
                     if player_state == 0x09:
                         self.death_alive_samples = 0
+                    elif player_state == 0 and mode == LEVEL_MODE:
+                        self.death_alive_samples += 1
                     if player_lives is not None:
                         self.last_level_player_lives = player_lives
                     return False
@@ -39289,7 +39470,7 @@ finally {
         )
         recorded = self.record_death(
             source,
-            lives_signal=lives_decreased,
+            lives_signal=lives_decreased and not delayed_drop_on_new_edge,
         )
         if recorded and player_lives is not None:
             self.last_level_player_lives = player_lives
@@ -39314,7 +39495,6 @@ finally {
             return False
 
         self.death_detection_latched = True
-        self.death_retry_animation_until = 0.0
         self.death_alive_samples = 0
         self.death_latch_saw_lives_drop = lives_signal
         self.death_latch_from_retry = retry_signal
@@ -39434,7 +39614,6 @@ finally {
         if intentional_transition:
             self.intentional_level_transition_pending = True
         if self.intentional_level_transition_pending:
-            self.death_retry_animation_until = 0.0
             self.death_retry_transition_pending = False
             self.death_retry_origin_level = None
             self.death_retry_origin_level_number = None
@@ -39465,7 +39644,6 @@ finally {
         )
 
         if level_was_cleared:
-            self.death_retry_animation_until = 0.0
             self.death_retry_transition_pending = False
             self.death_retry_origin_level = None
             self.death_retry_origin_level_number = None
@@ -39537,8 +39715,6 @@ finally {
 
         origin_level = self.death_retry_origin_level
         origin_level_number = self.death_retry_origin_level_number
-        recent_animation = now < self.death_retry_animation_until
-        self.death_retry_animation_until = 0.0
         self.death_retry_transition_pending = False
         self.death_retry_origin_level = None
         self.death_retry_origin_level_number = None
@@ -39547,13 +39723,12 @@ finally {
 
         # A pipe or door keeps the overworld translevel but loads a different
         # $010B room. That is ordinary progress within the same attempt, not a
-        # retry. A checkpoint in another room needs independent confirmation
-        # from a recent double-read $71 pulse during the failed attempt.
+        # retry. A verified death before a checkpoint in another room has
+        # already counted at the $09 edge.
         if (
             origin_level_number is not None
             and level_number is not None
             and (int(level_number) & 0xFFFF) != origin_level_number
-            and not recent_animation
         ):
             return False
 
@@ -39575,7 +39750,6 @@ finally {
             else 0
         )
         self.level_id = translevel
-        self.death_retry_animation_until = 0.0
         self.last_level_player_lives = None
         self.last_gameplay_level_number = None
         (
@@ -39669,6 +39843,12 @@ finally {
         return self.retroarch_runloop_paused
 
     def _update_death_signals(self, state: dict[str, int], now: float) -> None:
+        if state.get("retry_fade") and self.death_detection_latched:
+            # Filtered mode can still be $14 across several raw loading
+            # samples. The fade is not a playable respawn, and it must not
+            # rearm the same death as a second, inferred reload.
+            self.update_hot_potato_rotation_readiness(state, now)
+            return
         # Only a corroborated animation can override residual pipe bytes.
         # Keep the stricter navigation/restore checks for all lives changes.
         confirmed_animation = (
@@ -39841,20 +40021,44 @@ finally {
             self.displayed_exit_count = exits
         self.authoritative_exit_count = exits
 
-        for sram_reason in mister_sram_transition_reasons(
+        last_flags = self._mister_level_flags
+        flags = int(state.get("level_flags", 0))
+        same_level = last_flags is not None and last_flags[0] == translevel
+        self._mister_level_flags = (translevel, flags) if mode == LEVEL_MODE else None
+        sram_reasons = mister_sram_transition_reasons(
             previous_mode=self.previous_mode,
             mode=mode,
             previous_midway=self.previous_midway_point,
             midway=int(state.get("midway_point", 0)),
+            previous_flags=last_flags[1] if same_level else None,
+            flags=flags,
             session_active=(
-                self.game_started
-                and self.level_id is not None
+                self.game_started and self.level_id is not None
+                and (mode != LEVEL_MODE or (self.level_id == translevel
+                     and not self.level_finished and state["player_state"] != 9))
             ),
+        )
+        for sram_reason in sram_reasons:
+            self.send_mister_sram_save_event(sram_reason, websocket_connection)
+
+        # Some games post the exit after the first map frame, once the
+        # level timer and goal state have already been cleared.
+        if (self.game_started and mode == OVERWORLD_MODE
+                and self.previous_mode == OVERWORLD_MODE and self.level_id is None
+                and self.previous_exit_count is not None and exits > self.previous_exit_count):
+            self.send_mister_sram_save_event("level cleared", websocket_connection)
+
+        # The goal timer starts before some hacks update SRAM. Check again
+        # when the exit lands or the level ends, including direct transitions.
+        # An overworld save already covers this boundary.
+        if self._mister_clear_recheck and (
+            mode in TITLE_SCREEN_MODES or mode == OVERWORLD_MODE or mode in ENDING_MODES
+            or (self.previous_exit_count is not None and exits > self.previous_exit_count)
+            or (mode == LEVEL_MODE and (not level_end_timer or translevel != self.level_id))
         ):
-            self.send_mister_sram_save_event(
-                sram_reason,
-                websocket_connection,
-            )
+            self._mister_clear_recheck = False
+            if self.level_finished and mode not in TITLE_SCREEN_MODES and not sram_reasons:
+                self.send_mister_sram_save_event("level cleared", websocket_connection)
 
         # A goal-tape/orb update is displayed immediately while SMW is still
         # running its end sequence.  Keep that value provisional until the
@@ -39927,16 +40131,6 @@ finally {
         # level_id.  It supplies a platform-neutral fallback for retry prompts,
         # automatic checkpoint reloads, death-to-overworld hacks, and returns
         # to title that do not expose a lives drop in the sampled memory.
-        if (
-            state.get("verified_animation")
-            and state["player_state"] != 0x09
-            and live_state_confirmation_samples(self.config)[0]["player_state"] == 2
-            and not self.death_detection_latched
-            and not self.intentional_level_transition_pending
-        ):
-            # A checkpoint fade can last several seconds. This hint only
-            # applies to the next confirmed reload of this same translevel.
-            self.death_retry_animation_until = now + 5.0
         self.update_death_counter_from_retry_transition(
             now=now,
             mode=mode,
@@ -40242,6 +40436,9 @@ finally {
             and not self.level_finished
         ):
             self.level_finished = True
+            self._mister_clear_recheck = not (
+                self.previous_exit_count is not None and exits > self.previous_exit_count
+            )
             self.send_mister_sram_save_event(
                 "level cleared",
                 websocket_connection,
@@ -40550,6 +40747,7 @@ finally {
         if mode != PLAYER_SELECT_MODE:
             self.file_selection_confirmed = False
 
+        self._check_mister_sram_interval(now, websocket_connection)
         self.previous_mode = mode
         self.previous_midway_point = int(state.get("midway_point", 0))
         self.previous_exit_count = exits
@@ -40788,9 +40986,11 @@ finally {
                     self.save_current_level_progress()
                     self.last_time_save = now
 
-                self.stop_event.wait(
-                    self.tracking_sample_delay(cycle_started_at)
-                )
+                delay = self.tracking_sample_delay(cycle_started_at)
+                if rom_path and not self.generic_game_active:
+                    self._wait_for_player_edge(ws, raw_state, delay)
+                else:
+                    self.stop_event.wait(delay)
 
         finally:
             # WRAM alone cannot prove which cartridge is present after a
@@ -41620,10 +41820,10 @@ class TrackerApp:
         self.mister_setup_dialog: tk.Toplevel | None = None
         self.mister_setup_automatic_button: tk.Widget | None = None
         self.mister_sram_save_after_id: str | None = None
-        self.mister_sram_periodic_after_id: str | None = None
         self.mister_sram_save_thread: threading.Thread | None = None
-        self.mister_sram_save_generation = 0
-        self.mister_sram_save_last_requested_at = 0.0
+        self._mister_sram_queue: tuple[tuple[float, dict, Future], ...] = ()
+        self._mister_active_save: Future | None = None
+        self._mister_manual_save_pending = False
         self.mister_sram_save_target: dict[str, Any] = {}
         self.mister_sram_dashboard_prompt: tk.Frame | None = None
         self.mister_sram_dashboard_status_var = tk.StringVar(
@@ -41804,7 +42004,6 @@ class TrackerApp:
             self.root.after(1100, self._offer_first_launch_welcome)
             self.root.after(1350, self._offer_crash_session_recovery)
             star_launch.schedule_notes(self, APP_VERSION, APP_DATA_DIR)
-            self.root.after(1500, self._arm_mister_periodic_sram_save)
             # Always perform one quiet release check so the Help-tab badge can
             # advertise an available update without interrupting the user.
             self.root.after(
@@ -47438,14 +47637,21 @@ class TrackerApp:
             bd=0,
         )
         self.mister_sram_dashboard_prompt.pack(fill="both", expand=True)
+        sram_heading = tk.Frame(self.mister_sram_dashboard_prompt, bg=STREAM_DESK["surface"])
+        sram_heading.pack(fill="x")
+        self.mister_sram_save_button = self._make_action_button(
+            sram_heading, text="Save now", command=self._manual_mister_sram_save,
+            bg=STREAM_DESK["surface_alt"], active_bg=STREAM_DESK["selected"],
+            width=0, font_size=9, pad_y=2,
+        )
         sram_title = tk.Label(
-            self.mister_sram_dashboard_prompt,
+            sram_heading,
             text="●  MiSTer SRAM autosave",
             font=("Segoe UI", 9, "bold"),
             fg=STREAM_DESK["green"],
             bg=STREAM_DESK["surface"],
         )
-        sram_title.pack(anchor="w")
+        sram_title.pack(side="left", fill="x", expand=True, anchor="w")
         self.mister_sram_dashboard_title = sram_title
         bind_title_hold(sram_title, self._edit_dashboard)
         sram_status = tk.Label(
@@ -48195,7 +48401,10 @@ class TrackerApp:
                 sram_width = panel_width("sram")
                 sram_inset = dashboard_px(7 if sram_width < self._ui_px(250) else 20)
                 self.mister_sram_dashboard_prompt.configure(padx=sram_inset)
-                sram_title.configure(wraplength=max(1, sram_width - 2*sram_inset - self._ui_px(8)), justify="left")
+                save_width = (self.mister_sram_save_button.winfo_reqwidth() + self._ui_px(6)
+                              if self.mister_sram_save_button.winfo_manager() else 0)
+                sram_title.configure(wraplength=max(1, sram_width - 2*sram_inset - save_width
+                                                    - self._ui_px(8)), justify="left", anchor="w")
                 for card_body, key in ((run_body, "run"), (queue_body, "queue"),
                                        (recent_body, "recent"), (controls_body, "controls")):
                     inset = self._ui_px(7 if panel_width(key) < self._ui_px(380) else 18)
@@ -50474,8 +50683,8 @@ class TrackerApp:
             return f"Only {checked:,} of {size:,} bytes verified against live SRAM."
         return ""
 
-    def _mister_sram_saved_status_text(self, *, show_empty: bool = True) -> str:
-        """Show a named save for the active profile and, when known, exact game."""
+    def _mister_sram_saved_record(self) -> dict:
+        """Look up the active console and game for every dashboard view."""
         console, rom = self._mister_sram_context()
         history = self.config.get("mister_sram_history") or []
         record = next((item for item in history if isinstance(item, dict)
@@ -50490,6 +50699,12 @@ class TrackerApp:
                 record = dict(saved_at=self.config.get("mister_last_sram_saved_at"),
                               profile=old_profile, game=old_game,
                               reason=self.config.get("mister_last_sram_saved_reason"))
+        return record
+
+    def _mister_sram_saved_status_text(self, *, show_empty: bool = True) -> str:
+        """Show a named save for the active profile and, when known, exact game."""
+        _, rom = self._mister_sram_context()
+        record = self._mister_sram_saved_record()
         saved_at_text = str(record.get("saved_at") or "").strip()
         if not saved_at_text:
             if not show_empty:
@@ -50523,8 +50738,34 @@ class TrackerApp:
             detail += f" · {reason}"
         return (detail + ".  " + self._mister_verification_note(record)).rstrip()
 
+    def _mister_sram_warning(self, context) -> str:
+        return next((str(item["message"]) for item in self.config.get("mister_sram_warnings", [])
+                     if isinstance(item, dict) and item.get("message")
+                     and (item.get("console"), item.get("rom")) == context), "")
+
+    def _set_mister_sram_warning(self, target, reason: str, *, persist=True) -> str:
+        """Keep a per-cartridge warning until a full disk match is verified."""
+        context = self._mister_sram_context(target)
+        message = ("Save manually. " + reason) if reason else ""
+        if self._mister_sram_warning(context) == message:
+            return message
+        warnings = [item for item in self.config.get("mister_sram_warnings", [])
+                    if isinstance(item, dict) and (item.get("console"), item.get("rom")) != context]
+        if message:
+            warnings.insert(0, dict(console=context[0], rom=context[1], message=message))
+        self.config["mister_sram_warnings"] = warnings[:256]
+        if persist:
+            try:
+                save_config(self.config)
+            except OSError as error:
+                append_error_log("MiSTer save warning", str(error))
+        return message
+
     def _mister_sram_notice(self, target, message: str, *, color="green") -> bool:
         context = self._mister_sram_context(target)
+        warning = self._mister_sram_warning(context)
+        if warning:
+            message, color = warning, "red"
         current = self._mister_sram_context()
         visible = context == current or (context[0] == current[0] and not current[1])
         if visible:
@@ -50555,6 +50796,12 @@ class TrackerApp:
             if context != current and not (context and context[0] == current[0] and not current[1]):
                 notice, color = "", "green"
                 self._mister_dashboard_notice = (None, notice, color)
+            warning = self._mister_sram_warning(current)
+            if warning:
+                notice, color = warning, "red"
+                self._mister_dashboard_notice = (current, notice, color)
+            if notice == "Current SRAM is already on disk.":
+                notice += getattr(self, "_mister_checked_detail", "")
             text = self._mister_sram_saved_status_text(show_empty=not notice)
             self._set_mister_sram_dashboard_status((notice + "  " + text).strip())
         else:
@@ -50575,18 +50822,40 @@ class TrackerApp:
             else self.config.get("selected_platform", "")
         )
         active = platform_name == "MiSTer"
+        button = getattr(self, "mister_sram_save_button", None)
+        if button is not None:
+            try:
+                if active and color == "red":
+                    pending = getattr(self, "_mister_manual_save_pending", False)
+                    button.configure(text=self._translate_ui_text("Saving…" if pending else "Save now"),
+                                     state="disabled" if pending else "normal")
+                    if not button.winfo_manager():
+                        button.pack(side="right", before=title)
+                elif button.winfo_manager():
+                    button.pack_forget()
+            except tk.TclError:
+                pass
         if getattr(self, "_dashboard_mister_active", None) != active:
             self._dashboard_mister_active = active
             resize = getattr(self, "stream_dashboard_resize_callback", None)
             if callable(resize):
                 resize()
 
+    def _mister_capture_failed_since(self, target) -> bool:
+        # A failed live capture is reported immediately, outside the flush
+        # queue. An older completion must not clear that newer warning.
+        if not target or "queued_at" not in target:
+            return False
+        faults = getattr(self, "_mister_capture_failures", {})
+        return faults.get(self._mister_sram_context(target), -1) > target["queued_at"]
+
     def _record_mister_sram_save_success(
         self,
         save_target: dict[str, Any],
     ) -> None:
         """Persist and display one completed, verified SRAM write."""
-
+        if self._mister_capture_failed_since(save_target):
+            return
         saved_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
         profile = str(save_target.get("profile", "MiSTer") or "MiSTer")
         reason = str(
@@ -50616,6 +50885,8 @@ class TrackerApp:
         self.config["mister_last_sram_saved_verification"] = str(
             save_target.get("verification", "") or ""
         )
+        limited = self._mister_verification_note(record)
+        self._set_mister_sram_warning(save_target, limited, persist=False)
         try:
             save_config(self.config)
         except OSError as error:
@@ -50626,8 +50897,7 @@ class TrackerApp:
         visible = self._mister_sram_notice(save_target, "")
         status_variable = getattr(self, "status_var", None)
         if status_variable is not None and (visible or not self.config.get("active_mister_profile")):
-            limited = self._mister_verification_note(record)
-            status_variable.set(f"MiSTer wrote SRAM after {reason}. {limited}" if limited
+            status_variable.set(f"Save manually. {limited}" if limited
                                 else f"MiSTer core saved and verified SRAM after {reason}.")
 
     def _record_mister_sram_save_failure(
@@ -50636,19 +50906,30 @@ class TrackerApp:
         dashboard_message: str = "Latest save attempt failed.",
         *,
         target=None,
-        color="red",
     ) -> None:
         """Keep the last good timestamp visible while reporting a failure."""
 
-        if not self._mister_sram_notice(target, str(dashboard_message), color=color):
+        message = self._set_mister_sram_warning(target, str(dashboard_message))
+        if not self._mister_sram_notice(target, message, color="red"):
             return
         status_variable = getattr(self, "status_var", None)
         if status_variable is not None:
-            status_variable.set(str(status_message))
+            status_variable.set("Save manually. " + str(status_message))
 
     def _record_mister_sram_already_saved(self, *, target=None) -> None:
+        if self._mister_capture_failed_since(target):
+            return
         limited = self._mister_verification_note(target or {})
-        self._mister_sram_notice(target, limited or "Current SRAM is already on disk.")
+        self._set_mister_sram_warning(target, limited)
+        if self._mister_sram_context(target) == self._mister_sram_context():
+            self._mister_checked_detail = ""
+            if not limited and target and target.get("verified_bytes"):
+                clock = datetime.now().strftime("%I:%M:%S %p").lstrip("0")
+                reason = target.get("reason") or "automatic save"
+                self._mister_checked_detail = f" Checked at {clock} · {reason}."
+        visible = self._mister_sram_notice(target, limited or "Current SRAM is already on disk.")
+        if visible and target and "manual_worker" in target and not limited:
+            self.status_var.set("MiSTer SRAM verified. The save file matches live SRAM.")
 
     def _report_mister_sram_capture_failure(self, event: dict) -> None:
         """Only the cartridge being displayed can own a late capture warning."""
@@ -50657,51 +50938,83 @@ class TrackerApp:
                 or event.get("source_worker") != id(self.worker)
                 or not target or self._mister_sram_context(target) != self._mister_sram_context()):
             return
+        if not hasattr(self, "_mister_capture_failures"):
+            self._mister_capture_failures = {}
+        self._mister_capture_failures[self._mister_sram_context(target)] = time.monotonic_ns()
         self._record_mister_sram_save_failure(
             "MiSTer SRAM could not be captured from live memory; no save file was changed.",
             "Latest save attempt could not read live memory.",
             target=target,
         )
 
-    def _arm_mister_periodic_sram_save(self, *, reset: bool = False) -> None:
-        """Keep one five-minute SRAM timer while the desktop app is open."""
-        if reset and self.mister_sram_periodic_after_id is not None:
-            try:
-                self.root.after_cancel(self.mister_sram_periodic_after_id)
-            except tk.TclError:
-                pass
-            self.mister_sram_periodic_after_id = None
-        if self.mister_sram_periodic_after_id is not None:
+    def _manual_mister_sram_save(self) -> None:
+        """Retry the displayed warning against fresh SRAM on the current MiSTer."""
+        if (getattr(self, "_mister_manual_save_pending", False)
+                or self.config.get("selected_platform") != "MiSTer"
+                or not self.config.get("mister_save_sram_after_level", True)):
+            return
+        context, warning, tone = getattr(self, "_mister_dashboard_notice", (None, "", ""))
+        if tone != "red":
+            return
+        worker = self.worker
+        current = self._mister_sram_context()
+        if (not current[1] or worker is None or not self.connection_is_connected
+                or worker.config.get("selected_platform") != "MiSTer"
+                or self._mister_target_from_settings(worker.config) != self._mister_launch_target()):
+            message = "Reconnect to the same MiSTer with the game loaded, then try Save now."
+        elif context != current:
+            self._refresh_mister_sram_dashboard_prompt()
+            return
+        elif (getattr(self, "_mister_exit_pending", False)
+              or getattr(self, "_mister_setup_busy", False)
+              or getattr(self, "game_library_launching", False)
+              or getattr(self, "save_file_import_thread", None) is not None):
+            message = "Wait for the current MiSTer operation to finish, then try Save now."
+        else:
+            message = ""
+        if message:
+            self.status_var.set(message)
+            self._set_mister_sram_dashboard_status(message + "  " + warning)
             return
 
-        def periodic_save() -> None:
-            self.mister_sram_periodic_after_id = None
-            worker = self.worker
-            if (
-                self.connection_is_connected
-                and worker is not None
-                and bool(getattr(worker, "game_started", False))
-                and normalize_platform_name(
-                    self.config.get("selected_platform", "")
-                ) == "MiSTer"
-                and bool(self.config.get("mister_save_sram_after_level", True))
-            ):
-                worker.request_mister_sram_snapshot("five-minute interval")
-            self._arm_mister_periodic_sram_save()
+        receipt = Future()
+        self._mister_manual_save_pending = True
 
-        try:
-            self.mister_sram_periodic_after_id = self.root.after(
-                MISTER_PERIODIC_SRAM_SAVE_INTERVAL_MS,
-                periodic_save,
-            )
-        except tk.TclError:
-            self.mister_sram_periodic_after_id = None
+        def finish():
+            self._mister_manual_save_pending = False
+            self._refresh_mister_sram_dashboard_prompt()
+
+        def completed(_):
+            try:
+                self.root.after(0, finish)
+            except (tk.TclError, RuntimeError):
+                pass  # The application has closed.
+
+        receipt.add_done_callback(completed)
+        self._schedule_mister_sram_save_after_level(dict(
+            receipt=receipt, reason="manual save", rom_path=worker.previous_rom_path,
+            mister_slot=worker.active_save_slot, mister_exits=worker.authoritative_exit_count,
+            mister_ssh_fingerprint=self.config.get("mister_ssh_fingerprint"),
+        ), manual_worker=worker)
+
+    def _check_manual_mister_source(self, target) -> None:
+        """Never redirect a pending click to another connection, game or slot."""
+        worker = target["manual_worker"]
+        if (worker is not self.worker or self.config.get("selected_platform") != "MiSTer"
+                or not self.connection_is_connected or worker.config.get("selected_platform") != "MiSTer"
+                or target["manual_route"] != self._mister_launch_target()
+                or target["manual_route"] != self._mister_target_from_settings(worker.config)
+                or worker.previous_rom_path != target["rom_path"]
+                or worker.active_save_slot != target["manual_slot"]):
+            raise MisterSramGameChangedError("The MiSTer, game or active save slot changed.")
 
     def _schedule_mister_sram_save_after_level(
         self,
         event: dict[str, Any] | None = None,
+        *,
+        manual_worker: TrackerWorker | None = None,
     ) -> None:
-        """Debounce a verified MiSTer SRAM flush at a safe gameplay boundary."""
+        """Queue each boundary with its own ROM, console and completion receipt."""
 
         event_data = event if isinstance(event, dict) else {}
         receipt = event_data.get("receipt")
@@ -50752,28 +51065,32 @@ class TrackerApp:
         }
         if event_data.get("mister_ssh_fingerprint"):
             self.mister_sram_save_target["fingerprint"] = event_data["mister_ssh_fingerprint"]
+        slot, exits = event_data.get("mister_slot"), event_data.get("mister_exits")
+        if slot in SAVE_SLOT_OFFSETS and isinstance(exits, int) and 0 <= exits <= 255:
+            self.mister_sram_save_target.update(mister_slot=slot, mister_exits=exits)
         self._mister_sram_notice(self.mister_sram_save_target, "SRAM save pending…", color="yellow")
-        self.mister_sram_save_generation += 1
-        generation = self.mister_sram_save_generation
-        if self.mister_sram_save_after_id is not None:
-            try:
-                self.root.after_cancel(self.mister_sram_save_after_id)
-            except tk.TclError:
-                pass
-            self.mister_sram_save_after_id = None
-        elapsed = max(
-            0.0,
-            time.monotonic() - self.mister_sram_save_last_requested_at,
-        )
-        interval_delay_ms = max(
-            0,
-            math.ceil(
-                (MISTER_LEVEL_SRAM_SAVE_MIN_INTERVAL_SECONDS - elapsed) * 1000.0
-            ),
-        )
-        delay_ms = max(MISTER_LEVEL_SRAM_SAVE_DELAY_MS, interval_delay_ms)
+        due = time.monotonic()
+        pending = getattr(self, "_mister_sram_queue", ())
+        queued = dict(self.mister_sram_save_target, queued_at=time.monotonic_ns())
+        if manual_worker is None:
+            due += MISTER_LEVEL_SRAM_SAVE_DELAY_MS / 1000
+        else:
+            queued.update(manual_worker=manual_worker, manual_slot=slot,
+                          manual_route=self._mister_launch_target())
+        self._mister_sram_queue = (*pending, (due, queued, receipt))
+        self._arm_next_mister_sram_save()
 
-        def flush(target: dict[str, Any]) -> None:
+    def _arm_next_mister_sram_save(self) -> None:
+        """Run one core flush at a time, in event order, without blocking Tk."""
+        if self.mister_sram_save_after_id is not None or not self._mister_sram_queue:
+            return
+        due, target, receipt = self._mister_sram_queue[0]
+        delay = max(1, math.ceil((due - time.monotonic()) * 1000))
+        active = getattr(self, "_mister_active_save", None)
+        if active is not None and not active.done():
+            delay = max(delay, 100)
+
+        def flush() -> None:
             verified = False
             try:
                 verified = self._flush_mister_sram_in_background(target)
@@ -50781,36 +51098,31 @@ class TrackerApp:
                 receipt.set_result(bool(verified))
 
         def begin_save() -> None:
-            if generation != self.mister_sram_save_generation:
-                return
             self.mister_sram_save_after_id = None
-            running = self.mister_sram_save_thread
-            if running is not None and running.is_alive():
-                try:
-                    self.mister_sram_save_after_id = self.root.after(
-                        1000,
-                        begin_save,
-                    )
-                except tk.TclError:
-                    self.mister_sram_save_after_id = None
-                    receipt.set_result(False)
+            if active is not None and not active.done():
+                self._arm_next_mister_sram_save()
                 return
-            self.mister_sram_save_last_requested_at = time.monotonic()
-            target = dict(self.mister_sram_save_target)
+            self._mister_active_save = receipt
+            self._mister_sram_queue = self._mister_sram_queue[1:]
             self._mister_sram_notice(target, "Saving MiSTer SRAM…", color="yellow")
-            self.mister_sram_save_thread = threading.Thread(
-                target=flush,
-                args=(target,),
-                name="MiSTer SRAM save",
-                daemon=True,
-            )
-            self.mister_sram_save_thread.start()
+            try:
+                self.mister_sram_save_thread = threading.Thread(
+                    target=flush, name="MiSTer SRAM save", daemon=True,
+                )
+                self.mister_sram_save_thread.start()
+            except RuntimeError:
+                receipt.set_result(False)
+                self._record_mister_sram_save_failure(
+                    "The MiSTer save could not start.", target=target,
+                )
+            self._arm_next_mister_sram_save()
 
         try:
-            self.mister_sram_save_after_id = self.root.after(delay_ms, begin_save)
-        except tk.TclError:
-            self.mister_sram_save_after_id = None
-            receipt.set_result(False)
+            self.mister_sram_save_after_id = self.root.after(delay, begin_save)
+        except (tk.TclError, RuntimeError):
+            for _, _, waiting in self._mister_sram_queue:
+                waiting.set_result(False)
+            self._mister_sram_queue = ()
 
     @staticmethod
     def _request_mister_core_sram_flush(client, session: str) -> str:
@@ -50964,7 +51276,24 @@ class TrackerApp:
         except (TypeError, ValueError):
             port = 22
         rom_path = str(save_target.get("rom_path", "") or "").strip()
+        manual = "manual_worker" in save_target
         live_probe = save_target.get("sram_payload", b"")
+        if manual:
+            # The UI never reads the bridge. Capture a fresh safety sample on
+            # the existing connection once this request reaches the queue head.
+            try:
+                self._check_manual_mister_source(save_target)
+                live_probe = save_target["manual_worker"].confirm_mister_sram_snapshot(host, rom_path)
+            except Exception as error:
+                append_error_log("MiSTer manual SRAM save", str(error))
+                try:
+                    self.root.after(0, lambda: self._record_mister_sram_save_failure(
+                        "Could not confirm the same MiSTer game and read its SRAM.",
+                        "Check the game and connection, then try Save now.", target=save_target,
+                    ))
+                except (tk.TclError, RuntimeError):
+                    pass
+                return False
         if isinstance(live_probe, bytearray):
             live_probe = bytes(live_probe)
         if not isinstance(live_probe, bytes) or len(live_probe) != MISTER_SRAM_SIZE:
@@ -51031,6 +51360,8 @@ class TrackerApp:
                 size = mister_live_sram_size(sftp, rom_path)
 
                 def confirm_mount() -> None:
+                    if manual:
+                        self._check_manual_mister_source(save_target)
                     if (self.worker is not worker
                             or self._read_mister_sram_session(sftp, rom_path) != (session, destination)):
                         raise MisterSramGameChangedError("The active MiSTer game changed.")
@@ -51046,6 +51377,32 @@ class TrackerApp:
                 def completed_save(payload: bytes, verification: str) -> dict[str, Any]:
                     if expired.is_set():
                         raise TimeoutError("MiSTer save verification timed out.")
+                    # Equal SRAM and disk bytes only prove that the core
+                    # flushed what it was given. Never synthesize a save from
+                    # work RAM or treat an older valid file as current.
+                    slot = save_target.get("mister_slot")
+                    expected = save_target.get("mister_exits")
+                    if slot in SAVE_SLOT_OFFSETS and isinstance(expected, int):
+                        # Earlier queued requests can complete after a later
+                        # exit has already been confirmed on this same file.
+                        if (getattr(worker, "active_save_slot", None) == slot
+                                and getattr(worker, "previous_rom_path", None) == rom_path):
+                            latest = getattr(worker, "authoritative_exit_count", None)
+                            if isinstance(latest, int) and 0 <= latest <= 255:
+                                expected = max(expected, latest)
+                        offset = SAVE_SLOT_OFFSETS[slot]
+                        saved = smw_slot_exit_count(payload[offset:offset + SAVE_SLOT_SIZE])
+                        if saved is None:
+                            saved = smw_sram_valid_slot_exit_counts(payload).get(slot)
+                        if saved is not None and saved < expected:
+                            action = (
+                                "Stop on the map. Press Start, then B to save."
+                                if is_lurn(rom_path) else "Use the in-game save option."
+                            )
+                            raise MisterSramProgressPending(
+                                f"Mario {chr(65 + slot)} has {saved} saved exits. "
+                                f"The game shows {expected}. {action}"
+                            )
                     return dict(
                         save_target,
                         verified_remote_path=destination,
@@ -51075,7 +51432,7 @@ class TrackerApp:
                     raise MisterSramRegressionError(regression_reason)
 
                 confirm_mount()
-                if before_payload == live_probe:
+                if not manual and before_payload == live_probe:
                     completed = completed_save(before_payload, "already saved")
                     self.root.after(0, lambda: self._record_mister_sram_already_saved(target=completed))
                     return True
@@ -51098,6 +51455,8 @@ class TrackerApp:
                         before_payload,
                     )
 
+                if manual:
+                    confirm_mount()  # Backing up the previous file can take time.
                 acknowledgement = self._request_mister_core_sram_flush(client, session)
                 if acknowledgement not in {"saved", "no-write"}:
                     raise RuntimeError(
@@ -51186,16 +51545,15 @@ class TrackerApp:
                 "MiSTer automatic SRAM save",
                 f"Could not save SRAM on {host}:{port}: {error}",
             )
-            color = "red"
             if expired.is_set() or isinstance(error, TimeoutError):
                 status_message = "MiSTer SRAM verification timed out. Check the connection and try again."
                 dashboard_message = "The latest save could not be verified in time."
             elif isinstance(error, MisterSramGameChangedError):
                 status_message = dashboard_message = "Could not confirm the same game was still loaded. Save unverified."
+            elif isinstance(error, MisterSramProgressPending):
+                status_message = dashboard_message = str(error)
             elif isinstance(error, MisterSramBlankError):
-                color = "yellow"
-                status_message = "The live SRAM buffer is blank. No save was verified."
-                dashboard_message = "Waiting for the game to write SRAM. Use the in-game save option if available."
+                status_message = dashboard_message = "The live SRAM buffer is blank. No save was verified."
             elif isinstance(error, MisterSramRegressionError):
                 status_message = (
                     "MiSTer SRAM protection kept the newer existing save; "
@@ -51219,12 +51577,11 @@ class TrackerApp:
                 self.root.after(
                     0,
                     lambda message=status_message,
-                    dashboard=dashboard_message, notice_color=color: (
+                    dashboard=dashboard_message: (
                         self._record_mister_sram_save_failure(
                             message,
                             dashboard,
                             target=save_target,
-                            color=notice_color,
                         )
                     ),
                 )
@@ -106568,8 +106925,17 @@ class TrackerApp:
             raise RuntimeError("This MiSTer does not match the saved console. Check the profile in MiSTer Setup.")
 
     def _mister_save_receipts(self) -> set[Future]:
-        return {item for owner in (self, getattr(self, "worker", None))
-                if isinstance(item := getattr(owner, "mister_sram_receipt", None), Future)}
+        # The tracker may have captured a later event before Tk starts
+        # processing the previous one. A switch must wait for both.
+        pending = {receipt for _, _, receipt in getattr(self, "_mister_sram_queue", ())}
+        for owner in (self, getattr(self, "worker", None)):
+            item = getattr(owner, "mister_sram_receipt", None)
+            if isinstance(item, Future):
+                pending.add(item)
+        active = getattr(self, "_mister_active_save", None)
+        if isinstance(active, Future):
+            pending.add(active)
+        return pending
 
     def _mister_operation_busy(self) -> bool:
         return (getattr(self, "_mister_exit_pending", False)
@@ -106585,10 +106951,12 @@ class TrackerApp:
         # A previous, already reported failure should not permanently lock Play.
         finished = (completed_before if completed_before is not None
                     else {item for item in self._mister_save_receipts() if item.done()})
+        observed = set()
         while time.monotonic() < deadline:
             self._check_mister_target(target)
             current = self._mister_save_receipts()
-            if any(not item.done() for item in current):
+            observed.update(current - finished)
+            if any(not item.done() for item in observed):
                 if not waiting:
                     self.root.after(0, lambda: self.status_var.set(
                         self._translate_ui_text("Waiting for MiSTer to finish saving SRAM…")
@@ -106596,7 +106964,7 @@ class TrackerApp:
                     waiting = True
                 time.sleep(0.05)
                 continue
-            if any(not item.result() for item in current - finished):
+            if any(not item.result() for item in observed):
                 raise RuntimeError("MiSTer could not verify the pending SRAM save. Check your progress before retrying.")
             paused = self._pause_tracker_bridge_for_fxpak_files()
             try:
@@ -106941,6 +107309,8 @@ class TrackerApp:
         message = (
             f'Launched "{title}" from {rom_path or "the selected platform"}.'
         )
+        if result.get("original_rom_path"):
+            message = f'Launched "{title}" with automatic Mario A saves after each new exit.'
         if hasattr(self, "game_library_status_var"):
             self.game_library_status_var.set(
                 message + "  Method: " + method
@@ -106974,10 +107344,12 @@ class TrackerApp:
             self._save_fxpak_mapping(game, rom_path)
             self._populate_game_library()
         elif rom_path:
+            # Keep the library pointed at the unmodified original. The worker,
+            # mount verification and last ROM must use the actual launched path.
             self._save_platform_rom_mapping(
                 game,
                 selected_platform,
-                rom_path,
+                result.get("original_rom_path") or rom_path,
             )
 
         if rom_path:
@@ -108344,6 +108716,41 @@ class TrackerApp:
             raise RuntimeError("Launch cancelled. No cartridge was sent to the unidentified SNES core.")
         return int(choice)
 
+    def _offer_mister_level_save_copy(self, target: tuple) -> bool:
+        """Only ask on a supported, verified game without an installed copy."""
+        if getattr(self, "_declined_level_save_target", None) == target:
+            return False
+        answer = Future()
+
+        def ask():
+            if answer.cancelled():
+                return
+            try:
+                self._check_mister_target(target)
+                choice = self._ask_localized_yes_no(
+                    "Lurn 2 Shell • Mario A",
+                    "Create a separate copy of Lurn 2 Shell that saves Mario A after each "
+                    "new exit? The game will select Save and Continue on the map.\n\n"
+                    "Both copies use the same save file. The original game stays unchanged. "
+                    "Choose No to launch the original.",
+                    parent=getattr(self, "game_library_dialog", None) or self.root,
+                )
+                if not choice:
+                    self._declined_level_save_target = target
+                if not answer.cancelled():
+                    answer.set_result(choice)
+            except Exception as error:
+                if not answer.done():
+                    answer.set_exception(error)
+
+        self.root.after(0, ask)
+        try:
+            choice = answer.result(timeout=120)
+        finally:
+            answer.cancel()
+        self._check_mister_target(target)
+        return bool(choice)
+
     def _run_mister_game_launch(
         self,
         game: dict[str, Any],
@@ -108425,6 +108832,19 @@ class TrackerApp:
                             raise RuntimeError("The ROM could not be verified on the MiSTer SD card.")
                 self._check_mister_cartridge_format(remote_rom, slot)
                 self._check_mister_target(target)
+                original_rom = remote_rom
+                if (not use_retroachievements_core and not game.get("_non_smw_rom")
+                        and settings.get("mister_save_sram_after_level", True)
+                        and is_lurn(remote_rom)):
+                    def allow_install():
+                        with waiting_for_user():
+                            return self._offer_mister_level_save_copy(target)
+
+                    remote_rom = prepare_level_save_launch(
+                        sftp, original_rom, allow_install=allow_install,
+                        checksum=lambda path: self._mister_remote_file_sha256(client, path),
+                    )
+                    self._check_mister_target(target)
                 if use_retroachievements_core or core.storage_root != "/media/fat":
                     # Older installs wrote both uartmode files only to SD.
                     # Repair USB installs on first use after the update.
@@ -108475,6 +108895,7 @@ class TrackerApp:
 
         return {
             "path": remote_rom,
+            "original_rom_path": original_rom if original_rom != remote_rom else "",
             "device": "MiSTer",
             "host": host,
             "target": target,
@@ -124733,10 +125154,6 @@ class TrackerApp:
                             connection_text,
                             "partial" if partially_connected else "connected",
                         )
-                        if normalize_platform_name(
-                            self.config.get("selected_platform", "")
-                        ) == "MiSTer":
-                            self._arm_mister_periodic_sram_save(reset=True)
                     else:
                         transient_error = bool(
                             event.get("transient")
@@ -125613,7 +126030,6 @@ class TrackerApp:
         self.music_identifier_cancel_event.set()
         for after_attribute in (
             "mister_sram_save_after_id",
-            "mister_sram_periodic_after_id",
             "music_index_countdown_after_id",
             "music_index_poll_after_id",
             "music_index_next_check_after_id",

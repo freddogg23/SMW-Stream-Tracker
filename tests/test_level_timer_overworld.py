@@ -117,6 +117,86 @@ class LevelTimerOverworldTests(unittest.TestCase):
             "joypad_axlr_pressed": 0,
         }
 
+    def test_mister_saves_checkpoints_clear_and_periodic_tick_in_one_level(self):
+        t = self.tracker
+        w = self.make_worker()
+        w.config.update(selected_platform="MiSTer", mister_save_sram_after_level=True)
+        w.previous_rom_path = "/media/fat/games/SNES/Example.sfc"
+        w.read_memory = lambda ws, address, size: b"v" * size
+        bridge = object()
+
+        def tick(now, *, mode=t.LEVEL_MODE, midway=0, flags=0, goal=0, exits=0):
+            state = self.make_state(mode, level_flags=flags, level_end_timer=goal, exits=exits)
+            state["midway_point"] = midway
+            w.update_timers_from_state(state, 0.1, now, websocket_connection=bridge)
+
+        tick(10)
+        tick(12, midway=1)
+        tick(13, midway=1, flags=0x40)
+        tick(14, midway=2, flags=0x40)
+        tick(15, midway=2, flags=0x40)
+        tick(310, midway=2, flags=0x40, goal=170)
+        tick(311, midway=2, flags=0x40, goal=120)
+        tick(312, midway=2, flags=0x40, goal=90, exits=1)
+        tick(313, midway=2, flags=0x40, goal=80, exits=1)
+        tick(314, mode=t.OVERWORLD_MODE, exits=1)
+        tick(315, mode=t.OVERWORLD_MODE, exits=1)
+        reasons = [e["reason"] for e in w.event_queue.queue if e["type"] == "mister_sram_save"]
+        self.assertEqual(reasons, ["midpoint or checkpoint reached", "midpoint or checkpoint reached",
+                                   "level cleared", "five-minute interval", "level cleared",
+                                   "returned to the overworld"])
+
+    def test_mister_detects_delayed_game_save_and_does_not_repeat_it(self):
+        t = self.tracker
+        w = self.make_worker()
+        w.config.update(selected_platform="MiSTer", mister_save_sram_after_level=True)
+        w.previous_rom_path = "/media/fat/games/SNES/Example.sfc"
+        w.game_started, w.active_save_slot, w.authoritative_exit_count = True, 1, 24
+        memory = bytearray(t.MISTER_SRAM_SIZE)
+
+        def read(ws, address, size):
+            offset = int(address, 16) - t.SRAM_BASE_ADDRESS
+            return bytes(memory[offset:offset+size])
+
+        w.read_memory = read
+        for now, value in [(1,19), (4,19), (6,24), (8,24), (10,24)]:
+            pos = t.SAVE_SLOT_OFFSETS[1]
+            memory[pos+0x8C] = value
+            memory[pos+0x8D:pos+0x8F] = (0x5A5A-value).to_bytes(2, "little")
+            w._check_mister_sram_interval(now, object())
+        events = [e for e in w.event_queue.queue if e["type"] == "mister_sram_save"]
+        self.assertEqual([e["reason"] for e in events], ["checking saved progress", "in-game save"])
+        self.assertEqual([(e["mister_slot"], e["mister_exits"]) for e in events], [(1,24), (1,24)])
+        self.assertEqual(events[-1]["sram_payload"], bytes(memory))
+        self.assertEqual(w._mister_next_sram_at, 301)
+
+    def test_mister_rechecks_when_exit_increments_after_return_to_map(self):
+        t = self.tracker
+        w = self.make_worker()
+        w.config.update(selected_platform="MiSTer", mister_save_sram_after_level=True)
+        w.previous_rom_path = "/media/fat/games/SNES/Example.sfc"
+        w.read_memory = lambda ws, address, size: b"v" * size
+        w.previous_exit_count = 19
+        for now, mode, goal, exits in [(1,t.LEVEL_MODE,170,19), (2,t.OVERWORLD_MODE,0,19),
+                                      (3,t.OVERWORLD_MODE,0,20), (4,t.OVERWORLD_MODE,0,20)]:
+            state = self.make_state(mode, level_end_timer=goal, exits=exits)
+            w.update_timers_from_state(state, 0.1, now, websocket_connection=object())
+        events = [e for e in w.event_queue.queue if e["type"] == "mister_sram_save"]
+        self.assertEqual([(e["reason"], e["mister_exits"]) for e in events],
+                         [("level cleared", 19), ("returned to the overworld", 19), ("level cleared", 20)])
+
+    def test_mister_level_flag_checkpoint_and_custom_exit(self):
+        t = self.tracker
+        w = self.make_worker()
+        w.config.update(selected_platform="MiSTer", mister_save_sram_after_level=True)
+        w.previous_rom_path = "/media/fat/games/SNES/Example.sfc"
+        w.read_memory = lambda ws, address, size: b"v" * size
+        for i, (flags, exits) in enumerate([(0,0), (0x40,0), (0x40,0), (0xC0,1), (0xC0,1)]):
+            state = self.make_state(t.LEVEL_MODE, level_flags=flags, exits=exits)
+            w.update_timers_from_state(state, 0.1, 1+i, websocket_connection=object())
+        self.assertEqual([e["reason"] for e in w.event_queue.queue if e["type"] == "mister_sram_save"],
+                         ["midpoint or checkpoint reached", "level cleared"])
+
     def test_intro_cutscene_does_not_start_timer_or_count_deaths(self):
         worker = self.tracker.TrackerWorker(
             dict(self.config),

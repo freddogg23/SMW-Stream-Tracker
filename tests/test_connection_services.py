@@ -180,8 +180,9 @@ class ConnectionServiceTests(unittest.TestCase):
 
         self.assertEqual(
             calls,
-            list(self.tracker.LIVE_STATE_WINDOWS)
-            + [(self.tracker.PLAYER_STATE_ADDRESS, 1)],
+            [self.tracker.LIVE_STATE_WINDOWS[0],
+             (self.tracker.PLAYER_STATE_ADDRESS, 1),
+             *self.tracker.LIVE_STATE_WINDOWS[1:]],
         )
         self.assertEqual(state["mode"], 0x14)
         self.assertEqual(state["save_slot"], 0x02)

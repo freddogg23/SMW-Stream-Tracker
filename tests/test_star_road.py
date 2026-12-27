@@ -471,3 +471,41 @@ class StarRoadTests(unittest.TestCase):
         for var in (a.game_timer_var, a.live_music.line, a.mister_sram_dashboard_status_var,
                     *a.stream_dashboard_queue_title_vars):
             self.assertFalse(var.trace_info())
+
+    def test_save_badge_replaces_old_success_and_opens_details_in_both_themes(self):
+        import SMWStreamTracker_MARIO_UI_STATS_CHARTS_MARIO_TIGHTER as tracker
+        app, board = self.app, self.board
+        app._show_localized_info = Mock()
+        app._manual_mister_sram_save = Mock()
+        app._mister_sram_saved_record = lambda: dict(
+            saved_at="2026-01-01T13:00:00+00:00", verified_bytes=2048, live_verified_bytes=2048)
+        warning = "Save manually. The live SRAM buffer is blank."
+        for light, palette in ((True, tracker.STREAM_DESK_LIGHT), (False, tracker.STREAM_DESK_DARK)):
+            board.apply_palette(palette, light)
+            for tone, text, badge in (("green", "", "✓ Saved"), ("red", warning, "Save manually")):
+                app._mister_dashboard_notice = (("console", "game"), text, tone)
+                app.mister_sram_dashboard_status_var.set(text or "Last saved today at 10:00 AM.")
+                self.flush()
+                fills = [board.itemcget(i, "fill") for i in board.find_withtag("sram")
+                         if board.type(i) == "polygon"]
+                self.assertEqual(fills, [palette[tone], palette["purple"]] if tone == "red" else [palette[tone]])
+                self.assertIn(badge, self.text())
+                self.assertEqual("sram_save" in board.actions, tone == "red")
+            self.assertNotIn("✓ Saved", self.text())
+            app._show_localized_info.reset_mock()
+            app._manual_mister_sram_save.reset_mock()
+            self.click("sram_save")
+            app._manual_mister_sram_save.assert_called_once_with()
+            app._show_localized_info.assert_not_called()
+            app._mister_manual_save_pending = True
+            board.refresh()
+            self.flush()
+            self.assertIn("Saving…", self.text())
+            self.assertIn("Save manually", self.text())
+            self.assertNotIn("sram_save", board.actions)
+            self.click("sram_details")
+            app._show_localized_info.assert_called_with("MiSTer SRAM autosave", warning, parent=self.root)
+            app._mister_manual_save_pending = False
+            board.refresh()
+            self.flush()
+            self.assertIn("sram_save", board.actions)

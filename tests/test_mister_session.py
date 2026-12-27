@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import SMWStreamTracker_MARIO_UI_STATS_CHARTS_MARIO_TIGHTER as t
+from smw_dashboard_widgets import sram_badge
 
 
 class SessionTests(unittest.TestCase):
@@ -23,7 +24,6 @@ class SessionTests(unittest.TestCase):
         app.mister_sram_dashboard_status_var = Mock()
         app.startup_check = False
         app.mister_sram_save_thread = app.mister_sram_save_after_id = None
-        app.mister_sram_save_generation = app.mister_sram_save_last_requested_at = 0
         app.main_mousewheel_bind_ids = {}
         app.tray_icon = app.streamerbot_dispatcher = app.streamerbot_control_listener = None
         app._ask_localized_yes_no = Mock(return_value=False)
@@ -88,11 +88,130 @@ class SessionTests(unittest.TestCase):
         a = self.app
         a.mister_sram_dashboard_title = Mock()
         a._record_mister_sram_save_failure("check failed", "Not verified.", target=self.target)
-        self.assertEqual(self.status(), "Not verified.")
+        self.assertEqual(self.status(), "Save manually. Not verified.")
         a.mister_sram_dashboard_title.configure.assert_called_with(fg=t.STREAM_DESK["red"])
         a._record_mister_sram_already_saved(target=self.target)
         self.assertEqual(self.status(), "Current SRAM is already on disk.")
         a.mister_sram_dashboard_title.configure.assert_called_with(fg=t.STREAM_DESK["green"])
+
+    def test_unchanged_checkpoint_shows_check_time_without_changing_save_time(self):
+        app = self.app
+        target = dict(self.target, verified_bytes=2048, live_verified_bytes=2048)
+        app._record_mister_sram_save_success(target)
+        saved_at = app.config["mister_last_sram_saved_at"]
+        app._record_mister_sram_already_saved(target=target)
+        self.assertIn("Checked at", self.status())
+        self.assertIn("checkpoint", self.status())
+        self.assertEqual(app.config["mister_last_sram_saved_at"], saved_at)
+        app._schedule_mister_sram_save_after_level(dict(target, mister_slot=1, mister_exits=26))
+        self.assertEqual(app.mister_sram_save_target["mister_slot"], 1)
+        self.assertEqual(app.mister_sram_save_target["mister_exits"], 26)
+
+    def test_save_badge_tracks_verified_writes_and_never_reuses_old_success(self):
+        app = self.app
+        app._translate_ui_text = str
+        self.status()
+        self.assertEqual(sram_badge(app)[0], "muted")
+        app._record_mister_sram_save_success(dict(self.target, verified_bytes=2048, live_verified_bytes=2048))
+        tone, label, clock = sram_badge(app)
+        self.assertEqual((tone, label), ("green", "✓ Saved"))
+        self.assertTrue(clock)
+        self.assertIn(clock, self.status())
+        app._mister_sram_notice(self.target, "SRAM save pending…", color="yellow")
+        self.assertEqual(sram_badge(app)[0], "yellow")
+        app._record_mister_sram_save_failure("Failed", target=self.target)
+        self.assertEqual(sram_badge(app)[:2], ("red", "Save manually"))
+        self.assertIn(clock, self.status())
+        app._record_mister_sram_save_failure(
+            "Blank", "The live SRAM buffer is blank.", target=self.target)
+        self.assertEqual(sram_badge(app)[:2], ("red", "Save manually"))
+        app._record_mister_sram_already_saved(target=self.target)
+        self.assertEqual(sram_badge(app), ("green", "✓ Saved", ""))
+        app._record_mister_sram_save_success(dict(self.target, verified_bytes=8192, live_verified_bytes=2048))
+        self.assertEqual(sram_badge(app)[:2], ("red", "Save manually"))
+        app.worker.previous_rom_path = "/media/fat/games/SNES/B.sfc"
+        self.status()
+        self.assertEqual(sram_badge(app)[0], "muted")
+        app.config["mister_save_sram_after_level"] = False
+        self.status()
+        self.assertEqual(sram_badge(app)[:2], ("muted", "Disabled"))
+
+    def test_save_warning_survives_retry_switch_and_restart_until_verified(self):
+        app = self.app
+        app._translate_ui_text = str
+        app._record_mister_sram_save_failure("Blank", "The live SRAM buffer is blank.", target=self.target)
+        warning = "Save manually. The live SRAM buffer is blank."
+        self.assertIn(warning, self.status())
+        for pending in ("SRAM save pending…", "Saving MiSTer SRAM…"):
+            app._mister_sram_notice(self.target, pending, color="yellow")
+            self.assertIn(warning, self.status())
+            self.assertEqual(sram_badge(app)[:2], ("red", "Save manually"))
+        app.worker.previous_rom_path = "/media/fat/games/SNES/B.sfc"
+        self.assertNotIn(warning, self.status())
+        self.assertEqual(sram_badge(app)[0], "muted")
+        app.worker.previous_rom_path = self.target["rom_path"]
+        self.assertIn(warning, self.status())
+        app._mister_dashboard_notice = (None, "", "green")
+        with patch.object(t, "CONFIG_FILE") as config_file:
+            config_file.read_text.return_value = json.dumps(app.config)
+            app.config = t.load_config()
+        self.assertIn(warning, self.status())
+        self.assertEqual(sram_badge(app)[0], "red")
+        app._record_mister_sram_save_success(dict(self.target, verified_bytes=2048, live_verified_bytes=2048))
+        self.assertNotIn(warning, self.status())
+        self.assertEqual(sram_badge(app)[0], "green")
+        app.worker.previous_rom_path = "/media/fat/games/SNES/B.sfc"
+        self.status()
+        app.worker.previous_rom_path = self.target["rom_path"]
+        self.assertNotIn(warning, self.status())
+
+    def test_later_capture_failure_survives_earlier_flush(self):
+        app = self.app
+        app._report_mister_sram_capture_failure(dict(target=self.target, source_worker=id(app.worker)))
+        older = dict(self.target, queued_at=0, verified_bytes=2048, live_verified_bytes=2048)
+        app._record_mister_sram_save_success(older)
+        app._record_mister_sram_already_saved(target=older)
+        self.assertIn("could not read live memory", self.status())
+        app._record_mister_sram_already_saved(target=dict(older, queued_at=t.time.monotonic_ns()))
+        self.assertIn("already on disk", self.status())
+
+    def test_close_boundaries_are_serialized_and_no_receipt_is_stranded(self):
+        app = self.app
+        timers, jobs, flushed = [], [], []
+        def after(delay, fn):
+            timers.append(fn)
+            return f"pending-{len(timers)}"
+        app.root.after.side_effect = after
+        def thread(**kwargs):
+            return SimpleNamespace(start=lambda: jobs.append(kwargs["target"]))
+        def verify(target):
+            flushed.append((target["reason"], target["sram_payload"][0]))
+            return target["reason"] != "level cleared"
+        app._flush_mister_sram_in_background = verify
+        reasons = ["midpoint or checkpoint reached", "level cleared",
+                   "five-minute interval", "returned to the overworld"]
+        receipts = [Future() for _ in reasons]
+        with patch.object(t.threading, "Thread", side_effect=thread):
+            for i, reason in enumerate(reasons):
+                app._schedule_mister_sram_save_after_level(dict(
+                    receipt=receipts[i], mister_profile="Nano", mister_host="nano.invalid",
+                    mister_ssh_fingerprint="unit-a", rom_path=app.worker.previous_rom_path,
+                    reason=reason, sram_payload=bytes([i])*2048))
+            self.assertEqual(app._mister_save_receipts(), set(receipts))
+            self.assertEqual(len(timers), 1)
+            app.root.after_cancel.assert_not_called()
+            for i, receipt in enumerate(receipts):
+                timers.pop(0)()
+                if i == 0:
+                    timers.pop(0)()  # The next deadline arrives during an active flush.
+                self.assertEqual(len(jobs), 1)
+                self.assertFalse(receipt.done())
+                jobs.pop(0)()
+                self.assertTrue(receipt.done())
+        self.assertFalse(timers)
+        self.assertEqual([r.result() for r in receipts], [True, False, True, True])
+        self.assertEqual(flushed, list(zip(reasons, range(4))))
+        self.assertFalse(app._mister_operation_busy())
 
     def test_delayed_checkpoint_flushes_before_x_closes_the_window(self):
         a = self.app

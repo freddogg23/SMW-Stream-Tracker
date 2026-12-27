@@ -307,6 +307,18 @@ class LiveMusicSlotTests(unittest.TestCase):
         self.assertEqual(self.tick(), (44, 0x105, 3))
         self.assertEqual(self.bridge.recv.call_count, 4)
 
+    def test_retry_fade_keeps_verified_song_without_a_new_slot_read(self):
+        w = self.hold_level_song()
+        visit = w.amk_area_generation
+        for _ in range(2):
+            for mode in (0x0F, 0x0F, 0x11, 0x12, 0x13):
+                self.assertEqual(self.tick(mode=mode, retry_fade=1), (42, 0x105, 3))
+                self.assertTrue(w.amk_respawning)
+            self.assertEqual(self.tick(), (42, 0x105, 3))
+            self.assertFalse(w.amk_respawning)
+        self.assertEqual(w.amk_area_generation, visit)
+        self.assertEqual(self.bridge.recv.call_count, 2)
+
     def test_one_clean_sample_before_death_fade_does_not_trigger_a_new_search(self):
         w = self.hold_level_song()
         for flags in ({"player_state": 9}, {}, {"mode": 0x10}, {"mode": 0x12}, {}, {}):

@@ -331,6 +331,7 @@ $sourceItems = @(
     'smw_music_carol.py',
     'smw_live_rom.py',
     'smw_mister_core.py',
+    'smw_mister_game_save.py',
     'smw_live_share.py',
     'smw_music_live_ui.py',
     'smw_dashboard_modes.py',

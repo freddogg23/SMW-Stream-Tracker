@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import tkinter as tk
+from datetime import datetime, timezone
 from pathlib import Path
 from tkinter import font as tkfont
 
@@ -23,6 +24,44 @@ WIDGET_TITLES = {
     "identify": "Music Identifier",
     **MODE_TITLES,
 }
+
+
+def sram_badge(app):
+    """Return an accent, short label and optional time for the active MiSTer game."""
+    if not hasattr(app, "_mister_sram_saved_record"):
+        return None  # Standalone dashboard previews only have a status string.
+    tr = app._translate_ui_text
+    if not app.config.get("mister_save_sram_after_level", True):
+        return "muted", tr("Disabled"), ""
+    # The tracker scopes this notice to the active console and ROM before
+    # notifying either dashboard. It takes priority over a previous good save.
+    context, notice, tone = getattr(app, "_mister_dashboard_notice", (None, "", "muted"))
+    if tone == "red":
+        return "red", tr("Save manually"), ""
+    if tone == "yellow":
+        return "yellow", tr("Saving…"), ""
+    if notice == "Current SRAM is already on disk.":
+        return "green", "✓ " + tr("Saved"), ""
+    record = app._mister_sram_saved_record()
+    size = record.get("verified_bytes") or 0
+    live = record.get("live_verified_bytes") or 0
+    if notice:
+        return "red", tr("Save manually"), ""
+    if not record.get("saved_at"):
+        return "muted", tr("Waiting"), ""
+    try:
+        stamp = datetime.fromisoformat(record["saved_at"])
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=timezone.utc)
+        local = stamp.astimezone()
+        clock = (local.strftime("%I:%M:%S %p").lstrip("0") if local.date() == datetime.now().date()
+                 else local.strftime("%b %d, %Y"))
+    except (ValueError, TypeError, OverflowError):
+        clock = ""
+    # Retained history should not look like a new save on startup.
+    if not context or not live or live != size:
+        return "muted", tr("Last save"), clock
+    return "green", "✓ " + tr("Saved"), clock
 
 
 def _watch(owner, variable, update):

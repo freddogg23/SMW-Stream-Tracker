@@ -3,6 +3,7 @@
   "version": "3.0.0",
   "release_date": "2026-12-27",
   "notes": [
+    "Improve instant retry tracking and MiSTer save verification. Add an optional Mario A autosave copy for the supported Lurn 2 Shell revision.",
     "Explore the Star Road dashboard, illustrated menus and updated light and dark themes.",
     "Snap widgets to a finer grid, undo layout changes and share saved layouts. Add individual game modes, Up next and Recently Played.",
     "Play an identified track from Game Music. More games now support direct music recognition, with optional listening for unknown tracks.",
@@ -12,6 +13,6 @@
   ],
   "updater_url": "https://github.com/freddogg23/SMW-Stream-Tracker/releases/download/v3.0.0/SMWStreamTracker_Update_3.0.0.exe",
   "verification": "sha256",
-  "sha256": "cbc2e92794d3d010179eb949c804986af12ce02accceab7e1ca0666e0b98f05d",
-  "size": 139702096
+  "sha256": "8ddb1ebd45258cffc44bcb4ad8aba57828921e6a0d2f0080bf0173113867cea6",
+  "size": 139962224
 }

@@ -1,5 +1,6 @@
 Release 3.0.0
 
+* Improve instant retry tracking and MiSTer save verification. Add an optional Mario A autosave copy for the supported Lurn 2 Shell revision.
 * Explore the Star Road dashboard, illustrated menus and updated light and dark themes.
 * Snap widgets to a finer grid, undo layout changes and share saved layouts. Add individual game modes, Up next and Recently Played.
 * Play an identified track from Game Music. More games now support direct music recognition, with optional listening for unknown tracks.

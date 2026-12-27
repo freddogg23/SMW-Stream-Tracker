@@ -341,6 +341,23 @@ class GameAudioTests(unittest.TestCase):
         self.record.assert_called_once()
         self.app._resolve_streamerbot_song_audio_source.assert_not_called()
 
+    def test_audio_only_room_keeps_its_identified_song_during_instant_retries(self):
+        self.game.audio_only = True
+        self.worker.current_amk_identity = (0, 257, 3)
+        self.worker.amk_area_generation = 1
+        self.start()
+        self.finish()
+        for attempt in range(1, 4):
+            self.worker.amk_death_generation = attempt
+            for respawning in (True, False):
+                self.worker.amk_respawning = respawning
+                self.app.live_music.tick()
+                self.assertEqual(self.app.live_music.state["song"]["title"], "Example song")
+                self.assertIsNone(self.audio.candidate)
+        self.app._resolve_streamerbot_song_audio_source.assert_called_once()
+        self.record.assert_called_once()
+        self.cloud.assert_called_once()
+
     def test_death_between_ui_ticks_discards_recording_without_learning_jingle(self):
         self.start()
         self.worker.amk_death_generation = 1

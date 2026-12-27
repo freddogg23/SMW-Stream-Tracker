@@ -178,8 +178,6 @@ class MisterSupportTests(unittest.TestCase):
         }
         app.mister_sram_save_after_id = None
         app.mister_sram_save_thread = None
-        app.mister_sram_save_generation = 0
-        app.mister_sram_save_last_requested_at = 0.0
         app.mister_sram_save_target = {}
 
         app._schedule_mister_sram_save_after_level(
@@ -332,40 +330,31 @@ class MisterSupportTests(unittest.TestCase):
         )
 
     def test_periodic_sram_save_runs_only_during_active_mister_play(self):
-        class FakeRoot:
-            def __init__(self):
-                self.delay = None
-                self.callback = None
-
-            def after(self, delay, callback):
-                self.delay = delay
-                self.callback = callback
-                return "periodic-after"
-
-            def after_cancel(self, _after_id):
-                return None
-
-        app = object.__new__(self.tracker.TrackerApp)
-        app.root = FakeRoot()
-        app.mister_sram_periodic_after_id = None
-        app.connection_is_connected = True
-        app.worker = SimpleNamespace(
-            game_started=True,
-            request_mister_sram_snapshot=mock.Mock(),
-        )
-        app.config = {
-            "selected_platform": "MiSTer",
-            "mister_save_sram_after_level": True,
-        }
-        app._arm_mister_periodic_sram_save()
-        self.assertEqual(
-            app.root.delay,
-            self.tracker.MISTER_PERIODIC_SRAM_SAVE_INTERVAL_MS,
-        )
-        app.root.callback()
-        app.worker.request_mister_sram_snapshot.assert_called_once_with(
-            "five-minute interval"
-        )
+        worker = self.tracker.TrackerWorker(dict(self.tracker.DEFAULT_CONFIG,
+            selected_platform="MiSTer"), queue.Queue())
+        worker.previous_rom_path = "/media/fat/games/SNES/A.sfc"
+        worker.send_mister_sram_save_event = mock.Mock()
+        bridge = object()
+        worker._check_mister_sram_interval(0, bridge)
+        worker.game_started = True
+        worker._check_mister_sram_interval(60, bridge)
+        worker._check_mister_sram_interval(359.99, bridge)
+        worker.send_mister_sram_save_event.assert_not_called()
+        worker._check_mister_sram_interval(360, bridge)
+        worker.send_mister_sram_save_event.assert_called_once_with("five-minute interval", bridge)
+        # A reconnect spanning a deadline catches up once without drifting.
+        worker._check_mister_sram_interval(660, None)
+        worker._check_mister_sram_interval(676, bridge)
+        worker._check_mister_sram_interval(677, bridge)
+        self.assertEqual(worker.send_mister_sram_save_event.call_count, 2)
+        worker._check_mister_sram_interval(960, bridge)
+        self.assertEqual(worker.send_mister_sram_save_event.call_count, 3)
+        worker.config["mister_save_sram_after_level"] = False
+        worker._check_mister_sram_interval(1260, bridge)
+        worker.config.update(selected_platform="RetroArch", mister_save_sram_after_level=True)
+        worker._check_mister_sram_interval(1560, bridge)
+        worker._check_mister_sram_interval(1860, bridge)
+        self.assertEqual(worker.send_mister_sram_save_event.call_count, 3)
 
     def test_live_mister_sram_destination_matches_mister_basename_rule(self):
         self.assertEqual(

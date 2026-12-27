@@ -1,5 +1,6 @@
 """Exercise narrow Star Road cards using real font metrics and local artwork."""
 from itertools import combinations, product
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 import tkinter as tk
@@ -104,6 +105,51 @@ class NarrowCardTests(unittest.TestCase):
                 b._sram("Last saved today at 5:34:21 PM on Multisystem 2 · level clear.", "#ffffff")
                 self.assertIn("5:34:21 PM", " ".join(self.labels()))
                 self.assertIn("sram_details", b.actions)
+
+    def test_verified_save_badge_fits_minimum_card_and_updates_color(self):
+        stamp = datetime.now().astimezone().replace(hour=11, minute=56, second=58)
+        for width, height, scale, editing in product((230, 370, 550), (72, 112), (.82, 1, 1.5), (False, True)):
+            with self.subTest(width=width, height=height, scale=scale, editing=editing):
+                b = self.card("save", width, height, scale, editing)
+                b._panel_inset = b.px(4)
+                b.app.config = {}
+                b.app._translate_ui_text = str
+                b.app._manual_mister_sram_save = Mock()
+                b.app._mister_manual_save_pending = False
+                b.app._mister_dashboard_notice = (("console", "game"), "", "green")
+                b.app._mister_sram_saved_record = lambda: dict(
+                    saved_at=stamp.isoformat(), live_verified_bytes=2048, verified_bytes=2048)
+                b._sram("Last saved today at 11:56:58 AM on Multisystem 2 · level clear.", "#ffffff")
+                labels = " ".join(self.labels())
+                self.assertIn("✓ Saved", labels)
+                self.assertNotIn("sram_save", b.actions)
+                self.assertIn("11:56:58 AM", labels)
+                fills = [b.itemcget(i, "fill") for i in b.find_all() if b.type(i) == "polygon"]
+                self.assertEqual(fills, [b.colors["green"]])
+                b.delete("all")
+                warning = "Save manually. The live SRAM buffer is blank."
+                b.app._mister_dashboard_notice = (("console", "game"), warning, "red")
+                b._sram(warning, "#ffffff")
+                labels = " ".join(self.labels())
+                self.assertIn("Save manually", labels)
+                self.assertNotIn("✓", labels)
+                fills = [b.itemcget(i, "fill") for i in b.find_all() if b.type(i) == "polygon"]
+                if editing:
+                    self.assertEqual(fills, [b.colors["red"]])
+                    self.assertNotIn("sram_save", b.actions)
+                    continue
+                self.assertEqual(fills, [b.colors["red"], b.colors["purple"]])
+                self.assertIn("Save now", labels)
+                _, (l, t, r, bottom), _ = b.actions["sram_save"]
+                self.assertLess(b.actions["sram_details"][1][2], l)
+                point = SimpleNamespace(x=(l+r)/2, y=(t+bottom)/2)
+                self.assertEqual(b._hit(point), "sram_save")
+                b = self.card("save", width, height, scale, editing)
+                b.app._mister_manual_save_pending = True
+                b._sram(warning, "#ffffff")
+                self.assertIn("Saving…", self.labels())
+                self.assertNotIn("sram_save", b.actions)
+                self.assertIsNone(b._hit(point))
 
     def test_mode_titles_wrap_at_minimum_width(self):
         key = "mode_mario_kaizo_challenge"

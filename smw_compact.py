@@ -5,6 +5,8 @@ from __future__ import annotations
 import tkinter as tk
 from tkinter import font as tkfont
 
+from smw_dashboard_widgets import sram_badge
+
 
 def dashboard_shortcut_allowed(root, event):
     """Leave editing, popup and dialog shortcuts alone."""
@@ -125,13 +127,40 @@ class CompactDashboard:
         self.sram = tk.Frame(self.frame, bg=colors["window"])
         self.sram.grid(row=3, column=0, sticky="ew", pady=(px(5), 0))
         self.sram.columnconfigure(1, weight=1)
-        tk.Label(self.sram, text="MiSTer SRAM", bg=self.sram["bg"], fg=colors["green"],
-                 font=("Segoe UI", -px(13), "bold"), padx=0, pady=0).grid(row=0, column=0)
+        self.sram_label = tk.Label(self.sram, text="MiSTer SRAM", bg=self.sram["bg"], fg=colors["muted"],
+                                   font=("Segoe UI", -px(13), "bold"), padx=px(6), pady=px(2))
+        self.sram_label.grid(row=0, column=0)
+        # Match the badge height so a failure doesn't resize the compact window.
+        self.sram_save = tk.Button(
+            self.sram, command=lambda: app._manual_mister_sram_save(),
+            font=("Segoe UI", -px(13), "bold"), padx=px(8), pady=0, relief="flat", bd=0,
+            bg=colors["selected"], fg=colors["text_strong"], activebackground=colors["surface_alt"],
+            activeforeground=colors["text_strong"], disabledforeground=colors["muted"],
+            highlightthickness=1, highlightbackground=colors["selected"], highlightcolor=colors["text"],
+        )
+        self._watch(app.mister_sram_dashboard_status_var, self._sync_sram)
         self._line(self.sram, app.mister_sram_dashboard_status_var, 13, "text").grid(
             row=0, column=1, sticky="ew", padx=(px(8), 0))
         self._watch(app.platform_var, self._sync_platform)
 
+    def _sync_sram(self, *_):
+        badge = sram_badge(self.app)
+        if badge:
+            tone, label, _ = badge
+            self.sram_label.configure(text="MiSTer SRAM   " + label, bg=self.colors[tone],
+                                      fg=self.colors["window"])
+        if badge and badge[0] == "red" and self.app.platform_var.get() == "MiSTer":
+            pending = getattr(self.app, "_mister_manual_save_pending", False)
+            self.sram_save.configure(
+                text=self.app._translate_ui_text("Saving…" if pending else "Save now"),
+                state="disabled" if pending else "normal", cursor="arrow" if pending else "hand2",
+            )
+            self.sram_save.grid(row=0, column=2, padx=(self.px(8), 0))
+        else:
+            self.sram_save.grid_remove()
+
     def _sync_platform(self, *_):
+        self._sync_sram()
         visible = self.app.platform_var.get() == "MiSTer"
         if visible == bool(self.sram.winfo_manager()):
             return

@@ -87,3 +87,56 @@ class CompactModeTests(unittest.TestCase):
             self.assertFalse(dashboard_shortcut_allowed(root, SimpleNamespace(widget=widget)))
         root.grab_current = lambda: popup
         self.assertFalse(dashboard_shortcut_allowed(root, event))
+
+    def test_sram_heading_changes_with_save_outcome(self):
+        app = self.app
+        app.platform_var.set("MiSTer")
+        app.config = {}
+        app._mister_sram_saved_record = lambda: dict(
+            saved_at="2026-01-01T13:00:00+00:00", verified_bytes=2048, live_verified_bytes=2048)
+        self.colors.update(green="#08695f", red="#b23354", yellow="#895900")
+        view = CompactDashboard(app, self.colors)
+        for notice, tone in (("", "green"), ("Saving MiSTer SRAM…", "yellow"), ("Failed", "red")):
+            app._mister_dashboard_notice = (("console", "game"), notice, tone)
+            app.mister_sram_dashboard_status_var.set(notice or "Saved")
+            self.assertEqual(view.sram_label["bg"], self.colors[tone])
+            self.assertEqual("✓" in view.sram_label["text"], tone == "green")
+        self.assertIn("Save manually", view.sram_label["text"])
+
+    def test_manual_save_button_only_appears_for_mister_warning(self):
+        app = self.app
+        app.platform_var.set("MiSTer")
+        app.config = {}
+        app._mister_sram_saved_record = lambda: {}
+        self.colors.update(red="#b23354", yellow="#895900")
+        calls = []
+        app._manual_mister_sram_save = lambda: calls.append("save")
+        view = CompactDashboard(app, self.colors)
+        view.show()
+        button = view.sram_save
+        self.assertFalse(button.winfo_manager())
+        app._mister_dashboard_notice = (("console", "game"), "Save manually.", "red")
+        app.mister_sram_dashboard_status_var.set("Save manually.")
+        self.root.update_idletasks()
+        self.assertEqual(button.winfo_manager(), "grid")
+        self.assertEqual(button["text"], "Save now")
+        self.assertLessEqual(view.sram.winfo_reqwidth(), self.root.minsize()[0] - 2 * view.px(12))
+        button.invoke()
+        app._mister_manual_save_pending = True
+        app.mister_sram_dashboard_status_var.set("Save manually.")
+        self.assertEqual(button["state"], "disabled")
+        self.assertEqual(button["text"], "Saving…")
+        self.assertEqual(view.sram_label["bg"], self.colors["red"])
+        button.invoke()
+        self.assertEqual(calls, ["save"])
+        app._mister_manual_save_pending = False
+        app.mister_sram_dashboard_status_var.set("Save manually.")
+        self.assertEqual(button["state"], "normal")
+        app.platform_var.set("RetroArch")
+        self.assertFalse(button.winfo_manager())
+        app.platform_var.set("MiSTer")
+        self.assertEqual(button.winfo_manager(), "grid")
+        app._mister_dashboard_notice = (("console", "game"), "Current SRAM is already on disk.", "green")
+        app.mister_sram_dashboard_status_var.set("Saved")
+        self.assertFalse(button.winfo_manager())
+        view.restore()

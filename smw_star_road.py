@@ -9,6 +9,7 @@ from PIL import Image, ImageDraw, ImageTk
 
 import smw_star_road_art as art
 from smw_dashboard_modes import MODE_TITLES
+from smw_dashboard_widgets import sram_badge
 from smw_star_layout import (CORNER_SIZE, PANEL_INSET, SPARE_ROWS, StarGrid, board_layout,
                              grid_layout, is_recent_slot, mode_columns, normalize_layout)
 from smw_music_visuals import MusicVisuals
@@ -19,7 +20,7 @@ from smw_music_visuals import MusicVisuals
 _DEFAULT = dict(window="#100f20", surface="#1b192e", surface_alt="#28243f",
                 border="#3a3654", border_strong="#5a507c", text_strong="#fbfaff",
                 text="#eae5fa", muted="#c4bfdc", muted_dim="#aaa3c6", green="#71edd0",
-                purple="#d3bdff", red="#ff909f", action="#372e56", selected="#403561")
+                purple="#d3bdff", red="#ff909f", yellow="#ffd576", action="#372e56", selected="#403561")
 
 
 def _panel(width, height, radius, music=False, colors=_DEFAULT, light=False):
@@ -525,7 +526,8 @@ class StarRoad(tk.Canvas):
         if "save" in self.boxes:
             message = app.mister_sram_dashboard_status_var.get()
             color = app.mister_sram_dashboard_title.cget("fg")
-            if self._changed("sram", message, color, editing):
+            if self._changed("sram", message, color, getattr(app, "_mister_dashboard_notice", None),
+                             getattr(app, "_mister_manual_save_pending", False), editing):
                 self._sram(message, color)
         if self.editor:
             self.editor.draw_handles()
@@ -1055,14 +1057,55 @@ class StarRoad(tk.Canvas):
         x,y,w,h = self.boxes["save"]
         p = self.px
         compact = h < p(108)
-        pad = self._corner_pad() if w < p(300) or compact else p(22)
+        pad = max(self._corner_pad(), p(22))
         heading_w = w-pad-(p(58) if self.editor else pad)
-        self._text(x+pad,y+p(22 if self.editor and compact else 18 if compact else 25),
-                   "●  "+self.tr("MiSTer SRAM autosave"),heading_w,14 if compact else 16,color)
-        body_offset = p(27 if self.editor else 23) if compact else p(29)
-        self._paragraph(x+pad,y+(h+body_offset)/2,message,w-2*pad,
-                        h-p(36 if compact else 49),14 if compact else 15,self.colors["muted"])
-        self._action("sram_details", x+p(8), y+p(8), w-p(16), h-p(16),
+        title = self.tr("MiSTer SRAM autosave")
+        cy = y+p(23 if self.editor or not compact else 19)
+        body_top = cy+p(14)
+        details_right = x+w-p(8)
+        badge = sram_badge(self.app)
+        if badge:
+            tone, label, clock = badge
+            color = self.colors[tone]
+            controls_w = 0
+            if tone == "red":
+                message = message.removeprefix("Save manually. ")
+                if not self.editor:
+                    pending = getattr(self.app, "_mister_manual_save_pending", False)
+                    caption = self.tr("Saving…" if pending else "Save now")
+                    button_w = min(round((w-2*pad)*.44), max(p(88), self._font(15).measure(caption)+p(24)))
+                    controls_w = button_w+p(8)
+                    cy = y+p(23)
+                    body_top = cy+p(16)
+            width = self._font(13).measure(label)+p(22)
+            if heading_w >= self._font(14).measure(title)+width+controls_w+p(14):
+                left, middle = x+pad+heading_w-width-controls_w, cy
+                heading_w -= width+controls_w+p(12)
+            else:
+                # Keep the result and save time visible even in a one-row card.
+                if compact and clock:
+                    label += "  ·  "+clock
+                if compact and tone == "red":
+                    title = "MiSTer SRAM · " + self.tr("Save failed")
+                width = min(w-2*pad-controls_w, self._font(13).measure(label)+p(22))
+                left, middle = x+pad, cy+p(25)
+                body_top = middle+p(16 if controls_w else 14)
+            self._box(left, middle-p(11), width, p(22), color)
+            self._text(left+width/2, middle, label, width-p(12), 13, self.colors["window"],
+                       center=True, minimum=11)
+            if controls_w:
+                button_x = x+w-pad-button_w
+                # Exclude even the disabled button from the details action.
+                details_right = button_x-p(4)
+                self._button("sram_save", button_x, middle-p(14), button_w, caption,
+                             None if pending else self.app._manual_mister_sram_save,
+                             self.colors["purple"], self.colors["window"], height=28)
+        self._text(x+pad, cy, title, heading_w, 14 if compact else 16, color)
+        space = y+h-p(10)-body_top
+        if space >= self._font(12,False).metrics("linespace"):
+            self._paragraph(x+pad,body_top+space/2,message,w-2*pad,space,
+                            14 if compact else 15,self.colors["muted"])
+        self._action("sram_details", x+p(8), y+p(8), details_right-x-p(8), h-p(16),
                      lambda: self.app._show_localized_info(
                          "MiSTer SRAM autosave", self.app.mister_sram_dashboard_status_var.get(),
                          parent=self.app.root))
