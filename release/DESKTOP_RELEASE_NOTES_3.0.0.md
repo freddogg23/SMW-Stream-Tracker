@@ -30,6 +30,7 @@ The Windows files are unsigned. You can check each download against **SHA256SUMS
 ## Tracking and saves
 
 - MiSTer detects the installed SNES core, checks pending saves before changing games and keeps each console’s backups separate. Verified SRAM saving still requires compatible MiSTer support.
+- Local MiSTer backups retain up to 48 recovery points per game and console. Distinct saves that share a timestamp now get separate files.
 - The tracker can recognize more games already running on MiSTer, FXPAK Pro and RetroArch. Level death tracking handles more quick retries.
 - The ROM builder now accounts for the required IPS header on **Mario’s Treasure Hunt**. If you have a misaligned copy, back up its save and move the old game out of your library before rebuilding it.
 

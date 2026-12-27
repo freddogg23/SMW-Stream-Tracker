@@ -13,7 +13,8 @@ import SMWStreamTracker_MARIO_UI_STATS_CHARTS_MARIO_TIGHTER as tracker
 class MisterIdentityTests(unittest.TestCase):
     def setUp(self):
         app = self.app = tracker.TrackerApp.__new__(tracker.TrackerApp)
-        self.folder = Path(self.enterContext(TemporaryDirectory()))
+        # Windows can supply TEMP through a short (8.3) path alias.
+        self.folder = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.enterContext(patch.object(tracker, "save_config"))
         app.config = {"selected_platform": "MiSTer", "active_mister_profile": "Test",
                       "mister_host": "test.invalid", "platform_rom_library_folder": str(self.folder)}

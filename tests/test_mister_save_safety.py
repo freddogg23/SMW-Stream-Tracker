@@ -203,6 +203,17 @@ class MisterSaveSafetyTests(unittest.TestCase):
         self.assertEqual(len(snapshots), 48)
         self.assertIn(new, snapshots)
 
+    def test_distinct_saves_with_one_timestamp_keep_the_latest_48(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        write = tracker.TrackerApp._write_local_mister_sram_snapshot
+        name = "20261227-090000-000000-verified.sav"
+        versions = [bytes([n]) * 8192 for n in range(53)]
+        for data in versions:
+            write(root, name, data)
+        self.assertCountEqual([p.read_bytes() for p in root.glob("*-verified.sav")],
+                              versions[-48:])
+        self.assertFalse(list(root.glob("*.tmp")))
+
     def test_trimming_existing_duplicate_backups_keeps_the_last_distinct_copy(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         old = root / "000-before.sav"

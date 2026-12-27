@@ -50905,9 +50905,24 @@ class TrackerApp:
             snapshot = snapshots[0]
         else:
             snapshot = snapshot_folder / filename
-            staged = snapshot.with_suffix(snapshot.suffix + ".tmp")
-            staged.write_bytes(payload)
-            staged.replace(snapshot)
+            # Windows can return the same wall-clock timestamp for several
+            # saves. Never replace an earlier recovery point on a name clash.
+            output = tempfile.NamedTemporaryFile(dir=snapshot_folder, suffix=".tmp", delete=False)
+            staged = Path(output.name)
+            try:
+                with output:
+                    output.write(payload)
+                stamp, _, kind = filename.rpartition("-")
+                while True:
+                    if not snapshot.exists():
+                        try:
+                            staged.rename(snapshot)  # Windows refuses an occupied name.
+                            break
+                        except FileExistsError:
+                            pass
+                    snapshot = snapshot_folder / f"{stamp}_{time.monotonic_ns():020d}-{kind}"
+            finally:
+                staged.unlink(missing_ok=True)
             snapshots.insert(0, snapshot)
 
         # Older builds could accumulate many identical padded images. Prefer
