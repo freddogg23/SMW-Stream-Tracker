@@ -1,5 +1,5 @@
 #define AppName "SMW Stream Tracker"
-#define AppVersion "3.0.0"
+#define AppVersion "3.0.1"
 #define AppPublisher "FredDOGG23"
 #define AppExeName "SMWStreamTracker.exe"
 #ifndef AppExeSource
@@ -580,6 +580,7 @@ brazilianportuguese.RoadRemove=Desinstalar
 Source: "star_road_banner.png"; Flags: dontcopy noencryption
 Source: "star_road_banner_light.png"; Flags: dontcopy noencryption
 Source: "{#AppExeSource}"; DestDir: "{app}"; DestName: "{#AppExeName}"; Flags: ignoreversion
+Source: "star_road.ico"; DestDir: "{app}"; DestName: "StarRoad-v3.ico"; Flags: ignoreversion
 ; Keep Tcl/Tk scripts outside the one-file temporary extraction directory as a
 ; stable fallback for systems whose security software interrupts _MEI startup.
 Source: "..\dist\runtime\tcl\*"; DestDir: "{app}\runtime\tcl"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -657,11 +658,11 @@ Type: filesandordirs; Name: "{localappdata}\SMWStreamTracker\Tools\LiveSplitLeve
 Type: files; Name: "{localappdata}\SMWStreamTracker\UninstallObsOutputPath.txt"
 
 [Icons]
-Name: "{group}\SMW Stream Tracker"; Filename: "{app}\{#AppExeName}"
+Name: "{group}\SMW Stream Tracker"; Filename: "{app}\{#AppExeName}"; IconFilename: "{app}\StarRoad-v3.ico"
 Name: "{group}\RetroArch"; Filename: "{sd}\RetroArch-Win64\retroarch.exe"; Check: ShouldInstallRetroArch
 Name: "{group}\{cm:GuideName}"; Filename: "{app}\README.txt"
 Name: "{group}\{cm:MarkdownGuideName}"; Filename: "{app}\README.md"
-Name: "{autodesktop}\SMW Stream Tracker"; Filename: "{app}\{#AppExeName}"; Check: ShouldCreateDesktopShortcut
+Name: "{autodesktop}\SMW Stream Tracker"; Filename: "{app}\{#AppExeName}"; Check: ShouldCreateDesktopShortcut; IconFilename: "{app}\StarRoad-v3.ico"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:DesktopShortcut}"; GroupDescription: "{cm:ShortcutGroup}"; Flags: unchecked
@@ -933,7 +934,7 @@ begin
   begin
     PlatformCards[I] := TNewRadioButton.Create(PlatformPage);
     PlatformCards[I].Parent := PlatformPage.Surface;
-    PlatformCards[I].StyleElements := [seBorder];
+    PlatformCards[I].StyleElements := PlatformCards[I].StyleElements - [seFont];
     PlatformCards[I].SetBounds(PlatformPage.CheckListBox.Left, Y,
       PlatformPage.CheckListBox.Width, H);
     PlatformCards[I].Font.Style := [fsBold];
@@ -1360,6 +1361,7 @@ begin
     InstallDirectory := DefaultTrackerInstallDirectory();
 
   DeleteFile(AddBackslash(InstallDirectory) + '{#AppExeName}');
+  DeleteFile(AddBackslash(InstallDirectory) + 'StarRoad-v3.ico');
   DelTree(AddBackslash(InstallDirectory) + 'runtime', True, True, True);
   DelTree(AddBackslash(InstallDirectory) + 'Documentation', True, True, True);
   DeleteFile(AddBackslash(InstallDirectory) + 'README.md');

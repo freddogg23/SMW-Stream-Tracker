@@ -7,6 +7,38 @@ import tkinter as tk
 # Keep release highlights in the app. An upgrade can run without a network
 # connection and must never show the notes for a newer, uninstalled version.
 _NOTES = {
+    "3.0.1": {
+        "en": (
+            "What’s new",
+            "The updater refreshes the purple star on existing desktop and Start menu shortcuts.",
+            "The taskbar star shows a green check when tracking is connected.",
+            "Setup instructions and platform choices are easier to read in light and dark mode.",
+        ),
+        "es": (
+            "Novedades",
+            "El actualizador renueva la estrella morada en los accesos directos del escritorio y del menú Inicio.",
+            "La estrella de la barra de tareas muestra una marca verde cuando el seguimiento está conectado.",
+            "Las instrucciones de instalación y las opciones de plataforma se leen mejor en los modos claro y oscuro.",
+        ),
+        "fr": (
+            "Nouveautés",
+            "La mise à jour actualise l’étoile violette des raccourcis existants sur le bureau et dans le menu Démarrer.",
+            "Une coche verte apparaît sur l’étoile de la barre des tâches lorsque le suivi est connecté.",
+            "Les instructions d’installation et le choix de la plateforme sont plus lisibles en mode clair et sombre.",
+        ),
+        "de": (
+            "Was ist neu?",
+            "Das Update aktualisiert den violetten Stern der vorhandenen Verknüpfungen auf dem Desktop und im Startmenü.",
+            "Bei aktiver Verbindung erscheint ein grüner Haken auf dem Stern in der Taskleiste.",
+            "Die Installationshinweise und die Plattformauswahl sind im hellen und dunklen Modus besser lesbar.",
+        ),
+        "pt-BR": (
+            "Novidades",
+            "A atualização renova a estrela roxa dos atalhos existentes na área de trabalho e no menu Iniciar.",
+            "A estrela na barra de tarefas exibe uma marca verde quando o rastreamento está conectado.",
+            "As instruções de instalação e as opções de plataforma estão mais legíveis nos modos claro e escuro.",
+        ),
+    },
     "3.0.0": {
         "en": (
             "What’s new",

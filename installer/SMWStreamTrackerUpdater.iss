@@ -1,5 +1,5 @@
 #define AppName "SMW Stream Tracker"
-#define AppVersion "3.0.0"
+#define AppVersion "3.0.1"
 #define AppPublisher "FredDOGG23"
 #define AppExeName "SMWStreamTracker.exe"
 #ifndef AppExeSource
@@ -144,6 +144,7 @@ brazilianportuguese.RoadStartup=Verificando se o SMW Stream Tracker inicia…
 Source: "star_road_banner.png"; Flags: dontcopy noencryption
 Source: "star_road_banner_light.png"; Flags: dontcopy noencryption
 Source: "{#AppExeSource}"; DestDir: "{app}"; DestName: "{#AppExeName}"; Flags: ignoreversion restartreplace
+Source: "star_road.ico"; DestDir: "{app}"; DestName: "StarRoad-v3.ico"; Flags: ignoreversion
 ; Permanent Tcl/Tk fallback used when one-file temporary extraction is blocked.
 Source: "..\dist\runtime\tcl\*"; DestDir: "{app}\runtime\tcl"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\dist\runtime\tk\*"; DestDir: "{app}\runtime\tk"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -454,9 +455,39 @@ begin
   if FailedStartupMessage <> '' then Result := 1;
 end;
 
+procedure NotifyTrackerIconChanged(Event, Flags: Cardinal; Path: String; Unused: Integer);
+  external 'SHChangeNotify@shell32.dll stdcall';
+
+procedure RefreshTrackerShortcut(const LinkPath, AppExecutable, IconPath: String);
+var
+  Shell, Link: Variant;
+  Target, OldIcon: String;
+begin
+  { Older shortcuts inherit the icon cached for the EXE. Preserve missing
+    shortcuts, other targets, custom icons, and all launch parameters. }
+  if not FileExists(LinkPath) then Exit;
+  try
+    Shell := CreateOleObject('WScript.Shell');
+    Link := Shell.CreateShortcut(LinkPath);
+    Target := Link.TargetPath;
+    if CompareText(Target, AppExecutable) <> 0 then Exit;
+    OldIcon := Link.IconLocation;
+    OldIcon := Trim(OldIcon);
+    if (OldIcon <> '') and (OldIcon <> ',0') and (OldIcon <> ', 0') and
+       (CompareText(OldIcon, AppExecutable + ',0') <> 0) and
+       (CompareText(OldIcon, AppExecutable + ', 0') <> 0) then Exit;
+    Link.IconLocation := IconPath + ',0';
+    Link.Save;
+    NotifyTrackerIconChanged($2000, $0005, LinkPath, 0);
+  except
+    Log('Could not refresh tracker shortcut icon. ' + GetExceptionMessage);
+  end;
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   AppExecutable: String;
+  IconPath: String;
   PreviousExecutable: String;
   ResultCode: Integer;
 begin
@@ -479,7 +510,16 @@ begin
     ResultCode
   ) and (ResultCode = 0);
 
-  if not UpdatedAppStartupCheckPassed then
+  if UpdatedAppStartupCheckPassed then
+  begin
+    IconPath := ExpandConstant('{app}\StarRoad-v3.ico');
+    RefreshTrackerShortcut(ExpandConstant('{userdesktop}\SMW Stream Tracker.lnk'),
+      AppExecutable, IconPath);
+    RefreshTrackerShortcut(ExpandConstant('{userprograms}\SMW Stream Tracker\SMW Stream Tracker.lnk'),
+      AppExecutable, IconPath);
+    NotifyTrackerIconChanged($2000, $0005, AppExecutable, 0);
+  end
+  else
   begin
     RoadStep(3, True);
     if RestorePreviousApp(PreviousExecutable, AppExecutable) then

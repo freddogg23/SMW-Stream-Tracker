@@ -1,18 +1,14 @@
 {
   "schema": 1,
-  "version": "3.0.0",
-  "release_date": "2026-12-27",
+  "version": "3.0.1",
+  "release_date": "2026-12-28",
   "notes": [
-    "Improve instant retry tracking and MiSTer save verification. Add an optional Mario A autosave copy for the supported Lurn 2 Shell revision.",
-    "Explore the Star Road dashboard, illustrated menus and updated light and dark themes.",
-    "Snap widgets to a finer grid, undo layout changes and share saved layouts. Add individual game modes, Up next and Recently Played.",
-    "Play an identified track from Game Music. More games now support direct music recognition, with optional listening for unknown tracks.",
-    "Filter the Game Library by type, expand Hack Details and browse locally cached screenshots.",
-    "Detect the installed MiSTer SNES core, check pending saves before switching games and keep backup history separate for each console.",
-    "Improve game identification on FXPAK Pro and RetroArch and capture more rapid level deaths."
+    "Refresh the purple star on existing desktop and Start menu shortcuts while preserving custom icons.",
+    "Show a green check on the taskbar star when the tracker connects.",
+    "Improve text contrast in the Windows installer and updater, including platform choices and third-party notices."
   ],
-  "updater_url": "https://github.com/freddogg23/SMW-Stream-Tracker/releases/download/v3.0.0/SMWStreamTracker_Update_3.0.0.exe",
+  "updater_url": "https://github.com/freddogg23/SMW-Stream-Tracker/releases/download/v3.0.1/SMWStreamTracker_Update_3.0.1.exe",
   "verification": "sha256",
-  "sha256": "8ddb1ebd45258cffc44bcb4ad8aba57828921e6a0d2f0080bf0173113867cea6",
-  "size": 139962224
+  "sha256": "3933c9be4ae70210ea7630df5f6950bf7598774e9d8b4b51ce9cd9af44ed2957",
+  "size": 140053392
 }

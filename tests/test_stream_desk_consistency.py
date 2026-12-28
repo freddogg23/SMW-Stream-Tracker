@@ -179,6 +179,16 @@ class StreamDeskConsistencyTests(unittest.TestCase):
             self.assertIn('#include "StarRoadTheme.iss"', source)
             self.assertIn("ConfigureStarRoad(", source)
 
+    def test_wizard_text_keeps_the_styled_client_painter(self):
+        theme = (INSTALLER_PATH.parent / "StarRoadTheme.iss").read_text(encoding="utf-8")
+        label = theme.split("procedure RoadLabel(", 1)[1].split("end;", 1)[0]
+        self.assertIn("Control.StyleElements := Control.StyleElements - [seFont];", label)
+        self.assertIn("Control.Font.Color := Ink;", label)
+        self.assertIn("WizardForm.InfoBeforeMemo.UseRichEdit := False;", theme)
+        self.assertIn("WizardForm.InfoBeforeMemo.Font.Color := StreamDeskText;", theme)
+        installer = INSTALLER_PATH.read_text(encoding="utf-8")
+        self.assertIn("PlatformCards[I].StyleElements := PlatformCards[I].StyleElements - [seFont];", installer)
+
     def test_updater_checkpoints_follow_verified_update_state(self):
         updater = UPDATER_PATH.read_text(encoding="utf-8")
         preparation = updater.split("function PrepareToInstall(", 1)[1]

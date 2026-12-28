@@ -1,6 +1,6 @@
 # SMW Stream Tracker
 
-**Windows · v3.0.0** &nbsp; [Download for Windows](https://github.com/freddogg23/SMW-Stream-Tracker/releases/tag/v3.0.0) · [Screenshots](#screenshots) · [Setup guide](#table-of-contents) · [Release notes](release/DESKTOP_RELEASE_NOTES_3.0.0.md)
+**Windows · v3.0.1** &nbsp; [Download for Windows](https://github.com/freddogg23/SMW-Stream-Tracker/releases/tag/v3.0.1) · [Screenshots](#screenshots) · [Setup guide](#table-of-contents) · [Release notes](release/DESKTOP_RELEASE_NOTES_3.0.1.md)
 
 Track deaths, exits, timers and music while playing Super Mario World ROM hacks on **MiSTer FPGA**, **FXPAK Pro / SD2SNES** or **RetroArch on Windows**. Keep your session on the dashboard and send live stats to your stream.
 
@@ -8,7 +8,13 @@ Track deaths, exits, timers and music while playing Super Mario World ROM hacks 
 
 *The screenshots show the Windows app with sample games, session stats and connection data.*
 
-## What’s new in v3.0.0
+## What’s new in v3.0.1
+
+- Windows shortcuts now display the purple star. The updater keeps custom icons and leaves removed shortcuts off your desktop.
+- The taskbar star shows a green check while the tracker is connected.
+- Setup instructions, platform choices and notices are easier to read in both light and dark mode.
+
+## Star Road features
 
 - **Make the dashboard yours.** Choose Customize to snap widgets to a finer grid, resize them from the corners and undo changes. Use Layouts to save, switch, export or import a setup.
 - **Start a game from the dashboard.** Add a widget for a favorite game mode. Keep Up next and Recently Played together with thumbnails, or remove either one.
@@ -16,7 +22,7 @@ Track deaths, exits, timers and music while playing Super Mario World ROM hacks 
 - **Browse by type.** Filter the Game Library by Standard, Kaizo, Puzzle, Tool-Assisted or Pit. Expand Hack Details for larger screenshots. The tracker caches them locally until the submission changes.
 - **Resume a session.** The tracker recognizes more games already running on all three platforms. On MiSTer, it detects the installed SNES core and checks pending saves before switching games.
 
-Use the **installer** for a new PC, the **updater** for an existing installation or the **standalone EXE** to run the app directly. [Choose a download](https://github.com/freddogg23/SMW-Stream-Tracker/releases/tag/v3.0.0). The Windows executables are unsigned.
+Use the **installer** for a new PC, the **updater** for an existing installation or the **standalone EXE** to run the app directly. [Choose a download](https://github.com/freddogg23/SMW-Stream-Tracker/releases/tag/v3.0.1). The Windows executables are unsigned.
 
 The app does **not** include, download, or upload a commercial Super Mario World base ROM. To build playable ROMs from moderated patches, you must provide your own legally obtained clean base ROM.
 

@@ -87,6 +87,19 @@ class LaunchTests(unittest.TestCase):
             self.assertEqual((base / "installer" / name).read_bytes(),
                              (base / "app_assets" / name).read_bytes())
 
+    def test_windows_sets_taskbar_icon_on_initial_connect_and_disconnect(self):
+        app = SimpleNamespace(root=Mock(), app_icon_idle_photo=object(),
+                              app_icon_tracking_photo=object(), tray_icon=None,
+                              app_icon_idle_image=None, app_icon_tracking_image=None)
+        app.root.winfo_children.return_value = []
+        with patch.object(tracker, "IS_WINDOWS", True):
+            for connected in (False, True, False):
+                photo = app.app_icon_tracking_photo if connected else app.app_icon_idle_photo
+                app.root.iconphoto.reset_mock()
+                tracker.TrackerApp._set_tracking_icon(app, connected)
+                app.root.iconphoto.assert_any_call(True, photo)
+                app.root.iconphoto.assert_any_call(False, photo)
+
     def test_loading_card_fits_languages_and_restores_window_attributes(self):
         try:
             root = tk.Tk()

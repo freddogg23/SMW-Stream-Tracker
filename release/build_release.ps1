@@ -1,5 +1,5 @@
 param(
-    [string]$Version = '3.0.0',
+    [string]$Version = '3.0.1',
     [string]$ReleaseBaseUrl = 'https://github.com/freddogg23/SMW-Stream-Tracker/releases/download/v',
     [string]$OutputManifestPath = '',
     [switch]$SkipAppBuild,

@@ -928,8 +928,8 @@ except ImportError:
 
 
 APP_NAME = "SMW Stream Tracker"
-APP_VERSION = "3.0.0"
-APP_BUILD_DATE = "2026-12-27"
+APP_VERSION = "3.0.1"
+APP_BUILD_DATE = "2026-12-28"
 
 GAME_MODE_STAGE_IMAGE_FILES = {
     "play_random_hack": "stage_scene_yoshis_island_2.png",
@@ -66134,6 +66134,10 @@ class TrackerApp:
                     True,
                     selected_photo,
                 )
+                if IS_WINDOWS:
+                    # The default updates Tk's window class. Windows also
+                    # asks the running taskbar window for its own icon.
+                    self.root.iconphoto(False, selected_photo)
             except tk.TclError:
                 pass
 

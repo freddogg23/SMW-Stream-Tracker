@@ -85,9 +85,9 @@ end;
 
 procedure RoadLabel(Control: TNewStaticText; Ink: TColor);
 begin
-  { Keep label backgrounds and text paired when Windows and the saved
-    tracker preference differ. }
-  Control.StyleElements := [seBorder];
+  { Keep the styled client painter. With seClient removed, Windows draws
+    black labels even when Font.Color is set for the dark background. }
+  Control.StyleElements := Control.StyleElements - [seFont];
   Control.ParentColor := True;
   Control.Font.Color := Ink;
 end;
@@ -257,6 +257,10 @@ begin
   RoadLabel(WizardForm.InfoBeforeClickLabel, StreamDeskText);
   RoadLabel(WizardForm.InfoAfterClickLabel, StreamDeskText);
   WizardForm.LicenseMemo.StyleElements := [seBorder];
+  { The localized third-party notices are plain text. RichEdit keeps
+    its original black text even when the wizard changes Font.Color. }
+  WizardForm.InfoBeforeMemo.UseRichEdit := False;
+  WizardForm.InfoBeforeMemo.ScrollBars := ssVertical;
   WizardForm.InfoBeforeMemo.StyleElements := [seBorder];
   WizardForm.InfoAfterMemo.StyleElements := [seBorder];
   WizardForm.ReadyMemo.StyleElements := [seBorder];
