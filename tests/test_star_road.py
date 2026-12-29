@@ -5,8 +5,9 @@ import gc
 from pathlib import Path
 from types import SimpleNamespace
 import tkinter as tk
+from tkinter import ttk
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from smw_game_music import details_url
 from smw_dashboard_modes import MODE_TITLES
@@ -44,7 +45,7 @@ class StarRoadTests(unittest.TestCase):
         )
         for name in ("_open_current_game_in_library", "add_current_hack_to_tracker",
                      "finish_game_timer", "open_game_library", "complete_in_spreadsheet",
-                     "_open_music_identifier_page", "_open_smwcentral_radio",
+                     "_open_music_identifier_page", "_open_music_search", "_open_smwcentral_radio",
                      "_open_smwcentral_music_player", "_open_dashboard_game_action"):
             setattr(app, name, Mock())
         for name in ("game", "author", "difficulty", "hack_type", "stream_dashboard_mode",
@@ -87,6 +88,144 @@ class StarRoadTests(unittest.TestCase):
         self.live.game.current.return_value = song
         self.live.line.set(song["title"] if song else "")
         self.flush()
+
+    def test_tcl_dropdown_keeps_focus_during_timer_updates_and_mouse_leave(self):
+        board, root = self.board, self.root
+        combo = ttk.Combobox(root, values=("Default", "Stream"), state="readonly")
+        combo.place(x=10, y=10)
+        combo.current(1)
+        # Use a Tcl-only child, as ttk does, without taking a global mouse grab.
+        path = str(combo) + ".popdown"
+        root.tk.call("listbox", path)
+        root.tk.call("place", path, "-width", 20, "-height", 20)
+        self.flush()
+        root.tk.call("focus", "-force", path)
+        self.flush()
+        self.assertEqual(str(root.tk.call("focus")), path)
+        board.event_generate("<Leave>")
+        for stamp in ("04:51", "04:52"):
+            self.app.game_timer_var.set(stamp)
+            self.flush()
+            self.assertIn(stamp, self.text())
+            self.assertEqual(str(root.tk.call("focus")), path)
+        self.assertFalse(board.find_withtag("keyboard_focus"))
+        self.assertEqual(combo.get(), "Stream")
+        board.focus_force()
+        self.flush()
+        board.event_generate("<Leave>")
+        self.app.game_timer_var.set("04:53")
+        self.flush()
+        self.assertTrue(board.find_withtag("keyboard_focus"))
+
+    def test_buttons_tint_only_the_visible_shape_and_restore_after_leaving(self):
+        board = self.board
+        for key in ("playlists", "search_music", "identify", "radio", "library"):
+            with self.subTest(key=key):
+                _, (left, top, right, bottom), _ = board.actions[key]
+                item, = board.find_withtag("button_"+key)
+                base = board.itemcget(item, "fill")
+                center = SimpleNamespace(x=(left+right)//2, y=(top+bottom)//2)
+                corner = SimpleNamespace(x=left, y=top)
+                board._hover(center)
+                self.assertEqual(board._hit(center), key)
+                self.assertNotEqual(board.itemcget(item, "fill"), base)
+                self.assertFalse(board.find_withtag("outline"))
+                self.assertFalse(board.find_withtag("keyboard_focus"))
+                board._hover(corner)
+                self.assertIsNone(board._hit(corner))
+                self.assertEqual(board.itemcget(item, "fill"), base)
+                board._hover(center)
+                board._leave(None)
+                self.assertEqual(board.itemcget(item, "fill"), base)
+
+    def test_hover_does_not_reconfigure_the_board_or_repaint_on_timer_updates(self):
+        self.board.pack_forget()
+        host = self.app.content_frame = tk.Frame(self.root)
+        host.pack(fill="both", expand=True)
+        board = StarRoad(host, self.app, self.board.base, Mock())
+        board.pack(fill="both", expand=True)
+        self.flush()
+        board.resize()
+        self.flush()
+        def point_to(key):
+            _, (x, y, r, b), _ = board.actions[key]
+            board.event_generate("<Motion>", x=round((x+r)/2), y=round((y+b)/2))
+
+        with (patch.object(board, "configure", wraps=board.configure) as configure,
+              patch.object(host, "configure", wraps=host.configure) as host_configure):
+            point_to("radio")
+            point_to("identify")
+            self.assertEqual(host.cget("cursor"), "hand2")
+            self.assertEqual(board._hover_key, "identify")
+            host_configure.assert_called_once_with(cursor="hand2")
+            with patch.object(board, "itemconfigure", wraps=board.itemconfigure) as change:
+                self.app.game_timer_var.set("01:23")
+                self.flush()
+                change.assert_not_called()
+            # The same key must tint its replacement after a real redraw.
+            old, color = board._tinted
+            board._cache.pop("musicBody")
+            board.refresh()
+            self.flush()
+            self.assertNotEqual(old, board._tinted[0])
+            self.assertNotEqual(board.itemcget(board._tinted[0], "fill"), color)
+            board.pack_forget()
+            self.flush()
+            self.assertEqual(host.cget("cursor"), "")
+            configure.assert_not_called()
+
+    def test_spinning_label_forwards_clicks_and_cancels_a_drag_off_the_record(self):
+        self.start_player("spc_player")
+        board = self.board
+        label = board._animation_labels["disc"]
+        x, y = label.winfo_width()//2, label.winfo_height()//2
+        label.event_generate("<Motion>", x=x, y=y)
+        self.assertEqual(board._hover_key, "music_details")
+        label.event_generate("<ButtonPress-1>", x=x, y=y)
+        label.event_generate("<B1-Motion>", x=-2000, y=y)
+        label.event_generate("<ButtonRelease-1>", x=-2000, y=y)
+        board.open_details.assert_not_called()
+        label.event_generate("<ButtonPress-1>", x=x, y=y)
+        label.event_generate("<ButtonRelease-1>", x=x, y=y)
+        board.open_details.assert_called_once_with()
+        self.flush()
+
+    def test_playlist_button_opens_directly_and_preserves_the_player(self):
+        for mode in (None, "radio", "spc_player"):
+            if mode:
+                send = self.start_player(mode)
+            self.click("playlists")
+            self.app._open_music_search.assert_called_with(inline=True, show_queue=True)
+            if mode:
+                send.assert_not_called()
+                self.app._stop_smwcentral_webview_process.assert_not_called()
+        self.assertEqual(self.app._open_music_search.call_count, 3)
+
+    def test_playlist_options_refresh_before_play_and_survive_repainting(self):
+        from tempfile import TemporaryDirectory
+        from smw_music_queue import MusicQueue
+        app, board = self.app, self.board
+        app._star_road = board
+        q = app._music_queue = MusicQueue(app, self.enterContext(TemporaryDirectory()))
+        self.assertNotIn("repeat_all", board.actions)
+        q.append([dict(title="Demo", submission_id=123), dict(title="Second", submission_id=456)])
+        self.flush()
+        for key in ("shuffle", "repeat_all"):
+            self.click(key)
+            self.assertTrue(getattr(q, key))
+            board._leave(None)
+            item, = board.find_withtag("button_"+key)
+            self.assertEqual(board.itemcget(item, "fill"), board.colors["green"])
+        app._open_smwcentral_music_player.assert_not_called()
+        self.track(dict(title="Another song", submission_id=789))
+        self.assertTrue(q.shuffle and q.repeat_all)
+        self.click("shuffle")
+        self.assertFalse(q.shuffle)
+        self.assertTrue(q.repeat_all)
+        q.clear()
+        self.flush()
+        self.assertNotIn("repeat_all", board.actions)
+        self.assertIn("playlists", board.actions)
 
     def test_play_requires_current_live_submission_even_if_title_is_unchanged(self):
         opened = self.app._open_smwcentral_music_player
@@ -133,6 +272,17 @@ class StarRoadTests(unittest.TestCase):
         self.board.player_updated()
         self.flush()
         return a._send_smwcentral_spc_command
+
+    def test_search_opens_from_idle_radio_and_song_without_interrupting_playback(self):
+        self.click("search_music")
+        for mode in ("radio", "spc_player"):
+            send = self.start_player(mode)
+            self.click("search_music")
+            send.assert_not_called()
+            self.app._stop_smwcentral_webview_process.assert_not_called()
+        self.assertEqual(self.app._open_music_search.call_count, 3)
+        self.app._open_music_search.assert_called_with(inline=True)
+        self.app._open_music_identifier_page.assert_not_called()
 
     def test_radio_commands_seek_volume_and_stop_use_one_player(self):
         self.click("radio")

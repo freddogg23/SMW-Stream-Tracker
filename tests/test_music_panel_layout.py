@@ -40,6 +40,50 @@ class MusicLayoutTests(TestCase):
         self.assertLessEqual(child.winfo_x() + child.winfo_width(), child.master.winfo_width(), str(child))
         self.assertGreaterEqual(child.winfo_height(), child.winfo_reqheight(), str(child))
 
+    def test_identifier_pulse_uses_elapsed_time_and_reuses_the_image(self):
+        app, root = self.app, self.root
+        canvas = tk.Canvas(root, width=164, height=164, bd=0, highlightthickness=0)
+        canvas.pack()
+        self.settle()
+        app.active_in_app_page = root
+        app.music_identifier_widgets = {"page": root, "listening_canvas": canvas}
+        app.music_identifier_status_var = mock.Mock()
+        app.music_identifier_state = "listening"
+        app._identifier_pulse_start = 10.
+        app._identifier_pulse_deadline = app._identifier_pulse_status = None
+
+        with mock.patch.object(root, "after") as after, mock.patch("time.monotonic") as clock:
+            def frame(elapsed):
+                clock.return_value = 10. + elapsed
+                app._animate_music_identifier()
+                return tracker.ImageTk.getimage(canvas._music_identifier_listening_photo).tobytes()
+
+            initial = frame(0)
+            photo = canvas._music_identifier_listening_photo
+            self.assertEqual(after.call_args.args[0], 8)
+            self.assertNotEqual(frame(1/120), initial)
+            app.music_identifier_status_var.set.assert_called_once_with("Listening.")
+            phase = frame(.375)
+            app.music_identifier_status_var.set.assert_called_with("Listening..")
+            # A delayed frame advances the animation by the time actually lost.
+            self.assertEqual(frame(.375 + 2.7), phase)
+            app.music_identifier_state = "identifying"
+            self.assertNotEqual(frame(.375 + 2.7), phase)
+            app.music_identifier_status_var.set.assert_called_with("Identifying...")
+            self.assertIs(canvas._music_identifier_listening_photo, photo)
+            self.assertEqual(len(canvas.find_all()), 1)
+
+            with mock.patch.object(app, "_draw_music_identifier_listening_art") as draw:
+                canvas.pack_forget()
+                app._animate_music_identifier()
+                self.assertEqual(after.call_args.args[0], 100)
+                after.reset_mock()
+                app.active_in_app_page = None
+                app._animate_music_identifier()
+                draw.assert_not_called()
+                after.assert_not_called()
+                self.assertIsNone(app.music_identifier_animation_after_id)
+
     def test_identifier_resizes_while_listening_with_a_long_song_name(self):
         app = self.app
         page = tracker.InAppPage(self.root, app, "settings", "Settings")

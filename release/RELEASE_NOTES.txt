@@ -1,5 +1,6 @@
-Release 3.0.1
+Release 3.1.0
 
-* Refresh the purple star on existing desktop and Start menu shortcuts while preserving custom icons.
-* Show a green check on the taskbar star when the tracker connects.
-* Improve text contrast in the Windows installer and updater, including platform choices and third-party notices.
+* Import playable .smc or .sfc files in Game Library under ROM Testing. Group tests by creator, track versions and export feedback.
+* Search for music on the dashboard, save playlists, shuffle tracks and repeat a playlist.
+* Display the current song in OBS with the automatically updated now_playing.txt file.
+* Open Game Library, My Tracker and Settings faster from the dashboard. Collapse Selected game and Hack Details independently.

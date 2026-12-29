@@ -12,6 +12,7 @@ from smw_dashboard_modes import MODE_TITLES
 from smw_dashboard_widgets import sram_badge
 from smw_star_layout import (CORNER_SIZE, PANEL_INSET, SPARE_ROWS, StarGrid, board_layout,
                              grid_layout, is_recent_slot, mode_columns, normalize_layout)
+from smw_star_theme import button_ink
 from smw_music_visuals import MusicVisuals
 
 
@@ -53,6 +54,7 @@ class StarRoad(tk.Canvas):
 
     _panel_inset = 0
     _visuals = None
+    _cursor_host = None
     colors = _DEFAULT
     light = False
 
@@ -63,12 +65,22 @@ class StarRoad(tk.Canvas):
         super().__init__(parent, height=1, width=1, bg=self.colors["window"], bd=0,
                          highlightthickness=0, takefocus=True)
         self.app, self.base, self.open_details = app, base, open_details
+        # The dashboard owns this frame while mapped. A cursor change on
+        # the canvas itself invalidates the entire board, even at 4K.
+        if parent is getattr(app, "content_frame", None):
+            self._cursor_host = parent
         self.tr = app._translate_ui_text
         self._size = self._job = self._message_job = self._pressed = None
         self._images, self._fonts, self._cache, self.actions = {}, {}, {}, {}
+        self._animation_labels = {}
         self.editor = None
         self._editing = False
         self._focus = None
+        self._pointer = None
+        self._keyboard = False
+        self._tinted = None
+        self._hover_key = None
+        self._hints = {}
         self._copied = None
         self._traces = []
         self._dragging = False
@@ -76,17 +88,19 @@ class StarRoad(tk.Canvas):
         self._seek_box = None
         self._scrub = self._seek_job = None
         self._player = None
+        self._test_selection = None
         self._visuals = MusicVisuals(self, artwork_dir)
-        self.bind("<Unmap>", lambda _: self._visuals.hide())
+        self.bind("<Unmap>", self._unmap)
         self.bind("<Map>", lambda _: self.refresh())
         self.bind("<Destroy>", self._dispose)
         self.bind("<Button-1>", self._press)
         self.bind("<ButtonRelease-1>", self._release)
         self.bind("<B1-Motion>", self._drag)
+        self.bind("<Enter>", self._hover)
         self.bind("<Motion>", self._hover)
         self.bind("<FocusIn>", self._focus_in)
-        self.bind("<FocusOut>", lambda _: self._highlight(None))
-        self.bind("<Leave>", lambda _: self._highlight(self._focus if self.focus_get() is self else None))
+        self.bind("<FocusOut>", self._focus_out)
+        self.bind("<Leave>", self._leave)
         for key in ("Return", "space"):
             self.bind("<" + key + ">", self._activate)
         for key in ("Tab", "Right", "Down", "Shift-Tab", "Left", "Up"):
@@ -100,6 +114,10 @@ class StarRoad(tk.Canvas):
                     *app.stream_dashboard_queue_title_vars, *app.stream_dashboard_queue_difficulty_vars,
                     *app.stream_dashboard_recent_title_vars, *app.stream_dashboard_recent_difficulty_vars):
             self._traces.append((var, var.trace_add("write", self.refresh)))
+
+    def _unmap(self, event):
+        self._visuals.hide()
+        self._focus_out(event)
 
     def _dispose(self, event):
         if event.widget is not self:
@@ -240,52 +258,161 @@ class StarRoad(tk.Canvas):
         self.create_text(x, y, text=text, fill=color, font=f, anchor="center" if center else "w",
                          tags=(tag or self.group,))
 
-    def _image(self, x, y, im):
+    def _image(self, x, y, im, *, animation=None):
         photo = ImageTk.PhotoImage(im, master=self)
         self._images.setdefault(self.group, []).append(photo)
-        self.create_image(x, y, image=photo, anchor="nw", tags=self.group)
+        if animation and not self.editor:
+            # Tk combines distant canvas changes into one large repaint.
+            # Keep the animations independent of each other and of button
+            # highlights. In edit mode the canvas handles the whole card.
+            label = self._animation_labels.get(animation)
+            if label is None:
+                label = self._animation_labels[animation] = tk.Label(
+                    self, bd=0, highlightthickness=0, padx=0, pady=0, takefocus=False)
+                if animation == "disc":
+                    for sequence, handler in (("<Enter>", self._hover), ("<Motion>", self._hover),
+                                              ("<Button-1>", self._press), ("<B1-Motion>", self._drag),
+                                              ("<ButtonRelease-1>", self._release)):
+                        label.bind(sequence, lambda event, fn=handler: self._disc_event(event, fn))
+                    label.bind("<Leave>", self._leave)
+            label.configure(image=photo)
+            self.create_window(x, y, window=label, anchor="nw", tags=self.group)
+        else:
+            self.create_image(x, y, image=photo, anchor="nw", tags=self.group)
         return photo
 
-    def _box(self, x, y, w, h, color, r=12):
+    def _disc_event(self, event, handler):
+        # The rotating label is inside the music details hit area. Keep
+        # press, drag and release in the same coordinates as the canvas.
+        event.x += event.widget.winfo_x()
+        event.y += event.widget.winfo_y()
+        return handler(event)
+
+    def _box(self, x, y, w, h, color, r=12, *, tag=None):
         radius = min(self.px(r), w/2, h/2)
-        self.create_polygon(
+        return self.create_polygon(
             x,y+radius, x,y, x+radius,y, x+w-radius,y, x+w,y, x+w,y+radius,
             x+w,y+h-radius, x+w,y+h, x+w-radius,y+h, x+radius,y+h, x,y+h, x,y+h-radius,
-            smooth=True, splinesteps=24, fill=color, tags=self.group)
+            smooth=True, splinesteps=24, fill=color, tags=tag or self.group)
 
-    def _action(self, key, x, y, w, h, command):
+    def _action(self, key, x, y, w, h, command, *, shape=None):
         self.actions[key] = (self.group, (x, y, x+w, y+h), command)
+        if shape is not None:
+            self.addtag_withtag("button_"+key, shape)
 
     def _button(self, key, x, y, w, title, command, bg=None, fg=None, *, height=36):
         h = self.px(height)
         bg = bg or self.colors["action"]
-        self._box(x, y, w, h, bg if command else self.colors["surface_alt"], 18)
+        shape = self._box(x, y, w, h, bg if command else self.colors["surface_alt"], 18)
         self._text(x+w/2, y+h/2, title, w-self.px(9), 15, fg if command else self.colors["muted"],
                    center=True, minimum=11)
         if command:
-            self._action(key, x, y, w, h, command)
+            self._action(key, x, y, w, h, command, shape=shape)
 
     def _hit(self, event):
-        return next((k for k, (_, (x,y,r,b), _) in self.actions.items()
-                     if x <= event.x <= r and y <= event.y <= b), None)
+        return self._at(event.x, event.y)
+
+    def _at(self, x, y):
+        for key, (_, (left, top, right, bottom), _) in self.actions.items():
+            if left <= x < right and top <= y < bottom:
+                # Use the actual rounded canvas path, including its cut-out corners.
+                shape = self.find_withtag("button_"+key)
+                if not shape or shape[0] in self.find_overlapping(x, y, x, y):
+                    return key
+        return None
 
     def _highlight(self, key):
-        self.delete("outline")
-        if not self.editor and key in self.actions:
-            x,y,r,b = self.actions[key][1]
-            self.create_rectangle(x-2,y-2,r+2,b+2, outline=self.colors["purple"], width=2, tags="outline")
+        # Timer and progress updates leave most actions intact. A rebuilt
+        # button gets a new action tuple even if it has the same key.
+        action = self.actions.get(key)
+        if (action is not None and action is getattr(self, "_hover_action", None)
+                and self._hover_keyboard == self._keyboard):
+            return
+        self._hover_action = action
+        self._hover_keyboard = self._keyboard
+        self._hover_key = key
+        self.delete("button_hint")
+        self.delete("keyboard_focus")
+        if getattr(self, "_tinted", None):
+            item, original = self._tinted
+            self.itemconfigure(item, fill=original)
+            self._tinted = None
+        if self.editor or key not in self.actions:
+            return
+        x, y, r, b = self.actions[key][1]
+        shape = self.find_withtag("button_"+key)
+        if shape:
+            item = shape[0]
+            original = self.itemcget(item, "fill")
+            target = self.colors["text_strong"]
+            rgb = zip(self.winfo_rgb(original), self.winfo_rgb(target))
+            tint = "#" + "".join(f"{round((a*.84+c*.16)/257):02x}" for a, c in rgb)
+            self._tinted = item, original
+            self.itemconfigure(item, fill=tint)
+        elif key not in ("volume", "seek"):
+            # Links and rows have no fill. Tint their label instead.
+            for item in self.find_overlapping(x, y, r, b):
+                if self.type(item) == "text" and self.actions[key][0] in self.gettags(item):
+                    original = self.itemcget(item, "fill")
+                    self._tinted = item, original
+                    accent = "purple" if original == self.colors["green"] else "green"
+                    self.itemconfigure(item, fill=self.colors[accent])
+                    break
+        if self._keyboard:
+            cx = (x+r)/2
+            length = min(self.px(12), (r-x)/4)
+            self.create_line(cx-length, b+1, cx+length, b+1, width=max(2, self.px(2)),
+                             capstyle="round", fill=self.colors["green"], tags="keyboard_focus")
+        hint = self._hints.get(key)
+        if hint:
+            p = self.px
+            width = self._font(13).measure(hint) + p(22)
+            left, _, span, _ = self.boxes["music"]
+            tx = max(left+p(5), min((x+r-width)/2, left+span-width-p(5)))
+            self._box(tx, b+p(4), width, p(26), self.colors["text_strong"], 9, tag="button_hint")
+            self._text(tx+width/2, b+p(17), hint, width-p(12), 13, self.colors["window"],
+                       center=True, tag="button_hint")
 
     def _hover(self, event):
-        key = self._hit(event)
-        self.configure(cursor="hand2" if key else "")
-        self._highlight(key)
+        self._pointer = event.x, event.y
+        self._update_hover(motion=True)
+
+    def _set_cursor(self, cursor):
+        # Inherit the cursor from the frame. Standalone previews have no
+        # dedicated host and must not change their whole window's cursor.
+        host = self._cursor_host or self
+        if host.cget("cursor") != cursor:
+            host.configure(cursor=cursor)
+
+    def _update_hover(self, *, motion=False):
+        key = self._at(*self._pointer) if self._pointer and not self.editor else None
+        if motion:
+            if not getattr(self, "_keyboard", False) and key == getattr(self, "_hover_key", None):
+                return
+            self._keyboard = False
+        if not key and not self._keyboard and self._hover_key is None:
+            return
+        self._set_cursor("hand2" if key else "")
+        self._highlight(self._focus if self._keyboard else key)
+
+    def _leave(self, _event):
+        self._pointer = None
+        self._update_hover()
 
     def _focus_in(self, _event):
         if self._focus not in self.actions:
             self._focus = next(iter(self.actions), None)
-        self._highlight(self._focus)
+        self._keyboard = self._pressed is None and self._pointer is None
+        self._update_hover()
+
+    def _focus_out(self, _event):
+        self._keyboard = False
+        self._pointer = None
+        self._set_cursor("")
+        self._highlight(None)
 
     def _press(self, event):
+        self._hover(event)
         self._pressed = self._hit(event)
         if self._pressed:
             self._focus = self._pressed
@@ -301,6 +428,8 @@ class StarRoad(tk.Canvas):
             x, _, w = self._seek_box
             self._scrub = min(1., max(0., (event.x-x)/w))
             self.refresh()
+        elif self._pressed:
+            self._hover(event)
 
     def _release(self, event):
         if self._pressed == "seek" and self._seek_box:
@@ -308,6 +437,7 @@ class StarRoad(tk.Canvas):
             self._seek(self._scrub)
         key, self._pressed = self._pressed, None
         self._dragging = False
+        self._hover(event)
         if key and key == self._hit(event) and key not in ("volume", "seek"):
             self.actions[key][2]()
 
@@ -320,6 +450,7 @@ class StarRoad(tk.Canvas):
         keys = list(self.actions)
         if self._focus not in keys:
             return
+        self._keyboard = True
         backwards = event.keysym in ("Left", "Up") or (event.keysym == "Tab" and event.state & 1)
         direction = -1 if backwards else 1
         if self._focus == "volume" and event.keysym in ("Left", "Right"):
@@ -386,19 +517,34 @@ class StarRoad(tk.Canvas):
         if not getattr(app, "smwcentral_spc_inline", False):
             return ()
         state = app.smwcentral_spc_native_state
+        queue = getattr(app, "_music_queue", None)
+        position = (queue.current, len(queue.tracks)) if queue and queue.active else None
         return (app.smwcentral_spc_overlay_mode, app.smwcentral_spc_overlay_target_url,
                 state.get("ready"), state.get("playing"), state.get("verification_required"),
                 state.get("title"), state.get("subtitle"), state.get("duration"),
-                state.get("can_skip"), state.get("looping"))
+                state.get("can_skip"), state.get("looping"), position)
+
+    def _playlist_state(self):
+        queue = getattr(self.app, "_music_queue", None)
+        if queue and queue.tracks:
+            return (len(queue.tracks), queue.shuffle, queue.repeat_all, queue.has_next)
+        return ()
 
     def player_updated(self):
         transport = self._transport()
-        state = (self.app.smwcentral_spc_command_path is not None, self._volume_value(),
+        state = (self.app.smwcentral_spc_command_path is not None, self._volume_value(), self._playlist_state(),
                  transport, self.app.smwcentral_spc_native_state.get("elapsed") if transport else None,
                  getattr(self.app, "smwcentral_spc_widget_status", None) and
                  self.app.smwcentral_spc_widget_status.get())
         if self._player != state:
             self._player = state
+            self.refresh()
+
+    def test_selection_changed(self):
+        """Invalidate the selected build on edits, never on timer/audio ticks."""
+        self._test_selection = None
+        self._cache.pop("testBuild", None)
+        if "rom_testing" in getattr(self, "boxes", {}):
             self.refresh()
 
     def _volume(self, value):
@@ -432,13 +578,17 @@ class StarRoad(tk.Canvas):
             self.delete("all")
             self._images.clear()
             self.actions.clear()
+            self._visuals.surface = None
             self.configure(bg=self.colors["window"])
             for key, box in self.boxes.items():
                 x, y, w, h = self.panel_box(box)
                 if key == "header":
                     self._image(x, y, art.banner(self.base, w, h, narrow=w < self.px(385), light=self.light))
                 else:
-                    self._image(x, y, _panel(w, h, self.px(18), key == "music", self.colors, self.light))
+                    surface = _panel(w, h, self.px(18), key == "music", self.colors, self.light)
+                    self._image(x, y, surface)
+                    if key == "music":
+                        self._visuals.surface = (x, y, surface)
                 if not self.editor:
                     self.draw_frame(box, "rest", self.group)
         if not self.boxes and self._changed("empty", bool(self.editor)):
@@ -456,6 +606,10 @@ class StarRoad(tk.Canvas):
             self._game_modes()
         if self.boxes.keys() & MODE_TITLES.keys() and self._changed("modeShortcuts", self._size, editing):
             self._mode_shortcuts()
+        if "rom_testing" in self.boxes and self._changed("testBuild", self.boxes["rom_testing"], editing):
+            if self._test_selection is None:
+                self._test_selection = app._selected_test_game() or {}
+            self._test_card(self._test_selection)
         song = (app.live_music.state or {}).get("song") or {}
         title, url = app.live_music.dashboard_song()
         active = app.smwcentral_spc_command_path is not None
@@ -471,7 +625,7 @@ class StarRoad(tk.Canvas):
                 self._visuals.clear_drawing()
         if "music" in self.boxes and self._changed(
                 "musicBody", title, url, dict(song), self._copied, active, transport, failed,
-                sleeve, self._visuals.cover_revision, editing):
+                sleeve, self._visuals.cover_revision, editing, self._playlist_state()):
             self._visuals.clear_drawing()
             self._cache.pop("playbackTime", None)
             self._seek_box = self._vol_box = self._scrub = None
@@ -531,8 +685,8 @@ class StarRoad(tk.Canvas):
                 self._sram(message, color)
         if self.editor:
             self.editor.draw_handles()
-        elif self.focus_get() is self:
-            self._highlight(self._focus)
+        else:
+            self._update_hover()
 
     def _header(self, title, author, kind, difficulty, mode, rules):
         x,y,w,h = self.boxes["header"]
@@ -587,11 +741,100 @@ class StarRoad(tk.Canvas):
         bottom = y+h-p(54-9*compact)
         return compact, x+pad, x+w-pad, heading, top, bottom
 
-    def _music_heading(self, left, right, heading, label, detail, *, playing=None):
+    def _music_icon(self, key, cx, cy, ink):
+        """Draw small controls at the current scale without relying on emoji fonts."""
+        p = self.px
+        stroke = max(1, p(2))
+
+        def line(*points):
+            coords = [origin+p(v) for origin, v in zip((cx, cy)*(len(points)//2), points)]
+            self.create_line(*coords, fill=ink, width=stroke, capstyle="round",
+                             joinstyle="round", tags=self.group)
+
+        def arrow(x, y, dx):
+            line(x-3*dx, y-3, x, y, x-3*dx, y+3)
+
+        if key == "search_music":
+            self.create_oval(cx-p(7), cy-p(7), cx+p(3), cy+p(3),
+                             outline=ink, width=stroke, tags=self.group)
+            line(2, 2, 7, 7)
+        elif key == "playlists":
+            line(-7, -5, 6, -5)
+            line(-7, 0, -1, 0)
+            line(-7, 5, -2, 5)
+            self.create_polygon(cx+p(2), cy-p(2), cx+p(2), cy+p(7), cx+p(9), cy+p(2),
+                                fill=ink, tags=self.group)
+        elif key == "shuffle":
+            line(-7, 5, -4, 5, 3, -5, 7, -5)
+            line(-7, -5, -4, -5, -2, -2)
+            line(1, 2, 3, 5, 7, 5)
+            arrow(7, -5, 1)
+            arrow(7, 5, 1)
+        elif key == "repeat_all":
+            line(-7, 1, -7, -3, -5, -5, 5, -5)
+            arrow(5, -5, 1)
+            line(7, -1, 7, 3, 5, 5, -5, 5)
+            arrow(-5, 5, -1)
+
+    def _music_buttons(self, left, right, heading, *, radio):
+        p, tr = self.px, self.tr
+        x, y, w, _ = self.boxes["music"]
+        right = min(right, x+w-self._panel_inset-p(24))
+        half = min(p(15), heading-y-p(5))
+        compact = right-left < p(300)
+        icon, gap = (p(29), p(4)) if compact else (p(34), p(6))
+        queue = getattr(self.app, "_music_queue", None)
+        controls = [
+            ("playlists", ("Playlists",), False, self._open_playlists),
+            ("search_music", ("Search Music", "Search"), False,
+             lambda: self.app._open_music_search(inline=True)),
+        ]
+        if queue and queue.tracks and not radio:
+            controls.extend((
+                ("shuffle", ("Shuffle",), queue.shuffle, queue.toggle_shuffle),
+                ("repeat_all", ("Repeat all",), queue.repeat_all, queue.toggle_repeat_all),
+            ))
+        # Keep the two entry points visible at every size. Give Playlists
+        # first choice of a full label, then Search, then the two switches.
+        reserve = min(p(130), max(p(76), round((right-left)*.3)))
+        budget = right-left-len(controls)*(icon+gap)-reserve
+        sizes = {}
+        for key, captions, on, command in controls:
+            text, width = "", icon
+            for caption in captions:
+                needed = self._font(13).measure(tr(caption))+p(38)
+                if needed-icon <= budget:
+                    text, width = tr(caption), needed
+                    budget -= width-icon
+                    break
+            sizes[key] = text, width
+        self._hints = {}
+        for key, captions, on, command in (controls[1], controls[0], *controls[2:]):
+            text, width = sizes[key]
+            start = right-width
+            bg = self.colors["green" if on else "action"]
+            ink = button_ink(bg) if on else self.colors["green"]
+            shape = self._box(start, heading-half, width, half*2, bg, 14)
+            self._music_icon(key, start+(p(16) if text else width//2), heading, ink)
+            if text:
+                self._text(start+p(28), heading, text, width-p(36), 13,
+                           ink if on else self.colors["text_strong"])
+            else:
+                self._hints[key] = tr(captions[0]+" on" if on else captions[0])
+            self._action(key, start, heading-half, width, half*2, command, shape=shape)
+            right = start-gap
+        return right
+
+    def _open_playlists(self):
+        self.app._open_music_search(inline=True, show_queue=True)
+
+    def _music_heading(self, left, right, heading, label, detail, *, playing=None, queue=None):
         p = self.px
         if self.editor:
             x, _, w, _ = self.boxes["music"]
-            right = min(right, x+w-p(56))  # leave the remove button clear
+            right = min(right, x+w-p(56))
+        else:
+            right = self._music_buttons(left, right, heading, radio=label == "SMW Central Radio")
         width = right-left
         if width < p(270):
             if label == "SMW Central Radio":
@@ -599,26 +842,57 @@ class StarRoad(tk.Canvas):
             if detail == "Identified from ROM":
                 detail = "ROM"
         caption = "♫ " + self.tr(label).upper()
+        small = self._font(11)
+        if queue:
+            count = len(queue.tracks)
+            number = f"{queue.current+1}/{count}" if queue.current is not None else f"({count})"
+            caption = f"♫ {self.tr('Queue').upper()} {number}"
+            if small.measure(caption) > width-p(84):
+                caption = f"♫ {number}" if small.measure("♫ "+number) < width-p(16) else number
+        elif label == "Game Music" and small.measure(caption) > width:
+            caption = self.tr("Music").upper()
         if detail:
             detail = self.tr(detail)
             color = self.colors["muted"]
             if playing is not None:
                 detail = "● " + detail
                 color = self.colors["green"] if playing else self.colors["purple"]
-            preferred = self._font(13).measure(detail)
-            space = min(preferred+p(3), round(width*.45))
-            self._text(right-space/2, heading, detail, space, 13, color, center=True, minimum=11)
-            width -= space+p(5)
-        self._text(left, heading, caption, width, 15, self.colors["text_strong"], minimum=11)
+            if not queue and label == "Game Music" and small.measure(caption+" "+detail)+p(8) > width:
+                caption = "♫ " + self.tr("Music").upper()
+                if small.measure(caption) > width:
+                    caption = self.tr("Music").upper()
+            available = width-small.measure(caption)-p(6)
+            if small.measure(detail) > available:
+                detail = "●" if playing is not None else ""
+            if detail and available >= small.measure(detail):
+                space = min(self._font(13).measure(detail)+p(3), available)
+                self._text(right-space/2, heading, detail, space, 13, color, center=True, minimum=11)
+                width -= space+p(5)
+        if queue and not self.editor:
+            self._action("music_queue", left, heading-p(11), width, p(22), self._open_playlists)
+        self._text(left, heading, caption, width, 15,
+                   self.colors["purple" if queue else "text_strong"], minimum=9 if queue else 11)
 
     def _album(self, x, y, size, *, center=False):
         visuals = self._visuals
         disc = art.PictureDisc(self.base, size, visuals.cover if visuals else None)
-        image = disc.frame(visuals.phase if visuals else 0)
-        photo = self._image(x-image.width//2 if center else x, y, image)
+        left = x-disc.size//2 if center else x
         if visuals:
+            # Keep the stationary vinyl on the canvas. Updating only its
+            # center leaves time for the wave, especially at high DPI.
+            self._image(left, y, disc.vinyl)
+            # Embedded windows sit above canvas items. Keep small labels
+            # on the canvas if their corners or an icon hint need layering.
+            top = y+disc.edge
+            under_hint = any(top < self.actions[key][1][3]+self.px(30)
+                             for key in self._hints if key in self.actions)
+            separate = not under_hint and disc.center.getchannel("A").getextrema() == (255, 255)
+            photo = self._image(left+disc.edge, top, disc.frame(visuals.phase, label_only=True),
+                                animation="disc" if separate else None)
             visuals.record = (disc, photo)
-        return image.width
+        else:
+            self._image(left, y, disc.frame(0))
+        return disc.size
 
     def _music_cover(self, left, right, top, controls, title_top, *, inline=False, button_height=36):
         """Return text and button origins, reserving room for the transport."""
@@ -687,7 +961,7 @@ class StarRoad(tk.Canvas):
         ceiling = controls+p(43)
         if self._visuals and bottom-ceiling >= p(24):
             center = (bottom-p(15)+ceiling)/2
-            self._visuals.wave(left, right, center, min(center-ceiling, p(28)))
+            self._visuals.wave(left, right, center, min(center-ceiling, p(36)))
         self._music_footer(left, right, bottom, active)
 
     def _play_match(self):
@@ -699,29 +973,36 @@ class StarRoad(tk.Canvas):
         send = app._send_smwcentral_spc_command
         state = app.smwcentral_spc_native_state
         radio = app.smwcentral_spc_overlay_mode == "radio"
+        queue = getattr(app, "_music_queue", None)
+        if radio or not queue or not queue.active:
+            queue = None
+        queued_next = queue and queue.has_next
         same = url and not radio and url == app.smwcentral_spc_overlay_target_url
         verify = state.get("verification_required")
         ready, playing = state.get("ready"), state.get("playing")
-        ended = ready and not playing and (state.get("progress") or 0) >= .999
+        ended = ready and not playing and state.get("ended", (state.get("progress") or 0) >= .999)
         status = ("Verification" if verify else "Loading…" if not ready else
                   "Playing" if playing else "Finished" if ended else "Paused")
         compact, left, right, heading, top, bottom = self._music_frame()
         # Reserve a full row for the seek handle and time labels. On short
         # cards reduce the button height so even the smallest has both rows.
         button_height = round(36-10*compact)
-        controls = bottom-p(114-42*compact)
+        extra = min(p(20), max(0, self.boxes["music"][3]-p(306))//4)
+        controls = bottom-p(114-42*compact)-extra
         divider = self._music_divider(bottom)
         bar_y = divider-p(14)
         self._music_heading(left, right, heading, "SMW Central Radio" if radio else "Game Music",
-                            status, playing=bool(playing))
+                            status, playing=bool(playing), queue=queue)
         artist = (top+controls)//2 + p(28-17*compact)
         room = min(p(64), artist-top-p(11))
         cy = max(top+room//2, artist-p(43))
         tx, buttons = self._music_cover(left, right, top, controls, cy-room//2,
                                         inline=True, button_height=button_height)
         bw = right-tx
-        name = state.get("title") or (title if same else "") or tr("SMW Central Radio" if radio else "SPC Player")
-        sub = state.get("subtitle") or (song.get("author") if same else "") or "SMW Central"
+        entry = queue.tracks[queue.current] if queue and queue.current is not None else {}
+        name = (state.get("title") or entry.get("title") or (title if same else "")
+                or tr("SMW Central Radio" if radio else "SPC Player"))
+        sub = state.get("subtitle") or entry.get("author") or (song.get("author") if same else "") or "SMW Central"
         if verify:
             name, sub = "SMW Central", tr("Verification required")
         self._paragraph(tx, cy, name, bw, room,
@@ -732,7 +1013,7 @@ class StarRoad(tk.Canvas):
         b = min(p(136), (right-buttons-2*gap)//3)
         stop = b
         third_width = b
-        if not radio and url and not same and b < p(88):
+        if not radio and not queued_next and url and not same and b < p(88):
             # Let the longer "Play current" label use spare space from Stop.
             stop = p(49)
             third_width += b-stop
@@ -743,7 +1024,10 @@ class StarRoad(tk.Canvas):
         self._button("stop", buttons+b+gap, controls, stop, tr("Stop"), app._stop_smwcentral_webview_process,
                      height=button_height)
         third = buttons+b+stop+2*gap
-        if radio:
+        if queued_next:
+            self._button("next", third, controls, b, tr("Next"), queue.next,
+                         height=button_height)
+        elif radio:
             self._button("next", third, controls, b, tr("Next"), (lambda: send("next")) if ready else None,
                          height=button_height)
         elif same:
@@ -762,7 +1046,7 @@ class StarRoad(tk.Canvas):
         if self._visuals and ready and not verify:
             wave_top = controls+p(button_height)
             wave_bottom = bar_y-p(12) if self._seek_box else divider
-            height = min(p(24), (wave_bottom-wave_top)/2-p(6-3*compact))
+            height = min(p(36), (wave_bottom-wave_top)/2-p(3))
             self._visuals.wave(left, right, (wave_top+wave_bottom)/2, max(1, height))
         self._music_footer(left, right, bottom, True, radio=radio)
 
@@ -815,6 +1099,75 @@ class StarRoad(tk.Canvas):
             sharing = min(p(150), reserved-gap)
             self._button("sharing", right-sharing, bottom, sharing,
                          tr("Twitch Sharing") if sharing >= p(112) else "Twitch", self.open_details)
+
+    def _test_card(self, game):
+        """ROM Testing shares the library selection and its normal action guards."""
+        x, y, w, h = self.boxes["rom_testing"]
+        p, tr, app, c = self.px, self.tr, self.app, self.colors
+        pad = max(self._corner_pad(), p(23 if w >= p(420) else 16))
+        left, right = x+pad, x+w-pad
+        span = right-left
+        heading = y+p(28)
+        end = right if not self.editor else x+w-p(58)
+        if not game:
+            self._text(left, heading, tr("ROM Testing"), end-left, 18)
+            width = min(p(230), span)
+            self._button("test_library", x+(w-width)//2, y+h//2-p(12), width,
+                         tr("Choose a test ROM"), app._open_rom_testing, c["green"], button_ink(c["green"]))
+            return
+
+        link = tr("Open")+"  →"
+        link_w = min(round((end-left)*.37), self._font(14).measure(link)+p(5))
+        self._text(left, heading, tr("ROM Testing"), end-left-link_w-p(6), 17, c["purple"])
+        self._text(end-link_w, heading, link, link_w, 14, c["purple"])
+        self._action("test_library", left, heading-p(14), end-left, p(28), app._open_rom_testing)
+
+        # Narrow and half-width cards keep the two actions below the details.
+        # Wider cards use a separate right column rather than stretching buttons.
+        wide = span >= p(520)
+        gap = p(9)
+        bh = 34 if h < p(215) else 39
+        by = y+h-p(bh)-pad
+        if wide:
+            play_w = issue_w = min(p(192), round(span*.30))
+            play_x = issue_x = right-play_w
+            play_y = y+(h+p(42)-2*p(bh)-gap)//2
+            issue_y = play_y+p(bh)+gap
+            width, bottom = play_x-left-p(18), y+h-pad
+        else:
+            play_w = round((span-gap)*.4)
+            issue_w = span-gap-play_w
+            play_x, issue_x = left, left+play_w+gap
+            play_y = issue_y = by
+            width, bottom = span, by-p(8)
+        top = heading+p(14)
+        available = bottom-top
+        tag_y = bottom-p(12)
+        creator_y = tag_y-min(p(32), available*.30)
+        title_h = creator_y-top-p(13)
+        title = game["title"]
+        if title_h >= p(54):
+            self._paragraph(left, top+title_h/2, title, width, min(title_h, p(78)),
+                            22, c["text_strong"], bold=True)
+        else:
+            self._text(left, top+title_h/2, title, width, 19)
+        creator = game.get("creator") or tr("Unassigned")
+        self._text(left, creator_y, creator, width, 15, c["muted"], bold=False)
+        status = game.get("status") or "Not Started"
+        tone = {"Testing": "green", "Awaiting Update": "yellow", "Completed": "purple"}.get(status, "muted")
+        label = tr(status)
+        badge_w = min(width, self._font(13).measure(label)+p(22))
+        self._box(left, tag_y-p(11), badge_w, p(22), c["surface_alt"])
+        self._text(left+badge_w/2, tag_y, label, badge_w-p(12), 13, c[tone], center=True)
+        build = str(game.get("sha256") or "")[:10]
+        build_label = tr("Build")+"  "+build
+        room = width-badge_w-p(12)
+        if build and room >= self._font(13, False).measure(build_label):
+            self._text(left+badge_w+p(12), tag_y, build_label, room, 13, c["muted"], bold=False)
+        self._button("test_play", play_x, play_y, play_w, tr("Play"), app._play_selected_test_game,
+                     c["green"], button_ink(c["green"]), height=bh)
+        self._button("test_issue", issue_x, issue_y, issue_w, tr("Report Issue"),
+                     lambda: app._report_test_issue(game), height=bh)
 
     def _mode_shortcuts(self):
         """A standalone launcher uses the same guarded action as the menu."""
@@ -884,7 +1237,7 @@ class StarRoad(tk.Canvas):
             left = x+pad+col*(card_w+gap)
             upper = top+row*(card_h+gap)
             middle = upper+card_h//2
-            self._box(left, upper, card_w, card_h, self.colors["surface_alt"], 13)
+            shape = self._box(left, upper, card_w, card_h, self.colors["surface_alt"], 13)
             inset = p(7 if compact or card_w < p(200) else 12)
             tx = left+inset
             size = min(p(54), card_h-p(10), card_w//4)
@@ -899,7 +1252,7 @@ class StarRoad(tk.Canvas):
                 self._text(end-p(13), middle, "›", p(14), 22, self.colors["green"])
                 end -= p(24)
             self._paragraph(tx, middle, self.tr(title), end-tx, card_h-p(6), 16, self.colors["text_strong"], bold=True)
-            self._action("mode_"+key, left, upper, card_w, card_h, command)
+            self._action("mode_"+key, left, upper, card_w, card_h, command, shape=shape)
 
     def _stats(self):
         x, y, w, h = self.boxes["stats"]

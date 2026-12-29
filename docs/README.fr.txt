@@ -1,5 +1,5 @@
 SMW STREAM TRACKER - GUIDE COMPLET DE CONFIGURATION
-Version 2.0.0
+Version 3.1.0 (Windows)
 
 LANGUES
 English : README.en.txt
@@ -9,21 +9,18 @@ Français : README.fr.txt
 Deutsch : README.de.txt
 Português (Brasil) : README.pt-BR.txt
 
-PRISE EN CHARGE DE MACOS
+NOUVEAUTÉS DE LA VERSION 3.1.0
 
-SMW Stream Tracker utilise désormais les chemins natifs de Mac et propose des
-compilations pour Apple Silicon (arm64) et Intel (x86_64). Téléchargez le DMG
-correspondant et faites glisser l’application dans Applications. Les données du
-tracker sont conservées dans :
-~/Library/Application Support/SMWStreamTracker
-
-La configuration de la connexion et de l’émulateur télécharge les versions Mac
-officielles de SNI, QUsb2Snes et RetroArch, avec le bon cœur bsnes-mercury.
-LiveSplit classique est réservé à Windows ; l’application Mac fournit donc des
-fenêtres synchronisées pour les chronomètres de partie et de niveau, ainsi que
-game_timer.txt et level_timer.txt pour OBS. Le catalogue, les correctifs, les
-alias emoji FXPAK, la base de données, les classeurs et les textes OBS gardent
-le même fonctionnement sous Windows et Mac.
+* Dans la bibliothèque, ouvrez Test de ROM et importez un fichier .smc ou
+  .sfc jouable. Regroupez les tests par créateur. Pendant un test, appuyez
+  sur Ctrl+Shift+F9 pour signaler un problème.
+* Recherchez des morceaux depuis le tableau de bord, enregistrez des
+  playlists et activez la lecture aléatoire ou en boucle. La lecture
+  nécessite une connexion Internet.
+* Dans Paramètres, ouvrez OBS et copiez le chemin de now_playing.txt.
+  Utilisez ce fichier comme source de texte dans OBS pour afficher le titre.
+* Au démarrage du tableau de bord, l’application prépare la bibliothèque,
+  Mon Tracker et les paramètres pour accélérer leur première ouverture.
 
 NOUVEAUTÉS DE LA VERSION 2.0.0
 
@@ -356,7 +353,7 @@ UTILISER LES FICHIERS DES MINUTEURS DANS OBS OU STREAMLABS
 5. Activez Lire depuis un fichier et choisissez game_timer.txt.
 6. Ajoutez une autre source Texte et choisissez level_timer.txt.
 7. Réglez police, couleur, contour, alignement et taille.
-8. Répétez si besoin avec hack_name.txt, author.txt, exits.txt, level_deaths.txt ou total_deaths.txt.
+8. Répétez si besoin avec hack_name.txt, author.txt, exits.txt, now_playing.txt, level_deaths.txt ou total_deaths.txt.
 
 Morts du niveau conserve les tentatives et se réinitialise au début d'un autre
 niveau. Total des morts est enregistré séparément pour chaque ROM et sauvegarde

@@ -1,9 +1,11 @@
 import ast
 import importlib.util
+import inspect
 from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -77,20 +79,64 @@ class UnmoderatedDownloaderFlowTests(unittest.TestCase):
         )
         self.assertIn("force_library_scan=True", source)
 
-    def test_downloader_add_keeps_full_list_and_selects_saved_hack(self):
-        source = self.method_source("_edit_custom_hack")
-        for expected in (
-            "return_to_downloader",
-            "self.open_hack_downloader()",
-            "self._reset_downloader_filters()",
-            "saved_catalog_key = self.stats_db.save_custom(",
-            'game.get("catalog_key", "")',
-            "downloader_tree.selection_set(saved_iid)",
-            "force_library_scan=True",
-        ):
-            with self.subTest(expected=expected):
-                self.assertIn(expected, source)
-        self.assertNotIn("search_var.set(title)", source)
+    def test_downloader_buttons_match_the_editor_signature(self):
+        signature = inspect.signature(self.tracker.TrackerApp._edit_custom_hack)
+        calls = [
+            node for node in ast.walk(self.methods["open_hack_downloader"])
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "_edit_custom_hack"
+        ]
+        self.assertTrue(calls)
+        for call in calls:
+            with self.subTest(line=call.lineno):
+                options = {kw.arg: ast.literal_eval(kw.value) for kw in call.keywords}
+                bound = signature.bind(None, **options)
+                self.assertTrue(bound.arguments["new_record"])
+                self.assertTrue(bound.arguments["return_to_downloader"])
+        self.assertFalse(signature.parameters["return_to_downloader"].default)
+
+    def test_downloader_checks_only_the_saved_hack_after_async_preview(self):
+        app = self.tracker.TrackerApp.__new__(self.tracker.TrackerApp)
+        app.platform_var = mock.Mock()
+        app.platform_var.get.return_value = "RetroArch"
+        app._translate_ui_text = str
+        app._start_downloader_preview_build = mock.Mock()
+        app._start_filtered_hack_download = mock.Mock()
+        app._schedule_treeview_cell_grid = mock.Mock()
+        app._schedule_downloader_difficulty_overlays = mock.Mock()
+        app._queue_downloader_overlay_retry = mock.Mock()
+        app._update_downloader_select_heading = mock.Mock()
+        tree = mock.Mock(_smw_sort_column="", _smw_sort_descending=False)
+        tree.get_children.return_value = ()
+        widgets = app.downloader_widgets = dict(
+            tree=tree, selected_row_keys=set(), selection_initialized=False,
+            added_custom_key="key-101",
+        )
+        for name in ("minimum_rating maximum_rating library_folder type difficulty search "
+                     "letter_filter released sa1 hall_of_fame waiting retroachievements "
+                     "only_missing count selection_count base_rom base_rom_status status").split():
+            var = widgets[name + "_var"] = mock.Mock()
+            var.get.return_value = ""
+        # The last two titles are identical and both are past the first 96 rows.
+        games = app.hack_catalog = [
+            dict(title=f"Hack {min(i, 100):03}", catalog_key=f"key-{i}",
+                 _downloader_row_key=f"row-{i}", download_url="https://example.invalid/test.zip")
+            for i in range(102)
+        ]
+        app._refresh_downloader_preview()
+        self.assertFalse(widgets["selected_row_keys"])
+        signature = app._start_downloader_preview_build.call_args.kwargs["signature"]
+        widgets["prepared_preview_cache"] = dict(signature=signature, filtered=games, missing=games)
+        app._refresh_downloader_preview()
+        self.assertEqual(len(app.downloader_preview_games), len(games))
+        self.assertEqual(len(widgets["games_by_iid"]), 96)
+        self.assertEqual(widgets["selected_row_keys"], {"row-101"})
+        tree.selection_set.assert_called_once_with(widgets["row_iids"]["row-101"])
+        app._start_selected_downloader_hacks()
+        app._start_filtered_hack_download.assert_called_once_with(games_override=[games[-1]])
+        app._toggle_downloader_selection_iid(widgets["row_iids"]["row-101"])
+        app._refresh_downloader_preview()
+        self.assertFalse(widgets["selected_row_keys"])
 
     def test_unmoderated_form_uses_correct_hack_type_label(self):
         source = self.method_source("_edit_custom_hack")
@@ -111,10 +157,7 @@ class UnmoderatedDownloaderFlowTests(unittest.TestCase):
                 "A direct download URL is required when adding a hack from "
                 "Download & Patch Missing Hacks."
             ),
-            (
-                'Added "{title}" to Download & Patch Missing Hacks. It is '
-                "selected and ready for Download & Patch All Matching Hacks."
-            ),
+            'Added "{title}" and selected it for download.',
             "Download and patch {count} matching hack(s)?",
             "Hack Type:",
         )

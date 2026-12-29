@@ -1,5 +1,6 @@
 """Exercise the interactive startup flow without accessing tracker data or hardware."""
 import tempfile
+import sys
 import tkinter as tk
 import unittest
 from pathlib import Path
@@ -13,6 +14,39 @@ import SMWStreamTracker_MARIO_UI_STATS_CHARTS_MARIO_TIGHTER as tracker
 
 
 class LaunchTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "win32", "Windows window styles")
+    def test_opaque_tracker_drops_only_the_launch_cards_temporary_transparency(self):
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(str(exc))
+        self.addCleanup(root.destroy)
+        root.overrideredirect(True)
+        root.geometry("320x200+18000+18000")
+        root.update_idletasks()
+        self.assertFalse(launch._layered_window(root))
+        with patch.object(tk.Toplevel, "geometry", lambda w, size: w.wm_geometry("+18000+18000")):
+            card = launch.LaunchCard(root, tracker.bundled_resource_path("app_assets"),
+                                     tracker.APP_VERSION, tracker.STREAM_DESK_DARK)
+        try:
+            self.assertTrue(launch._layered_window(root))
+            card.draw(3, "Game Library")
+            self.assertEqual(card.canvas.itemcget(card.caption, "text"), "Game Library…")
+        finally:
+            card.close()
+        self.assertEqual(root.attributes("-alpha"), 1.)
+        self.assertFalse(launch._layered_window(root))
+
+    def test_310_notes_are_localized_and_keep_the_301_notes_separate(self):
+        for language in ("en", "es", "fr", "de", "pt-BR"):
+            with self.subTest(language=language):
+                current = launch.release_notes("3.1.0", language)
+                previous = launch.release_notes("3.0.1", language)
+                self.assertEqual(len(current), 4)
+                self.assertEqual(current[0], previous[0])
+                self.assertIn("now_playing.txt", current[2])
+                self.assertNotIn("now_playing.txt", " ".join(previous))
+
     def test_release_notes_skip_new_installs_and_silent_startup_checks(self):
         with tempfile.TemporaryDirectory() as folder:
             app = SimpleNamespace(root=Mock(), config={}, startup_check=True)
@@ -31,13 +65,18 @@ class LaunchTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             app = Mock(startup_check=False, config={"first_launch_welcome_completed": True})
             app.root.winfo_viewable.return_value = True
-            app.root.grab_current.return_value = None
+            app.root.tk.call.return_value = ""
             app.pending_crash_recovery = {"game": "test"}
             app._active_language_code.return_value = "es"
             launch.schedule_notes(app, tracker.APP_VERSION, folder)
             app.root.after.call_args.args[1]()
             app._show_stream_desk_message_dialog.assert_not_called()
             app.pending_crash_recovery = {}
+            app.root.tk.call.return_value = ".selector.popdown"
+            app.root.after.call_args.args[1]()
+            app.root.tk.call.assert_called_with("grab", "current", app.root)
+            app._show_stream_desk_message_dialog.assert_not_called()
+            app.root.tk.call.return_value = ""
             app.root.after.call_args.args[1]()
             app._show_stream_desk_message_dialog.assert_called_once()
             self.assertIn("Novedades", app._show_stream_desk_message_dialog.call_args.args[0])

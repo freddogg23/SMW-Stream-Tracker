@@ -23,6 +23,7 @@ MAX_ROW = MAX_TOP // GRID_STEP
 SPARE_ROWS = 3 * ROW_HEIGHT // GRID_STEP
 HEIGHT_LIMITS = {"header": (116, 360), "music": (190, 720), "stats": (224, 820),
                  "save": (72, 350), "queue": (116, 440), "recent": (116, 440), "modes": (138, 720),
+                 "rom_testing": (180, 384),
                  **dict.fromkeys(MODE_TITLES, (60, 220))}
 
 
@@ -315,7 +316,7 @@ def board_layout(width, height, scale, mister, swap=False, layout=None):
     save = max(round(112*s), round(available*.224))
     stats = available - (save + gap if mister else 0)
     sizes = {"header": hero, "music": music, "queue": available - gap - music,
-             "recent": available - gap - music,
+             "recent": available - gap - music, "rom_testing": round(204*s),
              "stats": stats if wide else round(371*s), "save": save if wide else round(130*s),
              **dict.fromkeys(MODE_TITLES, round(104*s))}
     for key, value in data["heights"].items():

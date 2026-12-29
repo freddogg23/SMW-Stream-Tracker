@@ -526,8 +526,9 @@ class MusicIdentifierTests(unittest.TestCase):
         application_sources.assert_called_once_with()
 
     def test_application_audio_sources_list_the_browser_the_user_can_select(self):
+        # Keep any real OBS or capture utility windows out of this browser fixture.
         sources = self.tracker.enumerate_windows_music_application_sources(
-            FakeProcessAudioCapture
+            FakeProcessAudioCapture, running_processes=(), process_snapshot={}
         )
 
         self.assertEqual(len(sources), 2)

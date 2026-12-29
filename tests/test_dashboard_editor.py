@@ -79,6 +79,7 @@ class EditorTests(unittest.TestCase):
 
     def _editor(self):
         canvas = Mock()
+        canvas.canvasy.return_value = 0
         canvas.yview.return_value = (0, 1)
         canvas.winfo_height.return_value = 720
         card = Mock()
@@ -119,7 +120,8 @@ class EditorTests(unittest.TestCase):
         for x in range(210, 400):
             editor._motion(self.event(x, 240))
         editor.root.after.assert_called_once()
-        editor._preview()
+        self.assertEqual(editor.root.after.call_args.args[0], 8)
+        editor.root.after.call_args.args[1]()
         self.assertEqual(editor.target, Cell(4, 3, 6, 3))
         editor._refresh.assert_not_called()
         self.assertEqual(editor.values(), before)
@@ -143,6 +145,24 @@ class EditorTests(unittest.TestCase):
         self.assertNotIn("x", saved.item("timeline"))
         self.assertIsNone(editor.press)
         self.assertIsNone(editor.drag_key)
+
+    def test_edge_scroll_tracks_elapsed_time_and_final_drop_before_idle_layout(self):
+        editor = self._editor()
+        editor._scroll_direction = lambda: 1
+        editor.canvas.yview_scroll.side_effect = lambda n, mode: setattr(
+            editor.canvas.canvasy, "return_value", editor.canvas.canvasy.return_value+n)
+        editor._press(self.event(200, 200), "timeline")
+        editor._motion(self.event(240, 200))
+        with patch("smw_dashboard_editor.time") as clock:
+            for frame in range(12):
+                clock.monotonic.return_value = 12 + frame/120
+                editor._motion_frame()
+        self.assertEqual(editor.canvas.canvasy.return_value, 58)
+        self.assertIsNotNone(editor.motion_job)
+        editor._release(self.event(240, 200))
+        self.assertEqual(editor.slots["timeline"].row, 3)
+        self.assertIsNone(editor.motion_job)
+        editor.root.after_cancel.assert_called_once()
 
     def test_small_click_leaves_position_unchanged(self):
         editor = self._editor()

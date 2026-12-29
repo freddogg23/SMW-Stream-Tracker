@@ -1,14 +1,15 @@
 {
   "schema": 1,
-  "version": "3.0.1",
-  "release_date": "2026-12-28",
+  "version": "3.1.0",
+  "release_date": "2026-12-29",
   "notes": [
-    "Refresh the purple star on existing desktop and Start menu shortcuts while preserving custom icons.",
-    "Show a green check on the taskbar star when the tracker connects.",
-    "Improve text contrast in the Windows installer and updater, including platform choices and third-party notices."
+    "Import playable .smc or .sfc files in Game Library under ROM Testing. Group tests by creator, track versions and export feedback.",
+    "Search for music on the dashboard, save playlists, shuffle tracks and repeat a playlist.",
+    "Display the current song in OBS with the automatically updated now_playing.txt file.",
+    "Open Game Library, My Tracker and Settings faster from the dashboard. Collapse Selected game and Hack Details independently."
   ],
-  "updater_url": "https://github.com/freddogg23/SMW-Stream-Tracker/releases/download/v3.0.1/SMWStreamTracker_Update_3.0.1.exe",
+  "updater_url": "https://github.com/freddogg23/SMW-Stream-Tracker/releases/download/v3.1.0/SMWStreamTracker_Update_3.1.0.exe",
   "verification": "sha256",
-  "sha256": "3933c9be4ae70210ea7630df5f6950bf7598774e9d8b4b51ce9cd9af44ed2957",
-  "size": 140053392
+  "sha256": "03f181f8847fc97174f4d5d317930c1bf4165cbfee37c8328c6363ec1e2d2887",
+  "size": 140245555
 }

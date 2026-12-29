@@ -2,6 +2,7 @@
 
 from functools import lru_cache
 from pathlib import Path
+import threading
 import tkinter as tk
 from tkinter import font as tkfont
 from smw_star_theme import button_ink
@@ -67,8 +68,17 @@ def _menu_master(base, scene):
         return image.convert("RGBA")
 
 
-@lru_cache(maxsize=3)
-def _menu_scene(base, scene, width, height, sky):
+def _on_window(art, background):
+    # Windows otherwise has to alpha-blend the full banner during *every*
+    # expose. Blend the rounded corners once against the actual canvas color.
+    if background is None:
+        return art
+    opaque = Image.new("RGB", art.size, background)
+    opaque.paste(art, mask=art.getchannel("A"))
+    return opaque
+
+
+def _render_menu_scene(base, scene, width, height, sky, background=None):
     """Render once at the final pixel size. Captions remain native Tk text."""
     from smw_star_road_art import _corners
     source = _menu_master(base, scene)
@@ -85,8 +95,76 @@ def _menu_scene(base, scene, width, height, sky):
         backdrop = Image.new("RGBA", (width, height), sky)
         backdrop.alpha_composite(art, (width - span, 0))
         _corners(backdrop, height * .09)
-        return backdrop
-    return art
+        art = backdrop
+    return _on_window(art, background)
+
+
+# One display-sized image per root page, with a 64 MiB upper bound for the
+# RGBA pixels. Larger windows still render from the full-resolution master.
+_MAX_BANNER_PIXELS = (64 * 1024 * 1024) // (4 * len(MENU_SCENES))
+_menu_scene = lru_cache(maxsize=len(MENU_SCENES))(_render_menu_scene)
+
+
+def _scene_height(width, limit):
+    return max(1, min(limit, round(width * 168 / 1350)))
+
+
+class _BannerPreparation:
+    """A single Pillow worker for the latest display size and theme."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.pending = []
+        self.current = None
+        self.worker = None
+
+    def start(self, base, width, height, sky, background):
+        with self.lock:
+            self.pending = [(base, scene, width, height, sky, background)
+                            for scene, _ in MENU_SCENES.values()]
+            if self.worker is None or not self.worker.is_alive():
+                self.worker = threading.Thread(target=self._prepare, name="Menu artwork", daemon=True)
+                self.worker.start()
+
+    def preparing(self, key):
+        with self.lock:
+            # Never keep an open page polling if the background thread exited.
+            if self.worker is None or not self.worker.is_alive():
+                return False
+            if key == self.current:
+                return True
+            if key in self.pending:
+                # A click takes priority over the remaining background work.
+                self.pending.remove(key)
+                self.pending.insert(0, key)
+                return True
+            return False
+
+    def _prepare(self):
+        while True:
+            with self.lock:
+                if not self.pending:
+                    self.current = self.worker = None
+                    return
+                self.current = self.pending.pop(0)
+            try:
+                _menu_scene(*self.current)
+            except (ImportError, OSError, ValueError):
+                # The regular menu can still display its caption without art.
+                pass
+
+
+_banners = _BannerPreparation()
+
+
+def prewarm_menu_banners(base, page_width, px, colors):
+    """Prepare likely illustrations after startup. All Tk calls stay on the caller."""
+    if ImageTk is None or page_width < 2:
+        return
+    width = max(page_width, px(830)) - 2 * max(20, px(20))
+    height = _scene_height(width, max(190, px(190)))
+    if width * height <= _MAX_BANNER_PIXELS:
+        _banners.start(base, width, height, MenuBanner._sky_color(colors), colors["window"])
 
 
 class MenuBanner(tk.Canvas):
@@ -109,6 +187,7 @@ class MenuBanner(tk.Canvas):
         self._actions.bind("<Configure>", self._queue_layout)
         self._limit = None
         self._pending = None
+        self._art_pending = None
         self._art_size = None
         self._photo = None
         self._traces = [(v, v.trace_add("write", self._queue_layout))
@@ -169,6 +248,8 @@ class MenuBanner(tk.Canvas):
     def _clear(self, _event):
         if self._pending:
             self.after_cancel(self._pending)
+        if self._art_pending:
+            self.after_cancel(self._art_pending)
         for variable, token in self._traces:
             variable.trace_remove("write", token)
         self._traces.clear()
@@ -179,17 +260,44 @@ class MenuBanner(tk.Canvas):
             self._pending = self.after_idle(self._layout)
 
     def _background(self, width, height):
-        if self._art_size == (width, height, self._sky):
+        background = self.cget("bg")
+        if self._art_size == (width, height, self._sky, background):
             return
-        self._art_size = width, height, self._sky
+        if self._art_pending:
+            self.after_cancel(self._art_pending)
+            self._art_pending = None
+        self._art_size = width, height, self._sky, background
         self.delete("scene")
+        key = self._base, self._scene, *self._art_size
+        if ImageTk and _banners.preparing(key):
+            # Let the text and controls appear immediately during a very early
+            # click. A pending resize, section change or close cancels the retry.
+            self.create_rectangle(0, 0, width, height, fill=self._sky, outline="", tags="scene")
+            self._art_pending = self.after(16, self._finish_background, key)
+            return
+        self._show_background(key)
+
+    def _finish_background(self, key):
+        self._art_pending = None
+        if self._art_size != key[2:] or self._scene != key[1]:
+            return
+        if _banners.preparing(key):
+            self._art_pending = self.after(16, self._finish_background, key)
+            return
+        self.delete("scene")
+        self._show_background(key)
+        self.tag_lower("scene")
+
+    def _show_background(self, key):
+        width, height = key[2:4]
         if ImageTk:
             try:
-                art = _menu_scene(self._base, self._scene, width, height, self._sky)
+                render = _menu_scene if width * height <= _MAX_BANNER_PIXELS else _render_menu_scene
+                art = render(*key)
                 self._photo = ImageTk.PhotoImage(art, master=self)
                 self.create_image(0, 0, image=self._photo, anchor="nw", tags="scene")
                 return
-            except OSError:
+            except (ImportError, OSError, ValueError):
                 pass
         self.create_rectangle(0, 0, width, height, fill=self._sky, outline="", tags="scene")
 
@@ -205,7 +313,7 @@ class MenuBanner(tk.Canvas):
         px, w = self._px, self.winfo_width()
         if w < 2:
             return
-        h = max(1, min(self._limit or px(190), round(w * 168 / 1350)))
+        h = _scene_height(w, self._limit or px(190))
         span = min(w, round(1350 * h / 168))
         x = round(.16 * h)
         self.delete("copy")
@@ -374,7 +482,7 @@ def heading(app, parent, colors, *, kicker, title, subtitle="", sidebar=False):
 
 
 @lru_cache(maxsize=3)
-def masthead(base, width, height, *, light=False):
+def masthead(base, width, height, *, light=False, background=None):
     """Match the dashboard skyline and add the tracker's existing wordmark."""
     from smw_star_road_art import banner, _asset, _corners
 
@@ -404,4 +512,4 @@ def masthead(base, width, height, *, light=False):
     _corners(sky, h * .14)
     image = Image.new("RGBA", (width, height))
     image.alpha_composite(sky, ((width-w)//2, (height-h)//2))
-    return image
+    return _on_window(image, background)

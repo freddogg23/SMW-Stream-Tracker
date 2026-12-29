@@ -280,14 +280,18 @@ class PictureDisc:
             cover = _asset(base, "app_assets", "music_sleeve")
         self.label = ImageOps.fit(cover.convert("RGB"), self.mask.size, method=_FILTER)
         self.edge = (self.size - self.label.width)//2
+        end = self.size-self.edge
+        self.center = self.vinyl.crop((self.edge, self.edge, end, end))
 
-    def frame(self, angle):
+    def frame(self, angle, *, label_only=False):
         # Always rotate the pristine label, never the previous frame. Clip
         # afterward so the circular edge stays perfectly still and antialiased.
-        label = self.label.rotate(-angle, resample=Image.Resampling.BICUBIC)
-        result = self.vinyl.copy()
-        result.paste(label, (self.edge, self.edge), self.mask)
-        inset = (self.size-self.pin.width)//2
+        resampling = Image.Resampling.BILINEAR if self.label.width >= 160 else Image.Resampling.BICUBIC
+        label = self.label.rotate(-angle, resample=resampling)
+        result = (self.center if label_only else self.vinyl).copy()
+        edge = 0 if label_only else self.edge
+        result.paste(label, (edge, edge), self.mask)
+        inset = (result.width-self.pin.width)//2
         result.alpha_composite(self.pin, (inset, inset))
         return result
 

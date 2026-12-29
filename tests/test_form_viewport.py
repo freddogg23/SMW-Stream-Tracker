@@ -4,6 +4,7 @@ import tkinter as tk
 from tkinter import ttk
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import SMWStreamTracker_MARIO_UI_STATS_CHARTS_MARIO_TIGHTER as tracker
 
@@ -69,6 +70,15 @@ class FormViewportTests(unittest.TestCase):
         self.assertFalse(view.horizontal.winfo_ismapped())
         self.assertFalse(view.bar.winfo_ismapped())
         self.assertEqual(entry.get(), "SNES Scene")
+
+    def test_wheel_over_native_dropdown_does_not_scroll_the_form(self):
+        view, _ = self.viewport(min_height=600)
+        self.root.update_idletasks()
+        self.assertTrue(view.bar.winfo_ismapped())
+        before = view.canvas.yview()
+        with patch.object(view, "winfo_containing", side_effect=KeyError("popdown")):
+            self.assertIsNone(view._wheel(SimpleNamespace(x_root=5, y_root=10, delta=-120)))
+        self.assertEqual(view.canvas.yview(), before)
 
     def test_long_explanation_rewraps_and_still_reaches_final_action(self):
         view, form = self.viewport()

@@ -8,11 +8,22 @@ from unittest.mock import Mock, patch
 
 from PIL import Image, ImageChops
 
-from smw_music_visuals import COVER_RETRY_SECONDS, CoverRequests, Envelope, MusicVisuals, playing_game
+from smw_music_visuals import (LEVEL_SECONDS, FRAME_SECONDS, COVER_RETRY_SECONDS,
+                               CoverRequests, Envelope, MusicVisuals, playing_game)
 from smw_star_road_art import PictureDisc
 
 
 class CoverTests(unittest.TestCase):
+    def test_redrawing_just_the_label_keeps_the_full_record_identical(self):
+        for size in (35, 120, 327):
+            disc = PictureDisc(None, size, Image.new("RGB", (70, 90), "gold"))
+            for angle in (0., 84.7, 197.2):
+                composite = disc.vinyl.copy()
+                label = disc.frame(angle, label_only=True)
+                self.assertLess(label.width, size)
+                composite.paste(label, (disc.edge, disc.edge))
+                self.assertEqual(composite.tobytes(), disc.frame(angle).tobytes())
+
     def test_art_turns_clockwise_within_a_stable_circular_rim(self):
         cover = Image.new("RGB", (120, 120), "blue")
         cover.paste("red", (0, 0, 120, 49))
@@ -102,7 +113,7 @@ class AnimationTests(unittest.TestCase):
 
     @patch("smw_music_visuals.time")
     def test_record_turns_once_in_2_4_seconds_and_holds_when_paused(self, clock):
-        for fps in (20, 50):
+        for fps in (20, 50, 120):
             with self.subTest(fps=fps):
                 board, disc, photo = Mock(), Mock(), Mock()
                 board.winfo_ismapped.return_value = True
@@ -113,12 +124,14 @@ class AnimationTests(unittest.TestCase):
                                       smwcentral_spc_overlay_target_url="track")
                 clock.monotonic.return_value = 100.
                 view.select(app, {}, "", True, True, False)
+                self.assertEqual(board.after.call_args.args[0], 8)
                 for frame in range(1, 3*fps+1):
                     clock.monotonic.return_value = 100. + frame/fps
                     view._tick()
                     # A quarter turn at 0.6 s, then a full turn later at 3 s.
                     if frame in (round(.6*fps), 3*fps):
                         self.assertAlmostEqual(disc.frame.call_args.args[0], 90.)
+                self.assertEqual(photo.paste.call_count, 3*fps)
 
                 state["playing"] = False
                 view.select(app, {}, "", True, True, False)
@@ -135,6 +148,33 @@ class AnimationTests(unittest.TestCase):
                 self.assertAlmostEqual(view.phase, 96.)
                 view.close()
 
+    @patch("smw_music_visuals.time")
+    def test_disc_and_wave_update_together_even_when_artwork_arrives(self, clock):
+        view = MusicVisuals(Mock(), None, Mock())
+        view.playing = view.monitoring = view.pending = True
+        view.requests = Mock()
+        view.requests.poll.return_value = ("Game", Image.new("RGB", (64, 64), "blue"))
+        view.game = "Game"
+        photo = Mock()
+        view.record = Mock(size=64), photo
+        view.meter.read_samples.side_effect = lambda now: [(now, .3)]
+        view._paint_wave = Mock()
+        view.last_tick = 10.
+        for n in range(1, 121):
+            clock.monotonic.return_value = 10. + n/120
+            view._tick()
+            self.assertEqual(photo.paste.call_count, n)
+            self.assertEqual(view._paint_wave.call_count, n)
+        self.assertAlmostEqual(view.phase, 150.)
+        # A late cover can still replace the label once on a paused record.
+        view.playing = view.monitoring = False
+        view.pending = True
+        clock.monotonic.return_value += 1.
+        view._tick()
+        self.assertEqual(photo.paste.call_count, 121)
+        self.assertAlmostEqual(view.phase, 150.)
+        self.assertIsNone(view.job)
+
     def test_silence_and_quiet_attacks(self):
         e = Envelope()
         self.assertFalse(e.sample(0.))
@@ -147,6 +187,61 @@ class AnimationTests(unittest.TestCase):
             e.sample(0.)
         self.assertEqual(max(e.history), 0)
         self.assertFalse(e.sample(0.))
+
+    def test_transients_have_headroom_at_different_volumes_and_fade_smoothly(self):
+        for peak in (.012, .2, .75):
+            envelope = Envelope()
+            for _ in range(180):
+                envelope.sample(peak, FRAME_SECONDS)
+            steady = envelope.history[0]
+            self.assertLess(steady, .4)
+            envelope.sample(peak*1.25, FRAME_SECONDS)
+            beat = envelope.history[0]
+            self.assertGreater(beat, steady+.2)
+            self.assertLessEqual(beat, 1)
+            for _ in range(6):
+                previous = envelope.history[0]
+                envelope.sample(0, FRAME_SECONDS)
+                self.assertTrue(previous*.7 < envelope.history[0] < previous)
+            envelope.sample(0, .5)
+            self.assertEqual(max(envelope.history), 0.)
+
+    def test_meter_timestamps_survive_irregular_frame_intervals(self):
+        for delays in ([FRAME_SECONDS]*24, [LEVEL_SECONDS]*6, [.012, .045, .092, .051]):
+            e = Envelope()
+            e.sample(.8, LEVEL_SECONDS)
+            original = e.history[0]
+            for elapsed in delays:
+                e.sample(0., elapsed)
+            self.assertAlmostEqual(e.clock-e.times[-2], .2)
+            self.assertEqual(e.history[-2], original)
+            e.sample(0., FRAME_SECONDS)
+            self.assertAlmostEqual(e.clock-e.times[-2], .2+FRAME_SECONDS)
+            self.assertLess(e.history[0], original)
+
+    @patch("smw_music_visuals.time")
+    def test_animation_accounts_for_time_spent_rendering_and_skips_missed_frames(self, clock):
+        board = Mock()
+        v = MusicVisuals(board, None, meter=Mock())
+        v.monitoring = True
+        clock.monotonic.return_value = 1.
+        v._schedule()
+        self.assertEqual(FRAME_SECONDS, 1/120)
+        self.assertEqual(board.after.call_args.args[0], 8)
+        v.job = None
+        clock.monotonic.return_value += FRAME_SECONDS+.005
+        v._schedule()
+        self.assertEqual(board.after.call_args.args[0], 3)
+        v.job = None
+        clock.monotonic.return_value = v.next_frame+FRAME_SECONDS+.001
+        v._schedule()
+        self.assertEqual(board.after.call_args.args[0], 1)
+        v.job = None
+        clock.monotonic.return_value += .7
+        v._schedule()
+        self.assertEqual(board.after.call_args.args[0], 8)
+        v.hide()
+        self.assertIsNone(v.next_frame)
 
     def test_meter_follows_player_or_game_and_no_canvas_items_accumulate(self):
         board, meter = Mock(), Mock()
@@ -161,10 +256,11 @@ class AnimationTests(unittest.TestCase):
         v.select(app, {}, "", False, True, False)
         meter.select.assert_called_with(player_pid=0, source="application|game.exe")
         v.wave(4, 950, 100, 22)
-        count = board.create_line.call_count
+        board._image.assert_called_once()
+        strip = board._image.return_value
         disc, photo = PictureDisc(None, 100, Image.new("RGB", (100, 100))), Mock()
         v.record = disc, photo
-        meter.read.return_value = .45
+        meter.read_samples.side_effect = lambda now: [(now, .45)]
         v._tick()
         self.assertGreater(v.envelope.history[0], 0)
         self.assertGreater(v.phase, 0)
@@ -173,7 +269,8 @@ class AnimationTests(unittest.TestCase):
         meter.select.assert_called_with(player_pid=13, source="")
         self.assertEqual(max(v.envelope.history), 0)
         v._tick()
-        self.assertEqual(board.create_line.call_count, count)
+        board._image.assert_called_once()
+        self.assertGreaterEqual(strip.paste.call_count, 2)
         self.assertTrue(v.playing)
         app.smwcentral_spc_native_state["playing"] = False
         v.select(app, {}, "", True, True, False)

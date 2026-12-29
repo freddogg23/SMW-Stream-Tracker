@@ -123,6 +123,13 @@ def _stat(body, variable, px, colors, *, progress=False):
 def _song(app, body, colors, open_details):
     """Both saved music cards follow the existing game detector."""
     live, px = app.live_music, app._ui_px
+    search = app._make_action_button(
+        body.stream_header, text=app._translate_ui_text("Search"),
+        command=lambda: app._open_music_search(inline=True),
+        width=0, pad_y=2, font_size=-px(13), bg=colors["surface_alt"], active_bg=colors["selected"],
+        image=app._stream_action_button_icon("Search", colors["text_strong"]),
+    )
+    search.pack(side="right", before=body.stream_title_label, padx=(px(5), 0))
     body.columnconfigure(0, weight=1)
     body.rowconfigure(0, weight=1)
     song = tk.Label(body, width=1, justify="left", anchor="w", padx=0, pady=0,

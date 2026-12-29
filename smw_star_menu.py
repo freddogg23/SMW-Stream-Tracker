@@ -10,6 +10,8 @@ from ctypes import wintypes
 import tkinter as tk
 from tkinter import font as tkfont
 
+import smw_motion
+
 
 class _MonitorInfo(ctypes.Structure):
     _fields_ = [("size", wintypes.DWORD), ("bounds", wintypes.RECT),
@@ -50,7 +52,13 @@ def popup(menu, x, y, colors):
     end = menu.index("end")
     if end is None:
         return
-    view = Popup(menu, colors)
+    try:
+        old_focus = menu.focus_get()
+        grab = menu.grab_current()
+    except KeyError:
+        # A native dropdown owns the keyboard or mouse. Leave it in control.
+        return
+    view = Popup(menu, colors, old_focus=old_focus, grab=grab)
     try:
         view.show(x, y)
     except tk.TclError:
@@ -61,11 +69,11 @@ def popup(menu, x, y, colors):
 
 
 class Popup:
-    def __init__(self, menu, colors):
+    def __init__(self, menu, colors, *, old_focus=None, grab=None):
         self.menu, self.c = menu, colors
         self.parents = []
-        self.old_focus = menu.focus_get()
-        self.grab = menu.grab_current()
+        self.old_focus = old_focus
+        self.grab = grab
         self.grab_mode = self.grab.grab_status() if self.grab else None
         self.win = win = tk.Toplevel(menu.master)
         win.withdraw()
@@ -74,7 +82,7 @@ class Popup:
         win.configure(bg=colors["border_strong"], bd=0)
         self.font = tkfont.Font(root=win, family="Segoe UI", size=10)
         self.unit = max(14, self.font.metrics("linespace"))
-        self.canvas = tk.Canvas(win, highlightthickness=0, borderwidth=0,
+        self.canvas = tk.Canvas(win, highlightthickness=0, borderwidth=0, yscrollincrement=1,
                                 background=colors["surface"], takefocus=True)
         self.canvas.pack(fill="both", expand=True, padx=1, pady=1)
         self.canvas.bind("<Motion>", self.motion)
@@ -153,6 +161,7 @@ class Popup:
         self.total = y+u//3
         self.h = min(self.total, bottom-top-14)
         self.canvas.configure(scrollregion=(0, 0, self.w, self.total))
+        smw_motion.cancel_scroll(self.canvas)
         self.canvas.yview_moveto(0)
         x, y = self.pos
         if y + self.h > bottom-4:
@@ -177,7 +186,9 @@ class Popup:
         index = next((i for i, r in enumerate(self.hot) if r and r[0] <= y < r[1]), -1)
         if index != self.index:
             self.highlight(index)
-            self.canvas.configure(cursor="hand2" if index >= 0 else "")
+            cursor = "hand2" if index >= 0 else ""
+            if self.win.cget("cursor") != cursor:
+                self.win.configure(cursor=cursor)
 
     def press(self, event):
         if not (0 <= event.x_root-self.win.winfo_rootx() <= self.w+1
@@ -191,11 +202,12 @@ class Popup:
             self.choose()
 
     def scroll(self, event):
-        self.canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
+        smw_motion.scroll_units(self.canvas, smw_motion.wheel_units(event, max(1, self.h//10)))
         self.highlight(-1)
         return "break"
 
     def key(self, event):
+        smw_motion.cancel_scroll(self.canvas)
         key = event.keysym
         if key in ("Escape", "Left", "BackSpace"):
             self.back()
@@ -250,7 +262,10 @@ class Popup:
             self.win.after_idle(self.dismiss_if_blurred)
 
     def dismiss_if_blurred(self):
-        if not self.closed and self.win.focus_displayof() not in (self.win, self.canvas):
+        if self.closed:
+            return
+        focus = str(self.win.tk.call("focus", "-displayof", self.win))
+        if focus not in (str(self.win), str(self.canvas)):
             self.close(restore_focus=False)
 
     def close(self, restore_focus=True):

@@ -8,6 +8,7 @@ import smw_dashboard_layouts as layouts
 import smw_star_menu as star_menu
 from smw_dashboard_editor import EditorToolbar
 from smw_dashboard_modes import MODE_TITLES
+from smw_motion import cancel_scroll
 from smw_star_theme import button_ink
 from smw_star_layout import (CARDS, COLUMNS, CORNER_SIZE, PANEL_INSET, StarGrid,
                              board_layout, grid_edit, is_recent_slot, normalize_layout)
@@ -28,7 +29,9 @@ class StarRoadEditor(EditorToolbar):
         self.old_scroll = self.canvas.yview()[0]
         self.draft = {k: app.config.get(k, default) for k, default in _OPTIONS.items()}
         self.draft["star_road_layout"] = normalize_layout(app.config.get("star_road_layout"))
-        self.press = self.scroll_job = self.menu = self.selection = None
+        self.press = self.menu = self.selection = None
+        self._init_motion()
+        self._preview_cell = None
         self.press_root_y = self.guide_box = None
         self.resize_job = self.start_boxes = self.preview_boxes = None
         self.reveal_on_draw = None
@@ -52,6 +55,7 @@ class StarRoadEditor(EditorToolbar):
         self._toolbar()
         view.editor = self
         view._dragging, view._pressed = False, None
+        view._set_cursor("")
         view._highlight(None)
         # Give edit gestures first refusal. Original playback, launch and
         # volume bindings remain attached and resume on exit.
@@ -86,7 +90,7 @@ class StarRoadEditor(EditorToolbar):
         if key in ("queue", "recent"):
             return self.tr("Recently Played" if is_recent_slot(key, self.draft) else "Up next")
         return self.tr({"header": "Current game", "music": "Game Music", "stats": "Current run",
-                        "modes": "All Game Modes",
+                        "modes": "All Game Modes", "rom_testing": "ROM Testing",
                         "save": "MiSTer SRAM autosave"}[key])
 
     def _gallery(self):
@@ -102,7 +106,7 @@ class StarRoadEditor(EditorToolbar):
             menu.values.append(flag)
             parent.add_checkbutton(label=caption, variable=flag, command=command)
 
-        for key in (*CARDS[:-1], "recent"):
+        for key in (*CARDS[:-1], "recent", "rom_testing"):
             if key != "save" or self.app._dashboard_mister_active:
                 visible = key in self.layout["order"] and key not in self.layout["hidden"]
                 option(self._title(key), visible, lambda k=key: self._toggle(k))
@@ -238,11 +242,11 @@ class StarRoadEditor(EditorToolbar):
 
     def _hover(self, event):
         if self._remove_hit(event) is not None:
-            self.view.configure(cursor="hand2")
+            self.view._set_cursor("hand2")
             return "break"
         key, corner = self._hit(event)
         cursor = {"ne": "size_ne_sw", "sw": "size_ne_sw", "nw": "size_nw_se", "se": "size_nw_se"}
-        self.view.configure(cursor=cursor.get(corner, "fleur" if key else ""))
+        self.view._set_cursor(cursor.get(corner, "fleur" if key else ""))
         return "break"
 
     def _press(self, event):
@@ -259,6 +263,8 @@ class StarRoadEditor(EditorToolbar):
             self.view.focus_set()
             self.press = key, corner, event.x, event.y
             self.press_root_y = getattr(event, "y_root", None)
+            cancel_scroll(self.canvas)
+            self._press_scroll = self.canvas.canvasy(0)
             self.start_boxes = self.view.boxes
             self.draw_handles()
         return "break"
@@ -274,15 +280,37 @@ class StarRoadEditor(EditorToolbar):
     def _motion(self, event):
         if self.press:
             self.pointer = event.x_root, event.y_root
-            self._preview(event)
-            if not self.scroll_job and self._scroll_direction():
-                # Allow a deliberate vertical pull before scrolling. A small
-                # horizontal adjustment near the viewport edge must stay level.
-                self.scroll_job = self.root.after(175, self._scroll)
+            self._queue_motion()
         return "break"
+
+    def _pointer_event(self, x, y):
+        event = tk.Event()
+        event.x = x - self.view.winfo_rootx()
+        # A scroll updates canvasy immediately but the embedded view moves
+        # at idle. Preview and release need the same live coordinates.
+        if self.press_root_y is not None:
+            event.y = self.press[3] + y - self.press_root_y + round(self.canvas.canvasy(0) - self._press_scroll)
+        else:
+            event.y = y - self.view.winfo_rooty()
+        return event
+
+    def _motion_frame(self):
+        self.motion_job = None
+        if self.press:
+            # Preserve the deliberate pull at the edge before auto-scrolling.
+            self._edge_scroll(max(12, self.px(24)) / .040, dwell=.175)
+            self._preview(self._pointer_event(*self.pointer))
 
     def _preview(self, event):
         view = self.view
+        # grid_edit snaps to these same deltas. Pointer jitter inside the
+        # current cell must not rebuild the outline or restart the preview.
+        grid = StarGrid(view._size[0], view.s)
+        cell = (round((event.x-self.press[2])/grid.pitch),
+                round((event.y-self.press[3])/grid.step))
+        if cell == self._preview_cell:
+            return
+        self._preview_cell = cell
         view.delete("preview")
         if self.resize_job:
             self.root.after_cancel(self.resize_job)
@@ -347,23 +375,6 @@ class StarRoadEditor(EditorToolbar):
             return 1
         return 0
 
-    def _scroll(self):
-        self.scroll_job = None
-        direction = self._scroll_direction()
-        if not direction:
-            return
-        canvas, view = self.canvas, self.view
-        x, y = self.pointer
-        event = tk.Event()
-        event.x, event.y = x - view.winfo_rootx(), y - view.winfo_rooty()
-        old_top = canvas.canvasy(0)
-        canvas.yview_scroll(direction, "units")
-        # Tk only moves the embedded view at idle, but canvasy is already
-        # current. Include the movement now so preview and release agree.
-        event.y += round(canvas.canvasy(0)-old_top)
-        self._preview(event)
-        self.scroll_job = self.root.after(40, self._scroll)
-
     def _release(self, event):
         if self.removing:
             key, self.removing = self.removing, None
@@ -375,6 +386,8 @@ class StarRoadEditor(EditorToolbar):
         if not self.view.boxes and self.view._hit(event) == "customize":
             self._gallery()
         if self.press:
+            if self.press_root_y is not None and hasattr(event, "y_root"):
+                event = self._pointer_event(event.x_root, event.y_root)
             proposal = self._proposal(event)
             self.interrupt()
             if proposal:
@@ -384,8 +397,8 @@ class StarRoadEditor(EditorToolbar):
         return "break"
 
     def interrupt(self):
-        if self.scroll_job:
-            self.root.after_cancel(self.scroll_job)
+        self._cancel_motion()
+        self._preview_cell = None
         if self.resize_job:
             self.root.after_cancel(self.resize_job)
         if self.preview_boxes is not None and self.view.boxes is self.preview_boxes:
@@ -393,7 +406,7 @@ class StarRoadEditor(EditorToolbar):
             self.view._cache.clear()
             self.view.refresh()
         self.resize_job = self.start_boxes = self.preview_boxes = None
-        self.scroll_job = self.press = self.removing = None
+        self.press = self.removing = None
         self.press_root_y = self.guide_box = None
         self.view.delete("preview")
         self.view.delete("alignment")
@@ -490,7 +503,7 @@ class StarRoadEditor(EditorToolbar):
         view.delete("handles")
         view.delete("snap_grid")
         view.delete("alignment")
-        view.configure(cursor="")
+        view._set_cursor("")
         app._hide_pointer_tooltip()
         self.bar.destroy()
         app._dashboard_tools.grid()

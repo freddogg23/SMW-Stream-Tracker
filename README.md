@@ -1,6 +1,6 @@
 # SMW Stream Tracker
 
-**Windows · v3.0.1** &nbsp; [Download for Windows](https://github.com/freddogg23/SMW-Stream-Tracker/releases/tag/v3.0.1) · [Screenshots](#screenshots) · [Setup guide](#table-of-contents) · [Release notes](release/DESKTOP_RELEASE_NOTES_3.0.1.md)
+**Windows · v3.1.0** &nbsp; [Download for Windows](https://github.com/freddogg23/SMW-Stream-Tracker/releases/tag/v3.1.0) · [Screenshots](#screenshots) · [Setup guide](#table-of-contents) · [Release notes](release/DESKTOP_RELEASE_NOTES_3.1.0.md)
 
 Track deaths, exits, timers and music while playing Super Mario World ROM hacks on **MiSTer FPGA**, **FXPAK Pro / SD2SNES** or **RetroArch on Windows**. Keep your session on the dashboard and send live stats to your stream.
 
@@ -8,21 +8,39 @@ Track deaths, exits, timers and music while playing Super Mario World ROM hacks 
 
 *The screenshots show the Windows app with sample games, session stats and connection data.*
 
-## What’s new in v3.0.1
+## What’s new in v3.1.0
 
-- Windows shortcuts now display the purple star. The updater keeps custom icons and leaves removed shortcuts off your desktop.
-- The taskbar star shows a green check while the tracker is connected.
-- Setup instructions, platform choices and notices are easier to read in both light and dark mode.
+- **ROM Testing** keeps playtests separate from your library. Organize builds by creator, compare versions and export issue reports.
+- **Dashboard music** lets you search for songs, queue tracks and save playlists with shuffle and repeat.
+- **OBS** can display the current song from `now_playing.txt`. Copy the path from **Settings → OBS**.
+- **Faster navigation** starts preparing Game Library, My Tracker and Settings while the dashboard loads. In the library, you can collapse both information panels or open Hack Details in a full page.
 
 ## Star Road features
 
 - **Make the dashboard yours.** Choose Customize to snap widgets to a finer grid, resize them from the corners and undo changes. Use Layouts to save, switch, export or import a setup.
 - **Start a game from the dashboard.** Add a widget for a favorite game mode. Keep Up next and Recently Played together with thumbnails, or remove either one.
 - **Play a track where you found it.** Game Music can recognize more songs directly from supported games. Use Play on a matched track or enable automatic listening for songs the tracker cannot identify.
-- **Browse by type.** Filter the Game Library by Standard, Kaizo, Puzzle, Tool-Assisted or Pit. Expand Hack Details for larger screenshots. The tracker caches them locally until the submission changes.
+- **Browse by type.** Filter the Game Library by Standard, Kaizo, Puzzle, Tool-Assisted or Pit.
+- **Read Hack Details.** Click **Selected game** or **Hack Details** to open or close each section independently. Both can be closed at once. **Open in New Page** gives the details and screenshots the full tab. Use **Back to library** or **Esc** to restore your layout. Screenshots stay cached locally until the submission changes.
+- **Test a hack.** Open **Game Library → ROM Testing**, select a platform and choose **Import & Play**. Pick a playable `.smc` or `.sfc` file. The tracker sends a separate copy to the selected MiSTer or FXPAK Pro under `ROM Tests`, or opens it locally in RetroArch. If the device is offline, select the saved build and click **Play** when it is ready.
+- **Manage test builds.** Importing a changed file creates a separate build, even with the same filename. Importing identical data reuses the existing entry.
+- **Drag and drop.** Drop one `.smc` or `.sfc` on the empty area of the ROM Testing list to import it. To replace an existing build, choose MiSTer or FXPAK Pro and drop the new file on its row. Review the confirmation before proceeding.
+- **Track testing.** Select a ROM to change its status, then open **Test Details** for level notes, issue reports, version comparisons and creator statistics. **Group by creator** gives each creator a collapsible list. On the dashboard, choose **Customize → Add widget → ROM Testing** to launch or report an issue for the selected test.
+- **Report an issue.** Press **Ctrl+Shift+F9** during a tracked test. The tracker adds the build, timestamp and available gameplay details. It can capture a RetroArch window or a single OBS projector for a console. Review the picture, remove it or attach one yourself. Reports stay on this PC. **Export Feedback** saves a text or HTML report. Only **HTML + Screenshots** includes pictures.
+- **Manage console saves.** Save in game and return to the console menu. Open **Test Details → Versions & Saves** for **Back Up Now**, **Start Fresh**, **Restore Saves** or **Roll Back**. Restore uses the same ROM version. Rollback returns the ROM and its saves together. Use the same console, profile and storage location. Only backups made with the new version and device records appear here. Older files in `ROM Test Backups` remain available for manual recovery.
+- **Find a song.** Click the magnifying glass in the dashboard music widget. Search by song, game, porter, SPC filename or SMW Central submission ID. Choose **Play** to listen in the widget, **View Submission** to open the SMW Central page or **Copy Link** to share it. You can also open **Settings → Music → Search Music** to use the separate player.
+- **Build a playlist.** Select one or more search results and click **Add to Playlist**. The tracker keeps one entry per SMW Central submission because each submission plays a single preview. If you're already listening to a song in the widget, your first addition follows it automatically.
+- **Save or edit a playlist.** Open **Playlists** beside the magnifying glass on the music widget. Use the arrows to move songs, type a name and choose **Save**. To edit an existing playlist, choose its name, click **Load**, add songs from Search, then save your changes. Saved playlists keep catalog details on this PC. Playback requires an internet connection.
+- **Play in the widget.** Choose **Play All** or double-click a song to start there. **Shuffle** mixes the playback order without rearranging your list. **Repeat all** starts another pass when the list ends. With both enabled, each song plays once per pass. **Next** skips a song and **Stop** keeps the list. Hover over icons on smaller widgets to see their names.
+- **Watch the record and waveform.** Both animations update at up to 120 frames per second. The record turns once every 2.4 seconds while the waveform travels from left to right. The widget reads levels directly from the built-in player when available and falls back to the Windows mixer. For game music, select the game audio source in Music settings. The waveform saves no audio.
+- **Complete a verification check.** If SMW Central asks you to verify that you're human, answer in the site window. Use **Verify** on the widget to bring it back. Playback continues when the site returns to the player. Radio and playlist playback share a saved browser profile, and SMW Central decides when another check is needed.
+- **Organize by creator.** Enter the creator when you import a ROM or pick a name you used before. Leave the field blank for an unassigned test. Choose **Edit Creator** to change it later. Tests are grouped alphabetically by creator, with unassigned entries last. Click **Creator**, **Display name** or **Date Added** to change the sort order.
+- **Update a test ROM and keep progress.** Save in game and wait for the save to finish. Return to the console menu. In **ROM Testing**, choose the correct MiSTer profile or FXPAK Pro, select the existing entry and click **Replace**. Choose the updated `.smc` or `.sfc` and confirm the device. The tracker backs up the original ROM, SRAM and save states under `%LOCALAPPDATA%\SMWStreamTracker\ROM Test Backups`. It verifies the replacement before switching versions and keeps the same console filename, creator and title. Other consoles are unchanged. If a transfer is interrupted, reconnect and retry **Replace** with the same file. Load the in-game save first. A new hack version may be incompatible with older saves or states.
+- **Rename a test build.** Save in game, wait for the save to finish and return to the console menu. In **ROM Testing**, select the MiSTer profile or FXPAK Pro you used, choose **Rename** and confirm the device and filename. A short build ID keeps revisions separate. The tracker backs up the existing SRAM and save states in `ROM Test Backups` in its data folder, copies them under the new name on that console and verifies them before renaming the ROM. The old saves stay in place. If a different save already uses the new name, choose another name. Play and Delete follow the renamed file. Other consoles and your original ROM are untouched. For RetroArch, only the library name changes.
+- **Delete a test build.** Select the MiSTer profile or FXPAK Pro you used, return to the console menu, then choose **Delete**. Check the device in the confirmation. The tracker verifies and removes the matching ROM in that device’s `ROM Tests` folder before removing your PC test copy. If the console is offline or verification fails, the entry stays available to retry. With RetroArch selected, only the local test copy is removed. Your original file, saves and other consoles stay untouched.
 - **Resume a session.** The tracker recognizes more games already running on all three platforms. On MiSTer, it detects the installed SNES core and checks pending saves before switching games.
 
-Use the **installer** for a new PC, the **updater** for an existing installation or the **standalone EXE** to run the app directly. [Choose a download](https://github.com/freddogg23/SMW-Stream-Tracker/releases/tag/v3.0.1). The Windows executables are unsigned.
+Use the **installer** for a new PC, the **updater** for an existing installation or the **standalone EXE** to run the app directly. [Choose a download](https://github.com/freddogg23/SMW-Stream-Tracker/releases/tag/v3.1.0). The Windows executables are unsigned.
 
 The app does **not** include, download, or upload a commercial Super Mario World base ROM. To build playable ROMs from moderated patches, you must provide your own legally obtained clean base ROM.
 
@@ -53,6 +71,14 @@ Select any screenshot for a closer look.
 
 <details>
 <summary>Earlier releases</summary>
+
+## What’s new in v3.0.1
+
+- Windows shortcuts now display the purple star. The updater keeps custom icons and leaves removed shortcuts off your desktop.
+- The taskbar star shows a green check while the tracker is connected.
+- Setup instructions, platform choices and notices are easier to read in both light and dark mode.
+
+See the [v3.0.1 release notes](release/DESKTOP_RELEASE_NOTES_3.0.1.md) and the [v3.0.0 Star Road launch](release/DESKTOP_RELEASE_NOTES_3.0.0.md).
 
 ## What’s new in v2.4.0
 
@@ -824,13 +850,17 @@ If a LiveSplit window is blank in OBS, keep it restored instead of minimized and
 6. Repeat for the level LiveSplit window.
 7. Make a short test recording before going live.
 
-### E. Use timer text files in OBS Studio or Streamlabs Desktop
+### E. Show the current song and timers in OBS Studio or Streamlabs Desktop
 
-This method is recommended when you only want the timer numbers and prefer to style the font directly in the streaming program.
+For music, go to **Settings → OBS → Now playing** and select **Copy Path**. Add a **Text (GDI+)** source in OBS, enable **Read from file**, and paste the path into the file field. Style the text in OBS. The tracker updates `now_playing.txt` while it runs, even with the dashboard closed. No Streamer.bot action or browser source is required.
 
-1. In SMW Stream Tracker, open **File → OBS Settings**.
+An active SPC player or SMW Central Radio track takes priority. When the player pauses or stops, the file shows the identified song from the connected game. It goes blank when neither has a current title and when you quit the tracker. Under **Edit OBS Text Settings**, use `{title}` for the song alone or `{title}{credit}` for the title and any available artist credit.
+
+To add timers or change the output folder, follow these steps.
+
+1. In SMW Stream Tracker, open **Settings → OBS → Edit OBS Text Settings**.
 2. Choose an **OBS text folder**, customize the author, exits, and deaths labels if desired, and save the settings.
-3. The app creates all six OBS text files automatically.
+3. The app creates the OBS text files automatically.
 4. Use **Open OBS Text Folder** in that window to open the selected folder.
 5. In OBS Studio or Streamlabs Desktop, select the scene and add a **Text (GDI+)** source.
 6. Enable **Read from file**.
@@ -856,6 +886,7 @@ Other files in the same folder can be added the same way:
 | `death_counter.txt` | Compatibility mirror of `level_deaths.txt` for existing scenes |
 | `game_timer.txt` | Full-game time |
 | `level_timer.txt` | Current-level time |
+| `now_playing.txt` | Current song and optional artist credit |
 
 Both counters increase once when Mario enters the death animation. Level Deaths survives ordinary retries and death-to-overworld transitions, then resets only when a genuinely different level begins or you press its reset button. Total Deaths is stored separately for each ROM and Mario A, B, or C save file and is restored when you return to that game and save file. Both labels can be edited under **File > OBS Settings**.
 

@@ -80,6 +80,24 @@ class EditorThemeTests(unittest.TestCase):
             editor.interrupt()
             self.assertEqual(editor.draft, original)
 
+    def test_resize_during_classic_header_creation_uses_latest_size(self):
+        card = tk.Frame(self.root)
+        self.app._dashboard_cards = {"timeline": card}
+        self.app._dashboard_heads = {"timeline": tk.Frame(card)}
+        editor = DashboardEditor(self.app, self.palette, Mock())
+
+        def resize_during_setup(_label):
+            editor.fit_header("timeline", 640, 220)
+            editor.fit_header("timeline", 180, 120)
+
+        self.app._wrap_to_label_width = resize_during_setup
+        editor._edit_header("timeline", card)
+        self.assertFalse(editor.grips["timeline"].winfo_manager())
+        self.assertFalse(editor.size_labels["timeline"].winfo_manager())
+        editor.fit_header("timeline", 640, 220)
+        self.assertEqual(editor.grips["timeline"].winfo_manager(), "pack")
+        self.assertEqual(editor.size_labels["timeline"].winfo_manager(), "pack")
+
     def test_classic_editor_grid_handles_and_size_labels_repaint(self):
         app = self.app
         body, card = tk.Frame(self.root), tk.Frame(self.root)

@@ -1,5 +1,5 @@
 SMW STREAM TRACKER - VOLLSTÄNDIGE EINRICHTUNGSANLEITUNG
-Version 2.0.0
+Version 3.1.0 (Windows)
 
 SPRACHEN
 English: README.en.txt
@@ -9,20 +9,18 @@ Français: README.fr.txt
 Deutsch: README.de.txt
 Português (Brasil): README.pt-BR.txt
 
-MACOS-UNTERSTÜTZUNG
+NEU IN VERSION 3.1.0
 
-SMW Stream Tracker verwendet jetzt native Mac-Pfade und bietet Builds für
-Apple Silicon (arm64) und Intel (x86_64). Lade das passende DMG herunter und
-ziehe die App in den Ordner Programme. Die Tracker-Daten bleiben in:
-~/Library/Application Support/SMWStreamTracker
-
-Verbindungs- und Emulator-Einrichtung lädt die offiziellen Mac-Versionen von
-SNI, QUsb2Snes und RetroArch einschließlich des richtigen bsnes-mercury-Cores.
-Das klassische LiveSplit läuft nur unter Windows. Deshalb stellt die Mac-App
-synchronisierte Fenster für Spiel- und Level-Timer sowie game_timer.txt und
-level_timer.txt für OBS bereit. Katalog, Patchen, FXPAK-Emoji-Aliase,
-Datenbank, Arbeitsmappen und OBS-Texte funktionieren unter Windows und Mac
-gleich.
+* Öffne ROM-Tests in der Spielebibliothek und importiere eine spielbare
+  .smc- oder .sfc-Datei. Gruppiere Tests nach Ersteller. Drücke während
+  eines Tests Strg+Umschalt+F9, um ein Problem zu melden.
+* Suche im Dashboard nach Musik, speichere Playlists und aktiviere die
+  Zufallswiedergabe oder Wiederholung. Für die Wiedergabe brauchst du
+  eine Internetverbindung.
+* Öffne OBS in den Einstellungen und kopiere den Pfad zu now_playing.txt.
+  Verwende diese Datei in einer OBS-Textquelle für den aktuellen Titel.
+* Beim Start des Dashboards bereitet die App die Bibliothek, Mein Tracker
+  und die Einstellungen vor, damit sie sich beim ersten Aufruf schneller öffnen.
 
 NEU IN VERSION 2.0.0
 
@@ -357,7 +355,7 @@ TIMER-TEXTDATEIEN IN OBS ODER STREAMLABS VERWENDEN
 5. Aktivieren Sie Aus Datei lesen und wählen Sie game_timer.txt.
 6. Fügen Sie eine zweite Textquelle mit level_timer.txt hinzu.
 7. Stellen Sie Schriftart, Farbe, Kontur, Ausrichtung und Größe ein.
-8. Wiederholen Sie dies bei Bedarf für hack_name.txt, author.txt, exits.txt, level_deaths.txt oder total_deaths.txt.
+8. Wiederholen Sie dies bei Bedarf für hack_name.txt, author.txt, exits.txt, now_playing.txt, level_deaths.txt oder total_deaths.txt.
 
 Level-Tode bleiben bei Wiederholungsversuchen erhalten und werden beim Start
 eines anderen Levels zurückgesetzt. Gesamttode werden für jedes ROM und jeden

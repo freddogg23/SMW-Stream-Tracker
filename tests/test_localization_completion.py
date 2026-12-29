@@ -2,6 +2,7 @@ import ast
 import importlib.util
 from pathlib import Path
 import re
+from string import Formatter
 import sys
 import unittest
 
@@ -39,6 +40,28 @@ class LocalizationCompletionTests(unittest.TestCase):
                 translations = self.tracker.UI_TRANSLATIONS[language]
                 self.assertEqual(set(translations), expected)
                 self.assertTrue(all(value.strip() for value in translations.values()))
+
+    def test_music_playlist_controls_and_message_fields_in_each_app_language(self):
+        app = self.tracker.TrackerApp.__new__(self.tracker.TrackerApp)
+        translations = self.tracker.PLAYTEST_TRANSLATIONS
+        required = {
+            "Playlists", "Add to Playlist", "Play All", "Shuffle", "Shuffle on",
+            "Repeat all", "Repeat all on", "Replace the current playlist with “{name}”?",
+            "Added {count}. Skipped {skipped} already in the playlist. Open Playlists to play or save.",
+        }
+        self.assertFalse(required.difference(translations))
+
+        def placeholders(message):
+            return sorted(field for _, field, _, _ in Formatter().parse(message) if field is not None)
+
+        for label, row in translations.items():
+            self.assertEqual(len(row), len(SELECTABLE_LOCALIZED_LANGUAGES))
+            for language, expected in zip(("en", *SELECTABLE_LOCALIZED_LANGUAGES), (label, *row)):
+                with self.subTest(language=language, label=label):
+                    app.app_language = language
+                    rendered = app._translate_ui_text(label)
+                    self.assertEqual(rendered, expected)
+                    self.assertEqual(placeholders(rendered), placeholders(label))
 
     def test_every_setup_guide_language_has_the_same_complete_keyset(self):
         expected = set(self.tracker.SETUP_GUIDE_TRANSLATIONS["en"])
@@ -197,6 +220,9 @@ class LocalizationCompletionTests(unittest.TestCase):
     def test_hack_details_chrome_is_complete_in_every_language(self):
         required_text = {
             "Hack Details",
+            "Expand",
+            "Collapse",
+            "Open in New Page",
             "Untitled",
             "Unknown",
             "By:",
@@ -907,6 +933,14 @@ class LocalizationCompletionTests(unittest.TestCase):
                 ("localized:Title", "localized:Message", owner),
             ],
         )
+
+    def test_language_menu_keeps_native_names_in_every_ui_language(self):
+        app = self.tracker.TrackerApp.__new__(self.tracker.TrackerApp)
+        for language in self.tracker.APP_LANGUAGE_LABELS:
+            app.app_language = language
+            for label in self.tracker.APP_LANGUAGE_LABELS.values():
+                with self.subTest(language=language, label=label):
+                    self.assertEqual(app._translate_ui_text(label), label)
 
     def test_partially_localized_settings_sentence_is_retranslated_whole(self):
         app = self.tracker.TrackerApp.__new__(self.tracker.TrackerApp)

@@ -77,6 +77,23 @@ class DashboardMusicTests(unittest.TestCase):
         self.root.update()
         self.assertFalse(self.errors)
 
+    def test_search_from_song_and_identifier_cards_opens_inline(self):
+        self.app._open_music_search = Mock()
+        for key in ("song", "identify"):
+            self.mount(key)
+            header = self.cards[key][1]
+            search, = [child for child in header.winfo_children() if isinstance(child, tracker.OutlinedButton)]
+            for width in (225, 600):
+                self.root.geometry(f"{width}x760+0+0")
+                self.root.update()
+                self.assertTrue(search.winfo_ismapped())
+                self.assertGreaterEqual(search.winfo_width(), search.winfo_reqwidth())
+                self.assertLessEqual(search.winfo_x()+search.winfo_width(), header.winfo_width())
+            search.invoke()
+            self.app._open_music_search.assert_called_once_with(inline=True)
+            self.app._open_music_search.reset_mock()
+            self.app._open_music_identifier_page.assert_not_called()
+
     def test_current_game_updates_without_opening_page_and_rechecks_before_play(self):
         title, play = self.mount()
         self.tick()

@@ -255,6 +255,10 @@ def load_catalog(raw, *, allow_preview=False):
         track = dict(title=str(title)[:160], author=str(author)[:160],
                      submission_id=str(sid), submission_url=details_url(sid),
                      spc_filename=str(member)[:300], strategy="ROM sequence")
+        # Search lists submissions even when their keys are ambiguous or absent.
+        # Reuse the metadata object without changing ROM matching decisions.
+        if isinstance(title, str) and title.strip():
+            catalog.search_tracks.append(track)
         for key in keys:
             if not isinstance(key, str) or not re.fullmatch("[0-9a-f]{64}", key):
                 continue

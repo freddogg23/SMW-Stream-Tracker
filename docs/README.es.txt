@@ -1,5 +1,5 @@
 SMW STREAM TRACKER - GUÍA COMPLETA DE CONFIGURACIÓN
-Versión 2.0.0
+Versión 3.1.0 (Windows)
 
 IDIOMAS
 English: README.en.txt
@@ -9,20 +9,17 @@ Français: README.fr.txt
 Deutsch: README.de.txt
 Português (Brasil): README.pt-BR.txt
 
-COMPATIBILIDAD CON MACOS
+NOVEDADES DE LA VERSIÓN 3.1.0
 
-SMW Stream Tracker ahora usa rutas nativas de Mac y dispone de compilaciones
-para Apple Silicon (arm64) e Intel (x86_64). Descarga el DMG correspondiente y
-arrastra la aplicación a Aplicaciones. Los datos del tracker se guardan en:
-~/Library/Application Support/SMWStreamTracker
-
-Configuración de conexión y emulador descarga las versiones oficiales para Mac
-de SNI, QUsb2Snes y RetroArch, incluido el núcleo bsnes-mercury correcto.
-LiveSplit clásico solo funciona en Windows, por lo que la versión para Mac
-incluye ventanas sincronizadas para los temporizadores de juego y nivel,
-además de game_timer.txt y level_timer.txt para OBS. El catálogo, los parches,
-los alias de emojis para FXPAK, la base de datos, los libros y los textos de OBS
-mantienen el mismo funcionamiento en Windows y Mac.
+* En la biblioteca, abre Pruebas de ROM e importa un archivo .smc o .sfc
+  listo para jugar. Agrupa las pruebas por creador. Durante una prueba,
+  pulsa Ctrl+Shift+F9 para informar de un problema.
+* Busca canciones en el panel, guarda listas y activa la reproducción
+  aleatoria o en bucle. Para escuchar música necesitas conexión a Internet.
+* En Configuración, abre OBS y copia la ruta de now_playing.txt. Usa ese
+  archivo en una fuente de texto de OBS para mostrar la canción actual.
+* Al iniciar el panel, la aplicación prepara la biblioteca, Mi Tracker y
+  Configuración para que se abran más rápido la primera vez.
 
 NOVEDADES DE LA VERSIÓN 2.0.0
 
@@ -351,7 +348,7 @@ USAR LOS ARCHIVOS DE TEMPORIZADOR EN OBS O STREAMLABS
 5. Activa Leer desde archivo y selecciona game_timer.txt.
 6. Añade otra fuente Texto y selecciona level_timer.txt.
 7. Configura fuente, color, contorno, alineación y tamaño.
-8. Si quieres, repite con hack_name.txt, author.txt, exits.txt, level_deaths.txt o total_deaths.txt.
+8. Si quieres, repite con hack_name.txt, author.txt, exits.txt, now_playing.txt, level_deaths.txt o total_deaths.txt.
 
 Muertes del nivel conserva los reintentos y se reinicia al comenzar un nivel
 distinto. Muertes totales se guarda por separado para cada ROM y archivo Mario

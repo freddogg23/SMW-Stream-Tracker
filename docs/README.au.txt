@@ -1,5 +1,5 @@
 SMW STREAM TRACKER - THE RIDGY-DIDGE SETUP YARN
-Version 2.0.0
+Version 3.1.0 (Windows)
 
 G'day, mate. You've found the Australian guide: all the useful setup details,
 a healthy serve of local lingo, and absolutely no drop bears hiding in the
@@ -13,19 +13,16 @@ Français: README.fr.txt
 Deutsch: README.de.txt
 Português (Brasil): README.pt-BR.txt
 
-MAC SUPPORT — FAIR DINKUM, MATE
+WHAT'S NEW IN VERSION 3.1.0, MATE
 
-SMW Stream Tracker now has proper Mac paths and Mac builds for Apple Silicon
-(arm64) and Intel (x86_64). Grab the matching DMG and drag the app into
-Applications. Your tracker gear lives safely in:
-~/Library/Application Support/SMWStreamTracker
-
-Connection & Emulator Setup grabs the official Mac versions of SNI,
-QUsb2Snes, and RetroArch, including the right bsnes-mercury core. Classic
-desktop LiveSplit is Windows-only, so the Mac app supplies synchronized Game
-Timer and Level Timer windows plus game_timer.txt and level_timer.txt for OBS.
-The catalogue, patching, FXPAK emoji aliases, database, workbooks, and OBS text
-files all work the same way. Crikey, that saves a bit of mucking about!
+* Head to ROM Testing in the game library and pick a playable .smc or .sfc.
+  Group tests by creator. Press Ctrl+Shift+F9 during a test to log an issue.
+* Find a tune on the dashboard, save a playlist and give shuffle or repeat
+  a go. You'll need an internet connection for playback.
+* Open OBS in the tracker settings and copy the path for now_playing.txt.
+  Point an OBS text source at that file to show the current song.
+* While the dashboard starts, the tracker gets the library, your tracker
+  page and settings ready so they open faster the first time.
 
 WHAT'S NEW IN VERSION 2.0.0, MATE
 
@@ -396,7 +393,7 @@ USE THE TIMER TEXT FILES IN OBS OR STREAMLABS
 5. Enable Read from file and choose game_timer.txt.
 6. Add another Text source and choose level_timer.txt.
 7. Set your font, colour, outline, alignment, and size.
-8. Repeat for hack_name.txt, author.txt, exits.txt, level_deaths.txt, or total_deaths.txt if you fancy.
+8. Repeat for hack_name.txt, author.txt, exits.txt, now_playing.txt, level_deaths.txt, or total_deaths.txt if you fancy.
 
 Level Deaths hangs onto every retry until you crack into a different level.
 Total Deaths remembers every ROM and Mario A, B, or C save file, so it won't

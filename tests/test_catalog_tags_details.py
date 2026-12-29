@@ -271,7 +271,7 @@ class CatalogTagsAndDetailsTests(unittest.TestCase):
         self.assertIn('"<MouseWheel>"', popup_source)
         self.assertIn('"<Button-4>"', popup_source)
         self.assertIn('"<Button-5>"', popup_source)
-        self.assertIn("canvas.yview_scroll(units, \"units\")", popup_source)
+        self.assertIn("smw_motion.scroll_units(canvas, units)", popup_source)
         self.assertIn("return \"break\"", popup_source)
         viewer_source = ast.get_source_segment(
             source,

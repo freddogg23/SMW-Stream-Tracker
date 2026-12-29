@@ -4,6 +4,8 @@ import inspect
 from pathlib import Path
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 
@@ -236,9 +238,11 @@ class ObsTextFileTests(unittest.TestCase):
                     "achievements.txt",
                     "level_timer.txt",
                     "game_timer.txt",
+                    "now_playing.txt",
                     "streamerbot_level_events.txt",
                 },
             )
+            self.assertEqual((output_folder / "now_playing.txt").read_bytes(), b"")
             self.assertEqual(
                 existing_hack_name.read_text(encoding="utf-8"),
                 "Keep this value",
@@ -309,6 +313,7 @@ class ObsTextFileTests(unittest.TestCase):
             self.assertEqual(app.output_folder_var.get(), str(output_folder))
             self.assertEqual(app.config["output_folder"], str(output_folder))
             for filename in (
+                "now_playing.txt",
                 "hack_name.txt",
                 "author.txt",
                 "exits.txt",
@@ -316,6 +321,144 @@ class ObsTextFileTests(unittest.TestCase):
                 "total_deaths.txt",
             ):
                 self.assertTrue((output_folder / filename).is_file())
+
+    def test_music_selection_and_format(self):
+        music = self.tracker.obs_music
+        game = {"title": "Game track", "author": "Porter"}
+        player = {"title": "  Another\ntrack ", "subtitle": "Artist", "playing": True, "ready": True}
+        self.assertEqual(music.track(player, game), ("Another track", "Artist"))
+        for override in ({"playing": False}, {"ready": False}, {"title": ""},
+                         {"verification_required": True}, {"updated_at": time.time() - 10}):
+            self.assertEqual(music.track({**player, **override}, game), ("Game track", "Porter"))
+        self.assertEqual(music.render("{title}{credit}", "Track", ""), "Track")
+        self.assertEqual(music.render(r"{title}\n{artist}", "Track", "Artist"), "Track\nArtist")
+        self.assertEqual(music.render("Now playing {title}", "", "Artist"), "")
+        for template in ("{artist}", "{title}{unknown}", "{title.__class__}",
+                         "{title!s}", "{title:100000}", "{title", None):
+            self.assertFalse(music.valid_format(template))
+            self.assertEqual(music.render(template, "Track", "Artist"), "Track — Artist")
+
+    def assert_file_becomes(self, path, value):
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            if path.is_file() and path.read_text(encoding="utf-8") == value:
+                return
+            time.sleep(.02)
+        self.assertEqual(path.read_text(encoding="utf-8"), value)
+
+    def test_music_text_follows_player_and_live_game_without_obs_server(self):
+        tracker = self.tracker
+        app = tracker.TrackerApp.__new__(tracker.TrackerApp)
+        app.shutdown_in_progress = False
+        app.current_hack_record = {}
+        app._retroachievements_overview_summary = {}
+        app.obs_widget_completed_exits = 0
+        app.obs_widget_total_exits = None
+        app.connection_is_connected = True
+        app.app_language = "en"
+        app._translate_ui_text = lambda text: text
+        app.live_music = mock.Mock()
+        app.live_music.game.current.return_value = {"title": "Fête", "author": "Álex"}
+        app.worker = None
+        app.obs_widget_server = None
+        app.obs_widget_state_lock = threading.Lock()
+        app.obs_widget_state = {}
+        app._obs_music_display = None
+        app.smwcentral_spc_native_state = {}
+        for name in ("author", "game", "exits", "death_counter", "total_death_counter",
+                     "game_timer", "level_timer", "obs_music_preview", "obs_music_path"):
+            var = mock.Mock()
+            var.get.return_value = ""
+            setattr(app, name + "_var", var)
+
+        with tempfile.TemporaryDirectory() as folder, mock.patch.dict(
+            tracker.DEFAULT_CONFIG, output_folder=folder
+        ):
+            app.config = {"output_folder": ""}
+            path = Path(folder) / "now_playing.txt"
+            app.obs_music_output = tracker.obs_music.NowPlayingOutput()
+            try:
+                app._refresh_obs_widget_state()
+                self.assert_file_becomes(path, "Fête — Álex")
+                app.obs_music_preview_var.set.assert_called_with("Fête — Álex")
+                app.obs_music_path_var.set.assert_called_with(str(path))
+                app._refresh_obs_widget_state()
+                app.obs_music_preview_var.set.assert_called_once()
+                app.config["obs_music_text_format"] = "{title}"
+                app._refresh_obs_widget_state()
+                self.assert_file_becomes(path, "Fête")
+                app.config["output_folder"] = str(Path(folder) / "custom")
+                app._refresh_obs_widget_state()
+                self.assert_file_becomes(path, "")
+                path = path.parent / "custom" / path.name
+                self.assert_file_becomes(path, "Fête")
+                app.smwcentral_spc_native_state = dict(ready=True, playing=True, title="Radio")
+                app._refresh_obs_widget_state()
+                self.assert_file_becomes(path, "Radio")
+                app.live_music.game.current.return_value = {"title": "Next area"}
+                app.smwcentral_spc_native_state["playing"] = False
+                app._refresh_obs_widget_state()
+                self.assert_file_becomes(path, "Next area")
+                app.connection_is_connected = False
+                app._refresh_obs_widget_state()
+                self.assert_file_becomes(path, "")
+                app.obs_music_preview_var.set.assert_called_with("Waiting for a song")
+                app.smwcentral_spc_native_state["playing"] = True
+                app._refresh_obs_widget_state()
+                self.assert_file_becomes(path, "Radio")
+            finally:
+                app.obs_music_output.close()
+            self.assert_file_becomes(path, "")
+
+    def test_music_retries_a_locked_file(self):
+        music = self.tracker.obs_music
+        write = music._write
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "now_playing.txt"
+            output = music.NowPlayingOutput()
+            try:
+                with mock.patch.object(music, "_write") as attempt:
+                    def write_after_failure(path, text):
+                        if attempt.call_count == 1:
+                            raise PermissionError("locked")
+                        write(path, text)
+                    attempt.side_effect = write_after_failure
+                    output.update(path, "Track")
+                    self.assert_file_becomes(path, "Track")
+                    self.assertEqual(attempt.call_count, 2)
+                    self.assertEqual(output.error, "")
+            finally:
+                output.close()
+
+    def test_obs_music_card_shows_path_and_copies_it(self):
+        tracker = self.tracker
+        try:
+            root = tracker.tk.Tk()
+        except tracker.tk.TclError as exc:
+            self.skipTest(str(exc))
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        app = tracker.TrackerApp.__new__(tracker.TrackerApp)
+        app.root = root
+        app._ui_px = int
+        app.config = {"output_folder": "My OBS folder"}
+        app.app_language = "en"
+        app._translate_ui_text = lambda text: text
+        expected = str(Path("My OBS folder") / "now_playing.txt")
+        app.obs_music_preview_var = tracker.tk.StringVar(root, "Track")
+        app.obs_music_path_var = tracker.tk.StringVar(root, expected)
+        app._build_obs_music_card(root, 0)
+        card, = root.grid_slaves()
+        copy, = card.grid_slaves(row=0, column=1)
+        preview, = card.grid_slaves(row=1)
+        app.obs_music_preview_var.set("Another track")
+        self.assertEqual(preview.cget("text"), "Another track")
+        with mock.patch.object(root, "clipboard_clear"), mock.patch.object(root, "clipboard_append") as append:
+            copy.invoke()
+            append.assert_called_once_with(expected)
+        for lang in tracker.SETUP_GUIDE_TRANSLATIONS:
+            app.app_language = lang
+            self.assertNotEqual(app._setup_guide_text("obs_now_playing"), "obs_now_playing")
 
 
 if __name__ == "__main__":

@@ -98,6 +98,7 @@ class RoutingTests(unittest.TestCase):
 
     def test_sideways_drag_keeps_row_and_edge_scroll_uses_current_canvas_position(self):
         editor = StarRoadEditor(self.app, {})
+        editor.px = round
         canvas, view = editor.canvas, editor.view
         canvas.winfo_rooty.return_value = 50
         canvas.winfo_height.return_value = 550
@@ -107,17 +108,79 @@ class RoutingTests(unittest.TestCase):
         view.px = round
         editor.press = ("music", "se", 200, 641)
         editor.press_root_y = 591
+        editor._press_scroll = canvas.canvasy.return_value = 100
         editor.pointer = (408, 592)
         editor._preview = Mock()
-        editor._scroll()
+        editor._motion_frame()
         canvas.yview_scroll.assert_not_called()
+        self.assertIsNone(editor.motion_job)
         for y, dy in ((599, 18), (57, -18)):
+            editor.press = ("music", "se", 200, 350)
             editor.press_root_y = 300
             editor.pointer = (408, y)
-            canvas.canvasy.side_effect = [100, 100+dy]
-            editor._scroll()
+            canvas.canvasy.return_value = 100
+            canvas.yview_scroll.reset_mock()
+            with patch("smw_dashboard_editor.time") as clock:
+                clock.monotonic.return_value = 10
+                editor._motion_frame()
+                self.assertIsNotNone(editor.motion_job)
+                canvas.yview_scroll.assert_not_called()
+                clock.monotonic.return_value += .175 + .030
+                canvas.canvasy.return_value += dy
+                editor._motion_frame()
+            canvas.yview_scroll.assert_called_once_with(dy, "units")
             event = editor._preview.call_args.args[0]
             self.assertEqual((event.x, event.y), (403, y+50+dy))
+        editor.interrupt()
+        self.assertIsNone(editor.motion_job)
+
+    def test_pointer_bursts_share_one_frame_and_drop_uses_latest_position(self):
+        editor = StarRoadEditor(self.app, {})
+        editor.draw_handles, editor._edited = Mock(), Mock()
+        editor.px = round
+        view = editor.view
+        view._size = (1540, 900, .8, True, False, editor.layout)
+        view.s, view.boxes, _ = board_layout(*view._size)
+        view.px = round
+        view.winfo_rootx.return_value = 0
+        editor.canvas.winfo_rooty.return_value = 0
+        editor.canvas.winfo_height.return_value = 2000
+        editor.canvas.canvasy.return_value = 0
+        x, y, w, h = view.boxes["stats"]
+        start = SimpleNamespace(x=x+2, y=y+h-2, y_root=y+h-2)
+        editor._press(start)
+        editor._preview = Mock()
+        for dx in range(1, 201):
+            editor._motion(SimpleNamespace(x_root=start.x+dx, y_root=start.y))
+        editor.root.after.assert_called_once()
+        delay, draw = editor.root.after.call_args.args
+        self.assertEqual(delay, 8)
+        draw()
+        self.assertEqual(editor._preview.call_args.args[0].x, start.x+200)
+        end = SimpleNamespace(x_root=start.x+300, y_root=start.y)
+        editor._motion(end)
+        editor.canvas.canvasy.return_value = 50
+        expected = editor._proposal(SimpleNamespace(x=end.x_root, y=start.y+50))
+        editor._release(end)
+        self.assertEqual(editor.layout, expected)
+        self.assertIsNone(editor.motion_job)
+        editor.root.after_cancel.assert_called_once()
+
+    def test_motion_within_one_grid_cell_does_not_restart_preview(self):
+        editor = StarRoadEditor(self.app, {})
+        view = editor.view
+        view._size = (1540, 900, .8, True, False, editor.layout)
+        view.s, view.boxes, _ = board_layout(*view._size)
+        editor.start_boxes = view.boxes
+        editor.press = ("stats", "", 250, 300)
+        editor._draw_alignment = Mock()
+        editor._proposal = Mock(return_value=None)
+        for x in range(250, 261):
+            editor._preview(SimpleNamespace(x=x, y=300))
+        editor._proposal.assert_called_once()
+        editor._draw_alignment.assert_called_once()
+        editor._preview(SimpleNamespace(x=310, y=300))
+        self.assertEqual(editor._proposal.call_count, 2)
 
     def test_live_preview_does_not_accumulate_width_or_edit_the_saved_layout(self):
         editor = StarRoadEditor(self.app, {})

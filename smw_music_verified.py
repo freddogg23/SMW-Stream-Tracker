@@ -55,6 +55,7 @@ class SequenceCatalog(dict):
     """Leave dictionary keys and ambiguous values unchanged for existing readers."""
     def __init__(self, source=()):
         super().__init__(source)
+        self.search_tracks = getattr(source, "search_tracks", [])
         self.agreed = getattr(source, "agreed", {})
         self.verified = getattr(source, "verified", {})
         self.published = getattr(source, "published", False)
@@ -64,6 +65,7 @@ class SequenceCatalog(dict):
         # An identical set of ordinary keys can have new or withdrawn labels.
         if isinstance(other, SequenceCatalog) and (
                 self.published != other.published or self.preview != other.preview
+                or self.search_tracks != other.search_tracks
                 or self.verified != other.verified
                 or self.agreed != other.agreed):
             return False

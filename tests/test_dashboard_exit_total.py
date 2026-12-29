@@ -4,7 +4,9 @@ from pathlib import Path
 import queue
 import sys
 import time
+import tkinter as tk
 import unittest
+from unittest.mock import Mock, call
 
 
 MODULE_PATH = (
@@ -38,6 +40,98 @@ class DashboardExitTotalTests(unittest.TestCase):
         worker.update_title_files = lambda *_args, **_kwargs: None
         worker.log = lambda *_args, **_kwargs: None
         return worker, events
+
+    def make_event_app(self):
+        """Exercise real StringVar traces without a window, profile or device."""
+        app = self.tracker.TrackerApp.__new__(self.tracker.TrackerApp)
+        app.root = tk.Tcl()
+        app.root.after = lambda *_: None
+        app.config = {}
+        app.main_ui_scale = 1
+        app.event_queue = queue.Queue()
+        app.stream_dashboard_room_number = None
+        app.stream_dashboard_progress_structure = "exits"
+        app.streamerbot_last_exit_count = None
+        app.streamerbot_last_game_identity = None
+        app.streamerbot_last_game_timer_running = False
+        for name in ("exits", "game_timer", "level_timer", "game", "author", "difficulty",
+                     "hack_type", "smwc_rating", "stream_dashboard_current_exit",
+                     "stream_dashboard_progress"):
+            setattr(app, name + "_var", tk.StringVar(app.root))
+        app.appearance_var = tk.StringVar(app.root, "dark")
+        app.stream_dashboard_timeline_canvas = Mock()
+        app.stream_dashboard_timeline_canvas.winfo_width.return_value = 860
+        app._timeline_marker_photo = Mock(return_value=None)
+        app._format_ui_text = lambda fmt, **kwargs: fmt.format(**kwargs)
+        app._translate_ui_text = str
+        app._refresh_obs_widget_state = Mock()
+        app._dispatch_streamerbot_event = Mock()
+        app._handle_hot_potato_exits = Mock()
+        app._refresh_non_smw_dashboard_mode = Mock()
+        app._remember_last_launched_hack = Mock()
+        app.game_toggle_button = Mock()
+        app.level_toggle_button = Mock()
+        app.both_toggle_button = Mock()
+        for var in (app.exits_var, app.game_timer_var):
+            token = var.trace_add("write", lambda *_: app._refresh_session_timeline())
+            self.addCleanup(var.trace_remove, "write", token)
+        return app
+
+    def test_duplicate_samples_skip_redraws_without_losing_exit_events(self):
+        app = self.make_event_app()
+        for count, total in [(1, 8)] * 10 + [(1, 10), (2, 10), (4, 10), (4, 10)]:
+            app.event_queue.put(dict(type="exits", completed=count, total=total, room_number=7))
+        app.process_events()
+        self.assertEqual(app.stream_dashboard_timeline_canvas.delete.call_count, 4)
+        self.assertEqual(app.stream_dashboard_current_exit_var.get(), "4 / 10")
+        self.assertEqual(app.stream_dashboard_progress_var.get(), "40%")
+        self.assertEqual((app.obs_widget_completed_exits, app.obs_widget_total_exits), (4, 10))
+        self.assertEqual(app._handle_hot_potato_exits.call_count, 14)
+        self.assertEqual(app._dispatch_streamerbot_event.call_args_list, [
+            call(kind, {"exitsGained": new - old, "previousExits": old, "currentExits": new})
+            for old, new in ((1, 2), (2, 4))
+            for kind in ("exit_collected", "level_completed")
+        ])
+
+    def test_room_number_updates_even_if_exit_count_is_unchanged(self):
+        app = self.make_event_app()
+        app.stream_dashboard_progress_structure = "rooms"
+        for room, display in ((0x105, "105"), (0x106, "106"), ("262", "106"), (None, "—")):
+            app.event_queue.put(dict(type="exits", completed=0, total="Unknown", room_number=room))
+            app.process_events()
+            self.assertEqual(app.stream_dashboard_current_exit_var.get(), display)
+        self.assertEqual(app.stream_dashboard_timeline_canvas.delete.call_count, 3)
+        self.assertIsNone(app.obs_widget_total_exits)
+
+    def test_same_exit_text_after_challenge_handoff_uses_new_game(self):
+        app = self.make_event_app()
+        app.config.update(mario_kaizo_challenge_active=True, mario_kaizo_challenge_target_levels=20,
+                          mario_kaizo_challenge_completed_levels=5,
+                          mario_kaizo_challenge_playlist=[{"title": "Second", "catalog_key": "two"}])
+        for title, key, expected in (("First", "one", "5 / 20"), ("Second", "two", "7 / 20")):
+            app.event_queue.put(dict(type="game", title=title, catalog_key=key, completed=2, total=8))
+            app.event_queue.put(dict(type="exits", completed=2, total=8))
+            app.process_events()
+            self.assertEqual(app.stream_dashboard_current_exit_var.get(), expected)
+
+    def test_equal_timer_text_still_updates_running_state_and_streamerbot(self):
+        app = self.make_event_app()
+        level_writes = Mock()
+        token = app.level_timer_var.trace_add("write", level_writes)
+        self.addCleanup(app.level_timer_var.trace_remove, "write", token)
+        for running, level in ((False, "00:05"), (True, "00:05"), (True, "00:06"), (False, "00:06")):
+            app.event_queue.put(dict(type="timers", game="00:25", level=level,
+                                     game_running=running, level_running=running))
+        app.process_events()
+        self.assertEqual(app.stream_dashboard_timeline_canvas.delete.call_count, 1)
+        self.assertEqual(level_writes.call_count, 2)
+        self.assertEqual(app.level_timer_var.get(), "00:06")
+        self.assertEqual(app.game_timer_var.get(), "00:25")
+        self.assertIn("Start Game Timer", app.game_toggle_button.configure.call_args.kwargs["text"])
+        self.assertEqual(app._dispatch_streamerbot_event.call_args_list, [
+            call("game_timer_started", {"gameTimerRunning": True, "levelTimerRunning": True}),
+            call("game_timer_finished", {"gameTimerRunning": False, "levelTimerRunning": False}),
+        ])
 
     def test_catalog_launch_command_carries_known_game_and_rom_path(self):
         worker, _events = self.make_worker()

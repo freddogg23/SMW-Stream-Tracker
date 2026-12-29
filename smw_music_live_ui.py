@@ -241,7 +241,8 @@ class LiveMusicUI:
         window.transient(owner or app.root)
         window.columnconfigure(0, weight=1)
         window.rowconfigure(0, weight=1)
-        canvas = tk.Canvas(window, bg=colors["window"], bd=0, highlightthickness=0)
+        import smw_motion
+        canvas = tk.Canvas(window, bg=colors["window"], bd=0, highlightthickness=0, yscrollincrement=1)
         canvas.grid(row=0, column=0, sticky="nsew")
         from smw_star_theme import Card, constellation
         bar = getattr(app, "_themed_scrollbar", tk.Scrollbar)(window, orient="vertical", command=canvas.yview)
@@ -260,7 +261,8 @@ class LiveMusicUI:
                 canvas.yview_moveto(0)
         canvas.bind("<Configure>", resize)
         frame.bind("<Configure>", resize)
-        window.bind("<MouseWheel>", lambda e: canvas.yview_scroll(-int(e.delta / 120), "units"))
+        window.bind("<MouseWheel>", lambda e: smw_motion.scroll_units(
+            canvas, smw_motion.wheel_units(e, max(1, canvas.winfo_height()//10))))
         viewer = ChannelView()
         enabled = tk.BooleanVar(window, self.sharing.status()["enabled"])
         login = tk.StringVar(window)
@@ -509,7 +511,7 @@ class LiveMusicUI:
         window.minsize(min(width, max(px(420), forget_login.winfo_reqwidth() + px(220))),
                        min(height, px(320)))
         window.resizable(True, True)
-        if owner and owner.grab_current() == owner:
+        if owner and str(owner.tk.call("grab", "current", owner)) == str(owner):
             window.grab_set()
             window.bind("<Destroy>", lambda event: owner.grab_set()
                         if event.widget is window and owner.winfo_exists() else None, add="+")

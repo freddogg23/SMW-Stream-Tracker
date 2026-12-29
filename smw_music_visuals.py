@@ -1,17 +1,28 @@
 """Dashboard picture disc and waveform. Only the Tk thread touches the canvas."""
 from __future__ import annotations
 
+import math
 import threading
 import time
 from collections import deque
 
+from PIL import Image, ImageDraw
+
+try:
+    import numpy as np
+except ImportError:  # Minimal source checkouts can still use the Pillow renderer.
+    np = None
+
 from smw_music_artwork import COVER_RETRY_SECONDS, load_cover, original_game
 from smw_music_meter import MusicMeter
+from smw_motion import FRAME_SECONDS, frame_delay
 from smw_star_road_art import PictureDisc
 
 
-MAX_BARS = 155
+MAX_HISTORY_SECONDS = 18
+PIXELS_PER_SECOND = 156
 RECORD_RPM = 25
+LEVEL_SECONDS = 1 / 30
 
 
 class CoverRequests:
@@ -55,30 +66,164 @@ class CoverRequests:
 
 
 class Envelope:
-    """Fast attack with a moving loudness reference so quieter beats still show."""
+    """Keep a timed level history so a late UI frame doesn't slow the wave."""
 
     def __init__(self):
         self.reset()
 
     def reset(self):
-        self.reference = .04
-        self.history = deque([0.] * MAX_BARS, maxlen=MAX_BARS)
-        self.quiet = MAX_BARS
+        self.reference = .025
+        self.fast = self.clock = 0.
+        self.accent = self.pulse = 0.
+        self.last_peak = None
+        self.last_reading = None
+        self.history = deque([0.], maxlen=math.ceil((MAX_HISTORY_SECONDS+.4)/(FRAME_SECONDS/2)))
+        self.times = deque([0.], maxlen=self.history.maxlen)
 
-    def sample(self, peak):
-        peak = peak if peak > .001 else 0.
-        if not peak and self.quiet >= self.history.maxlen:
+    def sample(self, peak, elapsed=LEVEL_SECONDS):
+        if elapsed > .25:
+            # Don't stretch an old beat across a suspended or hidden window.
+            self.reset()
+            if not peak:
+                return True
+            elapsed = FRAME_SECONDS
+        if elapsed <= 0:
             return False
-        self.quiet = 0 if peak else self.quiet+1
-        if self.quiet == self.history.maxlen:
-            # Clear the short release tail as the last peak leaves the edge.
+        dt = elapsed
+        self.clock += dt
+        peak = min(1., peak) if math.isfinite(peak) and peak > .001 else 0.
+        if peak:
+            self.last_peak = self.clock
+        elif self.last_peak is None:
+            # Bound interpolation to the most recent silent frame. Otherwise
+            # the first beat after a long wait lights up the whole history.
+            self.times[0] = self.clock
+            return False
+        elif self.clock-self.last_peak > MAX_HISTORY_SECONDS+.4:
             self.reset()
             return True
-        attack = max(0., peak - self.reference)
-        self.reference = max(.008, .91*self.reference + .09*peak)
-        amplitude = min(1., (.56*peak + .76*attack) / self.reference)
-        self.history.appendleft(max(amplitude, .62*self.history[0]) if self.quiet < 10 else 0.)
+
+        # Separate quick attacks from the sustained level. Leave headroom for
+        # accents even in loud passages, and adapt to quieter recordings.
+        rise = max(0., peak-self.fast)
+        self.fast += (peak-self.fast) * (1-math.exp(-dt/.055))
+        self.reference = max(.004, self.reference + (peak-self.reference) * (1-math.exp(-dt/.38)))
+        # Preserve the fine peaks inside a sustained note. The slower
+        # accent gives the whole strip a small lift on stronger attacks.
+        attack = max(0., rise/self.reference - .035)
+        self.accent = max(min(1., 2.5*attack), self.accent*math.exp(-dt/.085))
+        self.pulse += (self.accent-self.pulse) * (1-math.exp(-dt/.042))
+        # Some Windows endpoints hold the same peak for several polls.
+        # Keep a single point for that reading and interpolate to the next
+        # one instead of drawing a flat ledge followed by an abrupt drop.
+        if peak and peak == self.last_reading and self.clock-self.times[0] < .075:
+            return True
+        self.last_reading = peak
+        dt = self.clock-self.times[0]
+        target = .28*peak/self.reference + 1.1*attack
+        if target > .55:
+            # Compress the tallest peaks gradually so loud passages keep
+            # their outline instead of clipping against the strip edge.
+            target = 1. - .45*math.exp(-1.9*(target-.55))
+        previous = self.history[0]
+        response = .004 if target > previous else (.0075 if peak else .038)
+        level = target + (previous-target)*math.exp(-dt/response)
+        self.history.appendleft(level if level > .003 else 0.)
+        self.times.appendleft(self.clock)
         return True
+
+
+class Waveform:
+    """Mirror timestamped peaks into a continuous filled waveform."""
+
+    def __init__(self, width, height, px, light):
+        self.size = width, height
+        # Sample density is a property of the display pixels. Scaling the
+        # time axis with the UI enlarged each reading on high-DPI screens.
+        self.duration = min(MAX_HISTORY_SECONDS, max(1.1, width/PIXELS_PER_SECOND))
+        # Draw only the upper half. Mirror the same coverage on odd and
+        # even strip heights so the outline stays centered.
+        self.half = (height+1)//2
+        self.scale = 2
+        self.span = width*self.scale
+        self.depth = self.half*self.scale
+        strip = Image.new("RGB", (3, 1))
+        strip.putdata([(85, 65, 181), (135, 59, 175), (19, 105, 135)] if light else
+                      [(178, 170, 255), (232, 175, 255), (112, 238, 222)])
+        self.ink = strip.resize(self.size, Image.Resampling.BILINEAR)
+        self.backdrop = None
+        if np is not None:
+            # Sample edges as well as centers so subpixel movement doesn't
+            # make a narrow peak disappear between columns.
+            self.offsets = np.arange(2*width+1) * (self.duration/(2*width))
+            self.rows = np.arange(self.half, dtype=np.float32)[:, None]+.5
+            self.coverage = np.empty((self.half, width), dtype=np.float32)
+
+    def _outline(self, envelope, age):
+        # Place each *measured* peak at its actual time. Moving the entire
+        # outline by the elapsed time preserves brief attacks between frames.
+        floor = self.depth-1
+        speed = self.span/self.duration
+        now = envelope.clock + age
+        lift = .25*envelope.pulse
+        points = []
+        for stamp, level in zip(envelope.times, envelope.history):
+            x = round((now-stamp)*speed)
+            amplitude = level**.45
+            amplitude += lift*amplitude*(1-amplitude)
+            y = round(floor*(1-amplitude))
+            if not points and x > 0:
+                points.append((0, y))
+            points.append((x, y))
+            if x >= self.span:
+                break
+        return points
+
+    def _mask(self, envelope, age):
+        # Draw the filled region directly by column. At 4K this avoids
+        # redrawing and resampling a double-resolution polygon every tick.
+        times = np.fromiter(reversed(envelope.times), float)
+        amplitudes = np.fromiter(reversed(envelope.history), float)**.45
+        amplitudes += .25*envelope.pulse*amplitudes*(1-amplitudes)
+        samples = np.interp(envelope.clock+age-self.offsets, times, amplitudes, left=0.)
+        top = (1-samples)*(self.half-.55)
+        left, middle, right = top[:-1:2], top[1::2], top[2::2]
+        low = np.minimum(middle, np.minimum(left, right))
+        high = np.maximum(middle, np.maximum(left, right))
+        center = .5*middle + .25*(low+high)
+        # Antialias the slope over its actual vertical span in this pixel.
+        coverage = self.coverage
+        np.subtract(self.rows, center.astype(np.float32), out=coverage)
+        coverage *= (255/(1+high-low)).astype(np.float32)
+        coverage += 127.5
+        np.clip(coverage, 0, 255, out=coverage)
+        upper = coverage.astype(np.uint8)
+        return Image.fromarray(np.concatenate((upper, upper[:self.size[1]//2][::-1])))
+
+    def _pillow_mask(self, envelope, age):
+        width, height = self.size
+        half = Image.new("L", (self.span, self.depth))
+        draw = ImageDraw.Draw(half)
+        floor = self.depth-1
+        draw.line((0, floor, self.span, floor), fill=255)
+        if envelope.last_peak is not None:
+            points = self._outline(envelope, age)
+            draw.polygon([(0, floor), *points, (points[-1][0], floor)], fill=255)
+        half = half.resize((width, self.half), Image.Resampling.BILINEAR)
+        alpha = Image.new("L", self.size)
+        alpha.paste(half, (0, 0))
+        alpha.paste(half.transpose(Image.Transpose.FLIP_TOP_BOTTOM), (0, height-self.half))
+        return alpha
+
+    def frame(self, envelope, age=0.):
+        alpha = self._mask(envelope, age) if np is not None else self._pillow_mask(envelope, age)
+        if self.backdrop is not None:
+            # Compositing against the original card here avoids Tk having
+            # to reprocess the changing transparent region at 120 Hz.
+            return Image.composite(self.ink, self.backdrop, alpha)
+        frame = self.ink.copy()
+        frame.putalpha(alpha)
+        return frame
 
 
 def playing_game(app, song, url, inline):
@@ -106,34 +251,50 @@ class MusicVisuals:
         self.cover_retry = None
         self.pending = self.playing = self.monitoring = False
         self.last_tick = self.last_sound = 0.
+        self.last_sample = None
+        self.next_frame = None
+        self.surface = None
         self.clear_drawing()
 
     def clear_drawing(self):
         self.record = None
-        self.bars = []
+        self.wave_strip = None
 
     def wave(self, left, right, y, height):
         board = self.board
-        p = board.px
-        count = min(MAX_BARS, max(19, round((right-left)/p(6))))
-        self.wave_height = max(1, height)
-        self.wave_y = y
-        tints = (("#5541b5", "#873baf", "#136987") if getattr(board, "light", False)
-                 else ("#acaafa", "#d2aeff", "#93d9fa"))
-        for i in range(count):
-            x = left+(i+.5)*(right-left)/count
-            color = tints[3*i//count]
-            line = board.create_line(x, y-1, x, y+1, fill=color, width=p(3),
-                                     capstyle="round", tags=board.group)
-            self.bars.append((line, x))
-        self._paint_wave()
+        top = math.ceil(y-height)
+        strip = Waveform(max(1, round(right-left)), max(1, math.floor(y+height)-top),
+                         board.px, getattr(board, "light", False))
+        if self.surface is not None:
+            x, y, surface = self.surface
+            u, v = round(left-x), top-y
+            w, h = strip.size
+            strip.backdrop = surface.crop((u, v, u+w, v+h)).convert("RGB")
+        self.wave_strip = strip, board._image(left, top, strip.frame(self.envelope), animation="wave")
 
-    def _paint_wave(self):
-        history = self.envelope.history
-        # The newest sample is first. Every tick moves it one bar to the right.
-        for (line, x), level in zip(self.bars, history):
-            amplitude = 1 + (self.wave_height-1) * level
-            self.board.coords(line, x, self.wave_y-amplitude, x, self.wave_y+amplitude)
+    def _paint_wave(self, age=0.):
+        if self.wave_strip:
+            strip, photo = self.wave_strip
+            photo.paste(strip.frame(self.envelope, age))
+
+    def _update_wave(self, now):
+        samples = self.meter.read_samples(now)
+        if not samples and self.last_sample is None:
+            return
+        if not samples and now-self.last_sample > .035:
+            # A stalled or disconnected source must not sustain the last peak.
+            samples = [(now, 0.)]
+        redraw = self.envelope.last_peak is not None
+        for stamp, peak in samples:
+            dt = stamp-self.last_sample if self.last_sample is not None else FRAME_SECONDS
+            if dt <= 0:
+                continue
+            self.last_sample = stamp
+            if peak > .001:
+                self.last_sound = stamp
+            redraw |= self.envelope.sample(peak, dt)
+        if redraw:
+            self._paint_wave(now-self.last_sample)
 
     def _retry_if_due(self, now):
         if self.cover_retry is not None and now >= self.cover_retry:
@@ -164,6 +325,11 @@ class MusicVisuals:
                  app.smwcentral_spc_overlay_target_url if inline else url, source, pid)
         if track != self.track:
             self.envelope.reset()
+            if self.monitoring:
+                # A radio skip can keep the same player process and meter.
+                # Do not start the new track with its predecessor's peaks.
+                self.meter.read_samples(time.monotonic())
+            self.last_sample = None
             self.last_sound = 0.
             if self.track is None or track[:3] != self.track[:3]:
                 self.phase = 0
@@ -178,7 +344,13 @@ class MusicVisuals:
 
     def _schedule(self):
         if self.job is None and (self.pending or self.playing or self.monitoring):
-            interval = 33 if self.playing or self.monitoring else 100
+            # Run the record and waveform on one clock, even when the
+            # player is running before its audio meter becomes available.
+            if self.playing or self.monitoring:
+                self.next_frame, interval = frame_delay(self.next_frame, time.monotonic())
+            else:
+                self.next_frame = None
+                interval = 100
             self.job = self.board.after(interval, self._tick)
 
     def _tick(self):
@@ -186,6 +358,7 @@ class MusicVisuals:
         if not self.board.winfo_ismapped():
             self.hide()
             return
+        cover_changed = False
         if self.pending:
             result = self.requests.poll()
             if result and result[0] == self.game:
@@ -201,36 +374,41 @@ class MusicVisuals:
                     current, photo = self.record
                     updated = PictureDisc(self.board.base, current.size, self.cover)
                     self.record = updated, photo
-                    photo.paste(updated.frame(self.phase))
+                    cover_changed = True
         now = time.monotonic()
         self._retry_if_due(now)
         if self.monitoring:
-            peak = self.meter.read()
-            if peak > .001:
-                self.last_sound = now
-            if self.envelope.sample(peak):
-                self._paint_wave()
-        if self.record and (self.playing or now-self.last_sound < .25):
+            self._update_wave(now)
+        spinning = self.playing or now-self.last_sound < .25
+        if self.record and spinning:
             # Keep the fractional angle so irregular Tk frame intervals
             # don't make the label stutter. Ignore long gaps when suspended.
             elapsed = min(.1, max(0., now-self.last_tick))
             self.phase = (self.phase + elapsed * RECORD_RPM * 360 / 60) % 360
+        if self.record and (spinning or cover_changed):
             disc, photo = self.record
-            photo.paste(disc.frame(self.phase))
+            photo.paste(disc.frame(self.phase, label_only=True))
         self.last_tick = now
         self._schedule()
 
     def hide(self):
+        self.next_frame = None
+        self.last_sample = None
         if self.job is not None:
             self.board.after_cancel(self.job)
             self.job = None
         self.meter.select()
+        if self.monitoring:
+            self.envelope.reset()
+            self._paint_wave()
         self.playing = self.monitoring = False
+        self.last_sound = 0.
         if self.pending:
             self.requests.select("")
             self.game, self.pending = "", False
 
     def close(self):
+        self.surface = None
+        self.clear_drawing()
         self.hide()
         self.meter.close()
-        self.clear_drawing()

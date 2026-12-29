@@ -22,13 +22,45 @@ class Event:
 
 
 class RadioVerificationTests(unittest.TestCase):
+    def test_private_forms_do_not_share_or_clean_up_player_storage(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            webview = Mock()
+            window = webview.create_window.return_value
+            window.events = SimpleNamespace(before_load=Event(), closed=Event(), loaded=Event(),
+                                            before_show=Event(), shown=Event())
+            with patch.dict(sys.modules, webview=webview), patch.dict(tracker.os.environ), patch.object(
+                tracker, "SMWC_WEBVIEW_STORAGE_DIR", folder
+            ), patch.object(tracker, "_configure_windows_spc_player_identity"), patch.object(
+                tracker, "_enable_windows_dpi_awareness"
+            ):
+                for mode, auto in (("login", False), ("review", False), ("login", True),
+                                   ("browse", False), ("spc_player", False), ("radio", True)):
+                    with self.subTest(mode=mode, auto=auto):
+                        webview.start.reset_mock()
+                        self.assertEqual(tracker._run_smwcentral_webview(
+                            "https://www.smwcentral.net/?p=section&s=smwmusic",
+                            mode=mode, payload={"automatic_login": auto}), 0)
+                        webview.start.assert_called_once()
+                        options = webview.start.call_args.kwargs
+                        private = mode in ("login", "review") and not auto
+                        self.assertEqual(options["private_mode"], private)
+                        if private:
+                            self.assertNotIn("storage_path", options)
+                        else:
+                            expected = folder / "SPCPlayerCache" if mode in ("radio", "spc_player") else folder
+                            self.assertEqual(Path(options["storage_path"]), expected)
+
     def test_preload_waits_for_play_and_resumes_after_user_verification(self):
         self.run_verification(preload=True)
 
     def test_direct_play_opens_verification_once_and_resumes_without_another_click(self):
         self.run_verification(preload=False)
 
-    def run_verification(self, *, preload):
+    def test_queued_preview_waits_for_user_verification_before_continuing(self):
+        self.run_verification(preload=False, mode="spc_player")
+
+    def run_verification(self, *, preload, mode="radio"):
         with tempfile.TemporaryDirectory() as temp:
             folder = Path(temp)
             state = folder / "smw_tracker_spc_trial_state.json"
@@ -49,7 +81,9 @@ class RadioVerificationTests(unittest.TestCase):
                     return verifying.is_set()
                 if verifying.is_set():
                     injected_during_verification.append(script[:60])
-                if script == tracker._smwcentral_radio_javascript():
+                if script == tracker._smwcentral_radio_javascript() or (
+                        mode == "spc_player" and script == tracker._smwcentral_spc_player_javascript(
+                            "en", "#0F1B2D", True)):
                     activated.set()
                 if script == tracker._smwcentral_native_spc_state_javascript():
                     return {"ready": activated.is_set(), "title": "Test track"}
@@ -99,8 +133,8 @@ class RadioVerificationTests(unittest.TestCase):
                 tracker, "_configure_windows_spc_player_identity"
             ), patch.object(tracker, "_enable_windows_dpi_awareness"):
                 status = tracker._run_smwcentral_webview(
-                    "https://www.smwcentral.net/?p=section&s=smwmusic", mode="radio",
-                    payload={"preload": preload, "native_panel": True,
+                    "https://www.smwcentral.net/?p=section&s=smwmusic", mode=mode,
+                    payload={"preload": preload, "native_panel": True, "queued": mode == "spc_player",
                              "player_state_path": str(state), "player_command_path": str(command)},
                 )
             self.assertEqual(status, 0)

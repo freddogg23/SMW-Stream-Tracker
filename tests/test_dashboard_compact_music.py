@@ -7,6 +7,7 @@ import tkinter as tk
 import unittest
 from unittest.mock import Mock
 
+from smw_music_visuals import MusicVisuals
 from smw_star_road import StarRoad
 
 
@@ -25,6 +26,7 @@ class CompactMusicTests(unittest.TestCase):
         board.base = Path(__file__).resolve().parents[1]
         board.editor = board._copied = board._scrub = None
         board._images, board._fonts, board.actions = {}, {}, {}
+        board._animation_labels = {}
         board.app = SimpleNamespace(
             config={}, _open_music_identifier_page=Mock(), _open_smwcentral_radio=Mock(),
             _send_smwcentral_spc_command=Mock(), _stop_smwcentral_webview_process=Mock(),
@@ -75,6 +77,24 @@ class CompactMusicTests(unittest.TestCase):
             self.assertTrue(self.separate(ra, rb, 2), (a, ra, b, rb))
         return {name for name, _ in labels}
 
+    def test_animation_surfaces_are_reused_and_do_not_intercept_layout_editing(self):
+        board = self.board
+        board._visuals = MusicVisuals(board, None, Mock())
+        self.draw(720, 306, 1, "spc_player")
+        surfaces = set(board._animation_labels.values())
+        self.assertEqual(set(board._animation_labels), {"wave", "disc"})
+        for editing in (False, True, False):
+            board.editor = SimpleNamespace(draft={}) if editing else None
+            board._visuals.clear_drawing()
+            self.draw(720, 306, 1, "radio")
+            windows = [i for i in board.find_all() if board.type(i) == "window"]
+            self.assertEqual(len(windows), 0 if editing else 2)
+            self.assertEqual(set(board.winfo_children()), surfaces)
+            if not editing:
+                self.assertEqual({board.itemcget(w, "window") for w in windows}, set(map(str, surfaces)))
+                for window in windows:
+                    self.assertIn("musicBody", board.gettags(window))
+
     def test_buttons_and_labels_fit_at_minimum_and_intermediate_heights(self):
         for width, height, scale, mode in product((340, 450, 720, 1400), (190, 240, 306),
                                                   (.85, 1, 1.5), ("", "radio", "spc_player")):
@@ -84,7 +104,7 @@ class CompactMusicTests(unittest.TestCase):
                 self.assertIn("Composer", labels)
                 self.assertIn("album", labels)
                 self.assertIn("Player track" if mode else "Forest theme", labels)
-                expected = {"music_details", "identify"}
+                expected = {"music_details", "search_music", "playlists", "identify"}
                 if mode:
                     expected.update(("seek", "volume", "toggle", "stop"))
                     expected.update(("next", "sharing") if mode == "radio" else ("copy", "radio"))
@@ -111,6 +131,8 @@ class CompactMusicTests(unittest.TestCase):
                 board.editor = SimpleNamespace(draft={}) if editing else None
                 self.draw(230, 190, scale, mode, url=url)
                 labels = self.check_bounds()
+                self.assertEqual("search_music" in board.actions, not editing)
+                self.assertEqual("playlists" in board.actions, not editing)
                 self.assertFalse(any("…" in word for word in labels), labels)
                 self.assertIn("Identify", labels)
                 self.assertIn("Twitch" if mode == "radio" else "Radio", labels)
@@ -129,12 +151,70 @@ class CompactMusicTests(unittest.TestCase):
                                 self.assertTrue(self.separate(board.bbox(item), handle, 1),
                                                 board.itemcget(item, "text"))
 
+    def test_search_scales_with_the_header_and_stays_clear_of_the_corner(self):
+        board = self.board
+        for width, scale, mode in product((230, 340, 450, 720), (.82, 1, 1.5), ("", "radio", "spc_player")):
+            with self.subTest(width=width, scale=scale, mode=mode):
+                board._panel_inset = round(scale*4)
+                self.draw(width, 190, scale, mode)
+                labels = self.check_bounds()
+                self.assertFalse(any("…" in text for text in labels), labels)
+                if width >= 450:
+                    self.assertIn("Search Music", labels)
+                    self.assertIn("Playlists", labels)
+                x, _, w, _ = board.boxes["music"]
+                _, _, right, _ = board.actions["search_music"][1]
+                self.assertLessEqual(right, x+w-board._panel_inset-board.px(20))
+
+    def test_queue_header_is_clickable_and_next_has_its_own_space(self):
+        b = self.board
+        b.app._open_music_search = Mock()
+        queue = b.app._music_queue = SimpleNamespace(
+            current=0, active=True, has_next=True, tracks=[{}, {}], next=Mock(),
+            shuffle=True, repeat_all=False, toggle_shuffle=Mock(), toggle_repeat_all=Mock())
+        for width, height, scale in product((230, 340, 640), (190, 306), (.82, 1, 1.5)):
+            with self.subTest(width=width, height=height, scale=scale):
+                self.draw(width, height, scale, "spc_player", url="different")
+                labels = self.check_bounds()
+                self.assertTrue(any("1/2" in label for label in labels))
+                self.assertIn("Next", labels)
+                if width >= 640:
+                    self.assertTrue({"Shuffle", "Repeat all", "Playlists"} <= labels, labels)
+                for key in ("music_queue", "next", "shuffle", "repeat_all", "playlists", "search_music"):
+                    _,(l,t,r,bottom),command = b.actions[key]
+                    self.assertEqual(b._hit(SimpleNamespace(x=(l+r)/2,y=(t+bottom)/2)), key)
+        b.actions["next"][2]()
+        queue.next.assert_called_once_with()
+        b.actions["music_queue"][2]()
+        b.app._open_music_search.assert_called_once_with(inline=True, show_queue=True)
+        b.actions["shuffle"][2]()
+        b.actions["repeat_all"][2]()
+        queue.toggle_shuffle.assert_called_once_with()
+        queue.toggle_repeat_all.assert_called_once_with()
+
     def test_narrow_card_uses_vertical_space_for_art(self):
         for mode in ("", "radio"):
             self.draw(230, 190, 1, mode)
             self.assertNotIn("album", self.check_bounds())
             self.draw(230, 440, 1, mode)
             self.assertIn("album", self.check_bounds())
+
+    def test_compact_playlist_icon_hints_follow_the_pointer(self):
+        b = self.board
+        b.app._music_queue = SimpleNamespace(
+            current=1, active=True, has_next=True, tracks=[{}, {}], next=Mock(),
+            shuffle=True, repeat_all=False, toggle_shuffle=Mock(), toggle_repeat_all=Mock())
+        self.draw(230, 190, 1, "spc_player")
+        for key, label in (("playlists", "Playlists"), ("search_music", "Search Music"),
+                           ("repeat_all", "Repeat all"), ("shuffle", "Shuffle on")):
+            _, (x, y, right, bottom), _ = b.actions[key]
+            b._hover(SimpleNamespace(x=(x+right)//2, y=(y+bottom)//2))
+            hint = [b.itemcget(i, "text") for i in b.find_withtag("button_hint") if b.type(i) == "text"]
+            self.assertEqual(hint, [label])
+            self.assertEqual(b.cget("cursor"), "hand2")
+            b._leave(None)
+            self.assertFalse(b.find_withtag("button_hint"))
+            self.assertEqual(b.cget("cursor"), "")
 
     def test_narrow_waiting_message_wraps_without_cutting_off(self):
         title = "Start a supported SMW hack to see its music."

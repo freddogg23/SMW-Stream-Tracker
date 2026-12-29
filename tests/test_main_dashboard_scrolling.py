@@ -158,7 +158,7 @@ class MainDashboardScrollingTests(unittest.TestCase):
         )
         self.assertIn("configure_event", scheduler_source)
         self.assertIn("root.after_cancel", scheduler_source)
-        self.assertIn("110 if configure_event else 16", scheduler_source)
+        self.assertIn("110 if configure_event else smw_motion.FRAME_MS", scheduler_source)
 
     def test_brand_artwork_is_cached_for_each_responsive_scale(self):
         loader_source = self.method_source("_load_brand_assets")

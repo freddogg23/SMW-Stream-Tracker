@@ -1,12 +1,15 @@
 """Star Road view regression tests. No ROM, audio, network, or saved profile."""
 import gc
+import threading
 from types import SimpleNamespace
 import tkinter as tk
 import unittest
+from unittest.mock import patch
 
 import SMWStreamTracker_MARIO_UI_STATS_CHARTS_MARIO_TIGHTER as tracker
 import smw_star_theme as theme
-from smw_star_menu import Popup
+import smw_star_shell as shell
+from smw_star_menu import Popup, popup
 
 
 class ThemeTests(unittest.TestCase):
@@ -33,7 +36,16 @@ class ThemeTests(unittest.TestCase):
                     self.assertEqual(dark.getpixel((width-60, height // 2)),
                                      light.getpixel((width-60, height // 2)))
         self.assertEqual(_menu_master.cache_info().currsize, 1)
-        self.assertLessEqual(_menu_scene.cache_info().currsize, 3)
+        self.assertEqual(_menu_scene.cache_info().maxsize, len(tracker.MENU_SCENES))
+        self.assertLessEqual(_menu_scene.cache_info().maxsize * shell._MAX_BANNER_PIXELS * 4, 64*1024*1024)
+
+    def test_banner_preparation_is_optional(self):
+        with patch.object(shell._banners, "start") as start:
+            with patch.object(shell, "ImageTk", None):
+                shell.prewarm_menu_banners(".", 1920, round, tracker.STREAM_DESK)
+            shell.prewarm_menu_banners(".", 1, round, tracker.STREAM_DESK)
+            shell.prewarm_menu_banners(".", 20000, round, tracker.STREAM_DESK)
+            start.assert_not_called()
 
     def test_buttons_remain_readable_in_both_palettes(self):
         dark, light = tracker.STREAM_DESK_DARK, tracker.STREAM_DESK_LIGHT
@@ -98,6 +110,25 @@ class ControlsTests(unittest.TestCase):
         bar.event_generate("<Configure>")
         self.root.update()
 
+    def test_child_banner_appears_at_first_idle_and_tracks_theme(self):
+        app = tracker.TrackerApp.__new__(tracker.TrackerApp)
+        app.root = self.root
+        frame = app.in_app_banner_frame = tk.Frame(self.root, height=126)
+        frame.pack(fill="x")
+        frame.pack_propagate(False)
+        app.in_app_banner_label = tk.Label(frame)
+        app.in_app_banner_label.pack(fill="both", expand=True)
+        frame.bind("<Configure>", app._queue_in_app_banner_resize)
+        tracker.STREAM_DESK.update(tracker.STREAM_DESK_DARK)
+        self.root.update()
+        first = app.in_app_banner_photo
+        self.assertEqual(first.width(), frame.winfo_width())
+        self.assertEqual(first.height(), frame.winfo_height())
+        tracker.STREAM_DESK.update(tracker.STREAM_DESK_LIGHT)
+        app._render_in_app_banner()
+        self.assertIsNot(first, app.in_app_banner_photo)
+        self.assertEqual(app.in_app_banner_label.cget("bg"), tracker.STREAM_DESK["window"])
+
     def test_menu_artwork_and_wrapped_captions_survive_resize_and_close(self):
         app = tracker.TrackerApp.__new__(tracker.TrackerApp)
         app.root = self.root
@@ -129,6 +160,82 @@ class ControlsTests(unittest.TestCase):
                 banner.destroy()
                 self.root.update()
                 self.assertFalse(caption.trace_info())
+
+    def test_prepared_artwork_reused_across_sections_and_theme_changes(self):
+        app = SimpleNamespace(_ui_px=round, _translate_ui_text=str)
+        base = tracker.bundled_resource_path()
+        self.root.geometry("1440x370+0+0")
+        self.root.update()
+        self.addCleanup(shell._menu_scene.cache_clear)
+        for palette in (tracker.STREAM_DESK_DARK, tracker.STREAM_DESK_LIGHT):
+            shell.prewarm_menu_banners(base, self.root.winfo_width(), round, palette)
+            worker = shell._banners.worker
+            if worker is not None:
+                worker.join(10)
+                self.assertFalse(worker.is_alive())
+            misses = shell._menu_scene.cache_info().misses
+            for key in tracker.MENU_SCENES:
+                banner = tracker.MenuBanner(self.root, app, base, palette, key, "Title")
+                self.root.update()
+                photo = banner._photo
+                self.assertIsNotNone(photo)
+                rgb = self.root.tk.call(str(photo), "get", 0, 0)
+                self.assertEqual(tuple(map(int, rgb)), tuple(c//257 for c in self.root.winfo_rgb(palette["window"])))
+                banner.destroy()
+            self.assertEqual(shell._menu_scene.cache_info().misses, misses)
+
+    def test_pending_art_cannot_block_navigation_or_replace_new_section(self):
+        app = SimpleNamespace(_ui_px=round, _translate_ui_text=str)
+        base = tracker.bundled_resource_path()
+        blocked, resume = threading.Event(), threading.Event()
+        def prepare(*args):
+            if threading.current_thread() is not threading.main_thread():
+                blocked.set()
+                resume.wait(5)
+            else:
+                self.fail("Pillow work should stay on the background worker")
+        self.root.geometry("1440x370+0+0")
+        self.root.update()
+        with patch.object(shell, "_menu_scene", side_effect=prepare):
+            shell.prewarm_menu_banners(base, 1440, round, tracker.STREAM_DESK)
+            worker = shell._banners.worker
+            try:
+                self.assertTrue(blocked.wait(2))
+                banner = tracker.MenuBanner(self.root, app, base, tracker.STREAM_DESK, "overview", "Title")
+                self.root.update()
+                banner.set_page("settings", "New title")
+                self.root.update()
+                self.assertEqual(banner._scene, "settings")
+                self.assertIsNotNone(banner._art_pending)
+                self.assertTrue(banner.find_withtag("caption"))
+                banner.destroy()
+            finally:
+                resume.set()
+                worker.join(5)
+            done = tk.BooleanVar(self.root)
+            self.root.after(32, done.set, True)
+            self.root.wait_variable(done)
+
+    def test_popup_respects_tcl_owned_grab_and_focus(self):
+        root = self.root
+        menu = tk.Menu(root, tearoff=0)
+        menu.add_command(label="Test")
+        path = ".popdown"
+        root.tk.call("listbox", path)
+        root.tk.call("pack", path)
+        root.update()
+        root.tk.call("grab", "set", path)
+        try:
+            popup(menu, 0, 0, tracker.STREAM_DESK)
+            self.assertEqual(str(root.tk.call("grab", "current", root)), path)
+        finally:
+            root.tk.call("grab", "release", path)
+        view = Popup(menu, tracker.STREAM_DESK)
+        root.tk.call("focus", "-force", path)
+        root.update()
+        view.dismiss_if_blurred()
+        self.assertTrue(view.closed)
+        self.assertEqual(str(root.tk.call("focus")), path)
 
     def test_popup_preserves_disabled_check_and_nested_command(self):
         calls = []
@@ -174,6 +281,12 @@ class ControlsTests(unittest.TestCase):
                     regions = app.smwcentral_spc_native_widgets["regions"]
                     self.assertIn("progress", regions)
                     self.assertTrue(canvas.find_all())
-                    if not collapsed:
+                    if collapsed:
+                        # Only change the pixels in the title strip on a tick.
+                        original_items = canvas.find_all()
+                        app.smwcentral_spc_native_widgets["marquee_paint"]()
+                        self.assertEqual(canvas.find_all(), original_items)
+                    else:
+                        self.assertNotIn("marquee_paint", app.smwcentral_spc_native_widgets)
                         self.assertTrue({"play", "restart", "loop", "volume"}.issubset(regions))
                         self.assertEqual("next" in regions, source == "radio")

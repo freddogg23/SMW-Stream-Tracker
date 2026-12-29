@@ -1,5 +1,5 @@
 SMW STREAM TRACKER - COMPLETE SETUP GUIDE
-Version 2.0.0
+Version 3.1.0 (Windows)
 
 LANGUAGES
 English: README.en.txt
@@ -9,19 +9,16 @@ Français: README.fr.txt
 Deutsch: README.de.txt
 Português (Brasil): README.pt-BR.txt
 
-MACOS SUPPORT
+NEW IN VERSION 3.1.0
 
-SMW Stream Tracker now has native Mac paths and a Mac build workflow for both
-Apple Silicon (arm64) and Intel (x86_64). Install the matching DMG and drag the
-app to Applications. Tracker data stays in:
-~/Library/Application Support/SMWStreamTracker
-
-Connection & Emulator Setup downloads the official Mac versions of SNI,
-QUsb2Snes, and RetroArch, including the correct Mac bsnes-mercury core. Classic
-desktop LiveSplit is Windows-only, so the Mac app provides synchronized Game
-Timer and Level Timer windows plus game_timer.txt and level_timer.txt for OBS.
-All catalog, patching, FXPAK, emoji-alias, database, workbook, and OBS text
-features use the same data and behavior on Windows and Mac.
+* In Game Library, open ROM Testing and import a playable .smc or .sfc.
+  Group tests by creator. Press Ctrl+Shift+F9 during a test to report an issue.
+* Search for music from the dashboard, save playlists and turn on shuffle
+  or repeat. Playback requires an internet connection.
+* In Settings, open OBS and copy the path for now_playing.txt. In OBS,
+  use that file with a text source to show the current song.
+* The tracker prepares the library, My Tracker and Settings while the
+  dashboard starts so they open faster on the first visit.
 
 NEW IN VERSION 2.0.0
 
@@ -357,7 +354,7 @@ USE THE TIMER TEXT FILES IN OBS OR STREAMLABS
 5. Enable Read from file and select game_timer.txt.
 6. Add another Text source and select level_timer.txt.
 7. Set the font, color, outline, alignment, and size you want.
-8. Repeat for hack_name.txt, author.txt, exits.txt, level_deaths.txt, or total_deaths.txt if desired.
+8. Repeat for hack_name.txt, author.txt, exits.txt, now_playing.txt, level_deaths.txt, or total_deaths.txt if desired.
 
 Level Deaths survives ordinary retries and resets when a different level starts.
 Total Deaths is saved separately for every ROM and Mario A, B, or C save file.

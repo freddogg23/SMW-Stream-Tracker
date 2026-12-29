@@ -1,5 +1,6 @@
 """Exercise the shared library and popup image queue without a window or network."""
 from collections import deque
+import gc
 import io
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -13,6 +14,13 @@ import SMWStreamTracker_MARIO_UI_STATS_CHARTS_MARIO_TIGHTER as tracker
 
 @unittest.skipIf(tracker.Image is None, "Pillow is optional")
 class LibraryScreenshotsTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # Finalize any Tk variables from earlier UI tests on the main thread.
+        # Otherwise a screenshot worker can run their destructors and block
+        # waiting for an event loop that the previous test has already closed.
+        gc.collect()
+
     def setUp(self):
         folder = Path(self.enterContext(TemporaryDirectory()))
         self.enterContext(patch.object(tracker, "APP_DATA_DIR", folder))

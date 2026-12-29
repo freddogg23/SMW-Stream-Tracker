@@ -5,9 +5,11 @@ from __future__ import annotations
 from collections import deque
 from copy import deepcopy
 import tkinter as tk
+import time
 
 import smw_dashboard_layouts as layouts
 from smw_dashboard_modes import MODE_TITLES
+from smw_motion import FRAME_SECONDS, cancel_scroll, frame_delay
 from smw_star_theme import button_ink
 from smw_dashboard import (COLUMNS, MAX_TOP, ROW_HEIGHT, PANEL_TITLES, RUN_PARTS, RUN_STATS,
                            default_panel, minimum_span, normalize_panels)
@@ -107,6 +109,40 @@ class EditorToolbar:
     star_road = False
     widget_caption = "Add widget"
     instructions = "Drag a widget to a grid space. Drag a corner to resize."
+
+    def _init_motion(self):
+        self.motion_job = self.motion_deadline = None
+        self._edge_direction = 0
+
+    def _queue_motion(self):
+        if self.motion_job is None:
+            self.motion_deadline, delay = frame_delay(self.motion_deadline)
+            self.motion_job = self.root.after(delay, self._motion_frame)
+
+    def _cancel_motion(self):
+        if self.motion_job is not None:
+            self.root.after_cancel(self.motion_job)
+        self._init_motion()
+
+    def _edge_scroll(self, speed, dwell=0.):
+        """Advance a one-pixel canvas at the original drag speed, including late frames."""
+        direction = self._scroll_direction()
+        if not direction:
+            self._edge_direction = 0
+            return
+        now = time.monotonic()
+        if direction != self._edge_direction:
+            self._edge_direction = direction
+            self._edge_time = now + dwell if dwell else now - FRAME_SECONDS
+            self._edge_remainder = 0.
+        if now >= self._edge_time:
+            distance = self._edge_remainder + speed * min(.05, now - self._edge_time)
+            step = round(distance)
+            self._edge_remainder, self._edge_time = distance - step, now
+            if step:
+                self.canvas.yview_scroll(direction * step, "units")
+        # A held pointer keeps scrolling, even when no new motion events arrive.
+        self._queue_motion()
 
     def _init_history(self):
         # Store only this editor's geometry. Never roll back a game session,
@@ -290,6 +326,7 @@ class DashboardEditor(DashboardDraft, EditorToolbar):
         self.settings_shell = app.in_app_page_shell if app.active_in_app_page else None
         self.old_scroll = self.canvas.yview()[0]
         self.handles, self.strips, self.grips = {}, {}, {}
+        self._pending_header_sizes = {}
         self.corners, self.remove_buttons, self.add_buttons = {}, {}, {}
         self.size_labels = {}
         self.sizing = None
@@ -299,11 +336,12 @@ class DashboardEditor(DashboardDraft, EditorToolbar):
         self.grid = self.grid_canvas = None
         self.slots = {}
         self.outline = []
-        self.target = self.motion_job = None
+        self.target = None
+        self._init_motion()
         self.grid_signature = None
         self.badge = None
         self.saved_bindings = {}
-        self.drag_key = self.press = self.scroll_job = None
+        self.drag_key = self.press = None
         self.gallery = None
         self._init_history()
 
@@ -455,6 +493,8 @@ class DashboardEditor(DashboardDraft, EditorToolbar):
         if key != "banner":
             self.app._wrap_to_label_width(handle)
         self.handles[key] = handle
+        if key in self._pending_header_sizes:
+            self.fit_header(key, *self._pending_header_sizes.pop(key))
         # Use an unmounted widget as a private event tag, so geometry and
         # focus events still go to the real widget, never to another label.
         gestures = tk.Frame(strip)
@@ -590,6 +630,12 @@ class DashboardEditor(DashboardDraft, EditorToolbar):
     def fit_header(self, key, width, height):
         """Free space for the title and × on short or narrow cards."""
         if key == "banner":
+            return
+        # Tk may deliver Configure while open() is still creating the
+        # controls. The dashboard caches this geometry, so apply the most
+        # recent size once the header is ready even if no resize follows.
+        if key not in self.handles:
+            self._pending_header_sizes[key] = width, height
             return
         px, strip = self.px, self.strips[key]
         narrow = width < px(350 if key == "run" else 245)
@@ -803,19 +849,26 @@ class DashboardEditor(DashboardDraft, EditorToolbar):
             else:
                 self.drag_key = key
                 self.handles[key].grab_set()
-            self.origin = self.body.winfo_rootx(), self.body.winfo_rooty()
+            cancel_scroll(self.canvas)
+            self.origin = self.body.winfo_rootx(), self.canvas.canvasy(0)
         self.pointer = event.x_root, event.y_root
         # Consume only the newest pointer sample once per frame. The real
         # widgets stay put until release, including when crossing other cards.
-        if self.motion_job is None:
-            self.motion_job = self.root.after(12, self._preview)
+        self._queue_motion()
+
+    def _motion_frame(self):
+        self.motion_job = None
+        if self.drag_key or self.resize_key:
+            self._edge_scroll(self.px(14) / .024)
+            self._preview()
 
     def _destination(self):
         key, corner, x, y = self.sizing or self.press
         if key not in self.slots:
             return None
         left = self.pointer[0] - x + self.origin[0] - self.body.winfo_rootx()
-        top = self.pointer[1] - y + self.origin[1] - self.body.winfo_rooty()
+        # The embedded frame's root position can lag until Tk goes idle.
+        top = self.pointer[1] - y + self.canvas.canvasy(0) - self.origin[1]
         dx, dy = round(left / self.grid.pitch), round(top / self.grid.step)
         cell = self.slots[key]
         if corner:
@@ -823,7 +876,6 @@ class DashboardEditor(DashboardDraft, EditorToolbar):
         return self.grid.move(cell, dx, dy, self._last_row())
 
     def _preview(self):
-        self.motion_job = None
         key = self.drag_key or self.resize_key
         if key is None:
             return
@@ -850,8 +902,6 @@ class DashboardEditor(DashboardDraft, EditorToolbar):
             h = self.badge.winfo_reqheight()
             self.badge.place(x=max(0, min(x+self.px(12), self.layout_width-w)),
                              y=max(0, min(y+self.px(12), self.board_height-h)), width=w)
-        if self.scroll_job is None and self._scroll_direction():
-            self.scroll_job = self.root.after(24, self._edge_scroll)
 
     def _scroll_direction(self):
         y = self.pointer[1] - self.canvas.winfo_rooty()
@@ -862,21 +912,8 @@ class DashboardEditor(DashboardDraft, EditorToolbar):
             return 1
         return 0
 
-    def _edge_scroll(self):
-        self.scroll_job = None
-        direction = self._scroll_direction()
-        if direction and (self.drag_key or self.resize_key):
-            first, last = self.canvas.yview()
-            step = self.px(14) * (last - first) / max(1, self.canvas.winfo_height())
-            self.canvas.yview_moveto(first + direction * step)
-            if self.motion_job is None:
-                self.motion_job = self.root.after_idle(self._preview)
-
     def _release(self, event=None):
-        for job in (self.motion_job, self.scroll_job):
-            if job is not None:
-                self.root.after_cancel(job)
-        self.motion_job = self.scroll_job = None
+        self._cancel_motion()
         active = self.drag_key or self.resize_key
         if active and event is not None:
             # Even a flick that ends before the first paint gets its final slot.

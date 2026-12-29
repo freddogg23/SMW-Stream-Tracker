@@ -1,12 +1,46 @@
 """Star Road startup, release highlights and passive hardware status notices."""
 
+import ctypes
 from pathlib import Path
+import sys
 import tkinter as tk
 
 
 # Keep release highlights in the app. An upgrade can run without a network
 # connection and must never show the notes for a newer, uninstalled version.
 _NOTES = {
+    "3.1.0": {
+        "en": (
+            "What’s new",
+            "Import test ROMs, group them by creator, and replace builds while keeping your saves.",
+            "Search music, queue songs, and save playlists. Use now_playing.txt in OBS to show the current song.",
+            "Game Library, My Tracker, and Settings now open faster on your first visit.",
+        ),
+        "es": (
+            "Novedades",
+            "Importa ROM de prueba, agrúpalas por creador y cambia de versión sin perder tus partidas.",
+            "Busca música, añade canciones a la cola y guarda listas. Usa now_playing.txt en OBS para mostrar la canción actual.",
+            "Biblioteca de juegos, Mi tracker y Configuración se abren más rápido desde la primera visita.",
+        ),
+        "fr": (
+            "Nouveautés",
+            "Importez des ROM de test, classez-les par créateur et changez de version en gardant vos sauvegardes.",
+            "Recherchez des morceaux, créez une file d’attente et enregistrez vos playlists. Affichez le titre en cours dans OBS avec now_playing.txt.",
+            "La bibliothèque de jeux, Mon tracker et les paramètres s’ouvrent plus vite dès la première visite.",
+        ),
+        "de": (
+            "Was ist neu?",
+            "Importiere Test-ROMs, sortiere sie nach Ersteller und behalte deine Spielstände beim Versionswechsel.",
+            "Suche Musik, füge Titel zur Warteschlange hinzu und speichere Playlists. Mit now_playing.txt zeigst du den aktuellen Titel in OBS an.",
+            "Spielebibliothek, Mein Tracker und Einstellungen öffnen sich schon beim ersten Aufruf schneller.",
+        ),
+        "pt-BR": (
+            "Novidades",
+            "Importe ROMs de teste, agrupe por criador e troque de versão sem perder o progresso salvo.",
+            "Busque músicas, adicione faixas à fila e salve playlists. Use now_playing.txt no OBS para mostrar a música atual.",
+            "Biblioteca de jogos, Meu tracker e Configurações abrem mais rápido desde o primeiro acesso.",
+        ),
+    },
     "3.0.1": {
         "en": (
             "What’s new",
@@ -127,7 +161,8 @@ def schedule_notes(app, version, directory):
     def offer():
         if marker.is_file():
             return
-        if (getattr(app, "pending_crash_recovery", None) or app.root.grab_current()
+        # A Tcl-only dropdown grab must also defer the release notes.
+        if (getattr(app, "pending_crash_recovery", None) or app.root.tk.call("grab", "current", app.root)
                 or not app.root.winfo_viewable()):
             app.root.after(2000, offer)
             return
@@ -135,6 +170,28 @@ def schedule_notes(app, version, directory):
         remember()
 
     app.root.after(1750, offer)
+
+
+def _layered_window(root, *, restore_opaque=False):
+    """Tk leaves WS_EX_LAYERED enabled after restoring a window to full opacity."""
+    if sys.platform != "win32":
+        return False
+    try:
+        hwnd = ctypes.c_void_p(int(root.wm_frame(), 0))
+        if not hwnd.value:
+            return False
+        user32 = ctypes.WinDLL("user32")
+        exstyle, layered = -20, 0x80000
+        style = user32.GetWindowLongW(hwnd, exstyle)
+        if not style & layered:
+            return False
+        if restore_opaque and not root.attributes("-transparentcolor"):
+            # Only undo our own temporary transparency. Retain every other
+            # style, including the taskbar and window-manager preferences.
+            user32.SetWindowLongW(hwnd, exstyle, style & ~layered)
+        return True
+    except (OSError, ValueError, tk.TclError):
+        return False
 
 
 class LaunchCard:
@@ -147,6 +204,7 @@ class LaunchCard:
         self.colors = colors
         self.window = None
         self.saved_alpha = None
+        self.restore_opaque = False
         self.language = language
         scale = min(2.75, max(1, root.winfo_fpixels("1i") / 96))
         width = min(int(564*scale), int(root.winfo_screenwidth()*.8))
@@ -162,6 +220,7 @@ class LaunchCard:
             self.star = ImageTk.PhotoImage(icon.resize((edge, edge), Image.Resampling.LANCZOS), master=root)
         try:
             self.saved_alpha = root.attributes("-alpha")
+            self.restore_opaque = self.saved_alpha == 1 and not _layered_window(root)
             root.attributes("-alpha", 0)
             win = self.window = tk.Toplevel(root)
             win.withdraw()
@@ -191,10 +250,11 @@ class LaunchCard:
             self.close()
             raise
 
-    def draw(self, stage):
+    def draw(self, stage, page=""):
         c, p, scale = self.canvas, self.colors, self.u
         c.delete("progress")
-        c.itemconfigure(self.caption, text=_MESSAGES.get(self.language, _MESSAGES["en"])[stage])
+        caption = f"{page}…" if page else _MESSAGES.get(self.language, _MESSAGES["en"])[stage]
+        c.itemconfigure(self.caption, text=caption)
         for i in range(4):
             x = self.pad+self.gap*i
             c.create_line(x, self.y, x+self.gap, self.y, tags="progress",
@@ -217,18 +277,20 @@ class LaunchCard:
         try:
             if self.saved_alpha is not None:
                 self.root.attributes("-alpha", self.saved_alpha)
+                if self.restore_opaque:
+                    _layered_window(self.root, restore_opaque=True)
         finally:
             if self.window is not None:
                 self.window.destroy()
                 self.window = None
 
 
-def launch_stage(root, stage, language="en"):
+def launch_stage(root, stage, language="en", *, page=""):
     card = getattr(root, "_star_launch", None)
     if card is not None:
         try:
             card.language = language
-            card.draw(stage)
+            card.draw(stage, page)
         except tk.TclError:
             # A window manager may already have closed the temporary window.
             pass
