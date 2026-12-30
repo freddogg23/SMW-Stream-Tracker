@@ -1,5 +1,5 @@
 SMW STREAM TRACKER - THE RIDGY-DIDGE SETUP YARN
-Version 3.1.0 (Windows)
+Version 3.1.1 (Windows)
 
 G'day, mate. You've found the Australian guide: all the useful setup details,
 a healthy serve of local lingo, and absolutely no drop bears hiding in the
@@ -12,6 +12,16 @@ Español: README.es.txt
 Français: README.fr.txt
 Deutsch: README.de.txt
 Português (Brasil): README.pt-BR.txt
+
+WHAT'S NEW IN VERSION 3.1.1, MATE
+
+* RetroArch games now kick off with bsnes-mercury Performance by default.
+  Prefer your own core? Switch off the Performance option in
+  Settings > Platform > RetroArch.
+* On Windows, the tracker starts SNI for you if it’s installed. If SNI
+  misses a running RetroArch game twice in a row, the tracker restarts
+  SNI once and leaves your game open. It skips the restart if another app
+  is using SNI.
 
 WHAT'S NEW IN VERSION 3.1.0, MATE
 
@@ -214,19 +224,17 @@ connection. Then give Refresh another nudge.
 
 5. SET UP RETROARCH
 
-1. Install RetroArch, or select your existing retroarch.exe in File > Settings.
-2. In RetroArch, open Online Updater > Core Downloader and install
-   Nintendo - SNES / SFC (bsnes-mercury Performance) if Setup did not already
-   provide it.
+1. Install RetroArch, or select your existing retroarch.exe in Settings.
+2. If you need SNI, install it in Settings > Platform > RetroArch.
 3. Open Settings > Network in RetroArch.
 4. Enable Network Commands and leave the port at 55355.
 5. Close and reopen RetroArch so the setting is properly saved.
-6. In SMW Stream Tracker, select File > RetroArch.
-7. Select retroarch.exe and bsnes_mercury_performance_libretro.dll in
-   File > Settings if they weren't detected automatically.
-8. Select File > Test Selected Platform and make sure everything is behaving.
-9. Use Play in the tracker. When changing games, the tracker requests a save
-   state, closes the current content/session, and launches the selected hack.
+6. In SMW Stream Tracker, select RetroArch in Settings > Platform.
+7. Select retroarch.exe and sni.exe if the tracker didn’t find them.
+8. Hit Play in the tracker. If the Performance core is missing, the tracker
+   asks before downloading it.
+9. With your game running, head to Settings > Help > Test Selected Platform
+   to check the connection.
 
 If that all checks out, you're off like a frog in a sock.
 

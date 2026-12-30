@@ -1,5 +1,5 @@
 param(
-    [string]$Version = '3.1.0',
+    [string]$Version = '3.1.1',
     [string]$ReleaseBaseUrl = 'https://github.com/freddogg23/SMW-Stream-Tracker/releases/download/v',
     [string]$OutputManifestPath = '',
     [switch]$SkipAppBuild,
@@ -354,6 +354,7 @@ $sourceItems = @(
     'smw_music_queue_ui.py',
     'smw_music_visuals.py',
     'smw_rom_identity.py',
+    'smw_sni.py',
     'smw_star_dialogs.py',
     'smw_star_editor.py',
     'smw_star_launch.py',

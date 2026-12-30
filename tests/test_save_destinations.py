@@ -48,7 +48,9 @@ class RetroArchDestinationTests(unittest.TestCase):
     def test_first_import_never_borrows_a_same_named_save(self):
         for settings, target in [
             ('sort_savefiles_by_content_enable = "true"', self.saves / "World B" / "Game.srm"),
-            ('sort_savefiles_enable = "true"', self.saves / "bsnes-mercury Performance" / "Game.srm"),
+            ('sort_savefiles_enable = "true"', self.saves / "bsnes-mercury" / "Game.srm"),
+            ('sort_savefiles_enable = "true"\nsort_savefiles_by_content_enable = "true"',
+             self.saves / "World B" / "bsnes-mercury" / "Game.srm"),
             ('savefiles_in_content_dir = "true"\nsort_savefiles_enable = "true"', self.rom.with_suffix(".srm")),
             ('sort_savefiles_enable = "false"', self.saves / "Game.srm"),
         ]:
@@ -57,6 +59,18 @@ class RetroArchDestinationTests(unittest.TestCase):
                 self.assertEqual(result["backup"], "")
                 self.assertEqual(Path(result["destination"]), target)
                 self.assertEqual(target.read_bytes(), self.source.read_bytes())
+
+    def test_forced_profile_uses_retroarch_library_name_and_portable_root(self):
+        self.app.config.update(retroarch_force_performance=True, retroarch_core_path="snes9x_libretro.dll")
+        (self.root / "retroarch.cfg").write_text(
+            'savefile_directory = ":\\saves"\nsort_savefiles_enable = "true"\n', encoding="utf-8")
+        old = self.saves / "Snes9x" / "Game.srm"
+        old.parent.mkdir()
+        old.write_bytes(b"old")
+        with unittest.mock.patch.object(tracker, "IS_WINDOWS", True):
+            target, _ = self.app._retroarch_save_destination(self.game)
+        self.assertEqual(target, self.saves / "bsnes-mercury" / "Game.srm")
+        self.assertEqual(old.read_bytes(), b"old")
 
 
 class RetroAchievementsSectionTests(unittest.TestCase):

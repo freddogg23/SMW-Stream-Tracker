@@ -1,5 +1,5 @@
 SMW STREAM TRACKER - COMPLETE SETUP GUIDE
-Version 3.1.0 (Windows)
+Version 3.1.1 (Windows)
 
 LANGUAGES
 English: README.en.txt
@@ -8,6 +8,16 @@ Español: README.es.txt
 Français: README.fr.txt
 Deutsch: README.de.txt
 Português (Brasil): README.pt-BR.txt
+
+NEW IN VERSION 3.1.1
+
+* The tracker launches RetroArch games with bsnes-mercury Performance by
+  default. To use your own core, turn off the Performance option in
+  Settings > Platform > RetroArch.
+* On Windows, the tracker starts SNI automatically if it’s installed. If
+  SNI misses a running RetroArch game twice in a row, the tracker restarts
+  SNI once and leaves the game open. It skips the restart if another app
+  is using SNI.
 
 NEW IN VERSION 3.1.0
 
@@ -206,13 +216,13 @@ driver, and whether another program is already using the connection.
 5. SET UP RETROARCH
 
 1. Install RetroArch or select your existing retroarch.exe in Settings.
-2. Install Nintendo - SNES / SFC (bsnes-mercury Performance) from Online Updater > Core Downloader.
+2. Install SNI if needed in Settings > Platform > RetroArch.
 3. Open Settings > Network in RetroArch.
 4. Enable Network Commands and keep the port at 55355.
-5. In SMW Stream Tracker, select File > RetroArch.
-6. Select retroarch.exe and bsnes_mercury_performance_libretro.dll if they were not detected.
-7. Use Play in the tracker. When changing games, the tracker saves state,
-   closes the current content, and starts the selected hack.
+5. In SMW Stream Tracker, select RetroArch in Settings > Platform.
+6. Select retroarch.exe and sni.exe if the tracker didn’t find them.
+7. Select Play in the tracker. If the Performance core is missing, the
+   tracker asks before downloading it.
 
 6. CHOOSE FOLDERS AND FILES
 
@@ -222,7 +232,7 @@ Open File > Settings and review:
 * OBS output: where current-hack and timer text files are written.
 * Clean base ROM: used only when applying moderated patch files.
 * SNI/QUsb2Snes executable: needed for FXPAK Pro live tracking.
-* RetroArch executable and bsnes-mercury Performance core: needed for RetroArch launching.
+* RetroArch executable and SNES core. The default is bsnes-mercury Performance.
 
 Use the health check after changing paths. Fix any item marked missing before
 downloading or launching games.

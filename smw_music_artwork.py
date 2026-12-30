@@ -308,7 +308,7 @@ def original_game(song: dict) -> str:
     return game
 
 
-_USER_AGENT = "SMWStreamTracker/3.1.0 ( https://github.com/freddogg23/SMW-Stream-Tracker )"
+_USER_AGENT = "SMWStreamTracker/3.1.1 ( https://github.com/freddogg23/SMW-Stream-Tracker )"
 _SEARCH_LOCK = threading.Lock()
 _next_search = 0.0
 _IMAGE_LIMIT = 512 * 1024

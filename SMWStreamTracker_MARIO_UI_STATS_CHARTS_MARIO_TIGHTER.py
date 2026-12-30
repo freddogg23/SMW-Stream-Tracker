@@ -69,6 +69,7 @@ import smw_rom_testing as rom_testing
 import smw_playtesting as playtests
 from smw_playtest_translations import TRANSLATIONS as PLAYTEST_TRANSLATIONS
 import smw_test_session
+import smw_sni
 from smw_dashboard import (DashboardGrid, DashboardSettings, PANEL_TITLES, RUN_STATS, normalize_panels,
                            panel_positions, widget_boxes)
 from smw_dashboard_editor import DashboardEditor, bind_title_hold
@@ -966,7 +967,7 @@ except ImportError:
 
 
 APP_NAME = "SMW Stream Tracker"
-APP_VERSION = "3.1.0"
+APP_VERSION = "3.1.1"
 APP_BUILD_DATE = "2026-12-28"
 
 GAME_MODE_STAGE_IMAGE_FILES = {
@@ -2920,6 +2921,74 @@ def retroarch_config_path(executable: Path) -> Path:
     if IS_MACOS:
         return Path.home() / ".config" / "retroarch" / "retroarch.cfg"
     return executable.parent / "retroarch.cfg"
+
+
+RETROARCH_BALANCED_CORE = "bsnes_mercury_balanced_libretro.dll"
+RETROARCH_RETRY_WINDOW_SECONDS = 30
+RETROARCH_DEVICE_MISSING = (
+    "The tracking service did not list RetroArch. Keep the game open. "
+    "For SNI, exit QUsb2Snes and restart SNI. For QUsb2Snes, enable "
+    "Devices > RetroArch virtual device. Then try Refresh."
+)
+
+
+def retroarch_crash_exit(code: int | None) -> bool:
+    """Recognize Windows exception exits, never a quit, timeout or generic error."""
+    # Windows reports an unsigned DWORD. Some process wrappers sign-extend it.
+    return isinstance(code, int) and (code & 0xFFFFFFFF) in {
+        0xC0000005,  # access violation
+        0xC0000006,  # in-page error
+        0xC000001D,  # illegal instruction
+        0xC0000094,  # integer divide by zero
+        0xC00000FD,  # stack overflow
+        0xC0000374,  # heap corruption
+        0xC0000409,  # fail fast
+        0xE06D7363,  # unhandled C++ exception
+    }
+
+
+class RetroArchPerformanceMissing(FileNotFoundError):
+    """The requested launch needs the Performance core before switching games."""
+
+
+def force_retroarch_performance(config: dict) -> bool:
+    return IS_WINDOWS and bool(config.get("retroarch_force_performance", True))
+
+
+def find_retroarch_performance_core(executable: Path, configured_core: Path) -> Path | None:
+    """Search the selected core's folder first, never the working directory."""
+    directories = [configured_core.parent] if configured_core.is_absolute() else []
+    configured = retroarch_config_values(
+        retroarch_config_path(executable)
+    ).get("libretro_directory", "")
+    if configured and configured.casefold() != "default":
+        if configured.startswith((":\\", ":/")):
+            configured = configured[2:]
+        directories.append(executable.parent / Path(os.path.expanduser(configured)))
+    directories.extend((
+        retroarch_core_directory(executable),
+        application_directory() / "Tools" / "RetroArch" / "cores",
+        APP_DATA_DIR / "RetroArch" / "cores",
+    ))
+    for folder in dict.fromkeys(directories):
+        candidate = folder / retroarch_core_filename()
+        try:
+            if candidate.is_file() and candidate.stat().st_size > 0:
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
+def retroarch_launch_core(config: dict) -> Path | None:
+    """Keep the user's manual core available when they turn off the override."""
+    manual = Path(str(config.get("retroarch_core_path", "")).strip())
+    if not force_retroarch_performance(config):
+        return manual if manual.is_file() else None
+    executable = Path(str(config.get("retroarch_executable_path", "")).strip())
+    if not executable.is_absolute():
+        return None
+    return find_retroarch_performance_core(executable, manual)
 
 
 def primary_display_refresh_rate_hz() -> float:
@@ -29660,6 +29729,7 @@ DEFAULT_CONFIG = {
     "platform_rom_library_folder": "",
     "retroarch_executable_path": "",
     "retroarch_core_path": "",
+    "retroarch_force_performance": True,
     "retroarch_host": "127.0.0.1",
     "retroarch_port": 55355,
     "retroachievements_username": "",
@@ -31833,6 +31903,7 @@ def load_config() -> dict[str, Any]:
         (
             application_directory / "Tools" / "SNI" / "sni.exe",
             APP_DATA_DIR / "Tools" / "SNI" / "sni.exe",
+            local_app_data / "Programs" / "SMW Stream Tracker" / "Tools" / "SNI" / "sni.exe",
             local_app_data / "Programs" / "SNI" / "sni.exe",
             application_directory / "Tools" / "SNI" / "sni",
             APP_DATA_DIR / "Tools" / "SNI" / "sni",
@@ -31964,34 +32035,6 @@ def load_config() -> dict[str, Any]:
             if core_candidate.is_file():
                 config["retroarch_core_path"] = str(core_candidate)
                 break
-
-    # SNI's RetroArch driver exposes bsnes-mercury sessions, while the older
-    # Earlier installers could supply Snes9x. Prefer the updater-installed compatible
-    # core for existing SNI + RetroArch users without changing QUsb2Snes users'
-    # explicitly selected cores.
-    selected_platform = str(
-        config.get("selected_platform", "FXPAK Pro")
-    ).strip()
-    interface_name = normalized_executable_name(
-        str(config.get("platform_interface_path", ""))
-    )
-    configured_core_name = Path(
-        str(config.get("retroarch_core_path", ""))
-    ).name.casefold()
-    bundled_mercury_core = (
-        application_directory
-        / "Tools"
-        / "RetroArch"
-        / "cores"
-        / retroarch_core_filename()
-    )
-    if (
-        selected_platform == "RetroArch"
-        and interface_name == "sni"
-        and configured_core_name.startswith("snes9x")
-        and bundled_mercury_core.is_file()
-    ):
-        config["retroarch_core_path"] = str(bundled_mercury_core)
 
     # Repair Mac installs created by earlier builds.  The old installer could
     # save a working absolute core path without making that folder visible to
@@ -32574,6 +32617,7 @@ class TrackerWorker:
         self.last_connection_error = ""
         self.last_connection_error_logged_at = 0.0
         self.last_successful_connection_sample_at = 0.0
+        self._sni_recovery = smw_sni.Recovery()
         self.tracking_sample_interval = CHECK_INTERVAL_SECONDS
         self.last_mister_connection_scan_at = float("-inf")
         self.session_started_at = datetime.now().astimezone().isoformat(
@@ -37922,6 +37966,31 @@ finally {
             timeout=10,
         )
 
+    def _local_retroarch_sni(self):
+        if not IS_WINDOWS or self.config.get("selected_platform") != "RetroArch":
+            return None
+        return smw_sni.local_target(
+            self.config, selected_platform_websocket_url(self.config),
+            connection_service_candidates(self.config),
+        )
+
+    def _sni_wanted(self, target) -> bool:
+        return (not self.stop_event.is_set() and not self.connection_pause_event.is_set()
+                and target == self._local_retroarch_sni())
+
+    def _wait_for_sni(self, target) -> None:
+        deadline = time.monotonic() + QUSB_STARTUP_WAIT_SECONDS
+        while time.monotonic() < deadline:
+            if self.stop_event.wait(0.25) or not self._sni_wanted(target):
+                raise RuntimeError("Tracker stopped or the selected platform changed.")
+            try:
+                self.try_connect_websocket().close()
+            except Exception:
+                continue
+            self.log("SNI is responding. Checking for RetroArch…")
+            return
+        raise RuntimeError("SNI did not respond on port 23074. Check Settings > Platform > RetroArch.")
+
     def start_qusb2snes_if_needed(self) -> None:
         self.auto_select_mister_connection()
         try:
@@ -37942,6 +38011,13 @@ finally {
                 "MiSTer to the same network, then use Downloads > Connection "
                 "& Emulator Setup > Set Up MiSTer."
             )
+
+        target = self._local_retroarch_sni()
+        if target is not None:
+            if smw_sni.ensure_running(target, lambda: self._sni_wanted(target)):
+                self.log("Starting SNI for RetroArch…")
+            self._wait_for_sni(target)
+            return
 
         candidates: list[tuple[str, Path]] = []
         invalid_paths: list[str] = []
@@ -37992,26 +38068,56 @@ finally {
             + (f" {details}" if details else "")
         )
 
+    def _open_device_list(self):
+        ws = self.try_connect_websocket()
+        try:
+            self.send_request(ws, "Name", ["SMW Stream Tracker"])
+            self.send_request(ws, "DeviceList")
+            response = json.loads(ws.recv())
+            devices = response.get("Results")
+            if not isinstance(devices, list):
+                raise RuntimeError("The SNES connection service did not return a device list.")
+            return ws, devices
+        except Exception:
+            ws.close()
+            raise
+
     def connect_to_fxpak(
         self,
     ) -> tuple[websocket.WebSocket, str]:
-        ws = self.try_connect_websocket()
-
-        self.send_request(
-            ws,
-            "Name",
-            ["SMW Stream Tracker"],
-        )
-        self.send_request(ws, "DeviceList")
-
-        response = json.loads(ws.recv())
-        devices = response.get("Results", [])
         selected_platform = str(
             self.config.get(
                 "selected_platform",
                 "FXPAK Pro",
             )
         ).strip()
+        ws, devices = self._open_device_list()
+        if selected_platform == "RetroArch" and not any(
+            hint in str(device).casefold() for device in devices
+            for hint in PLATFORM_DEVICE_HINTS["RetroArch"]
+        ):
+            try:
+                target = self._local_retroarch_sni()
+                status = self.get_retroarch_network_status()
+                restarted = target is not None and self._sni_recovery.restart_if_needed(
+                    target, status, ws, lambda: self._sni_wanted(target), self.log,
+                )
+            finally:
+                ws.close()
+            if restarted:
+                self._wait_for_sni(target)
+                ws, devices = self._open_device_list()
+            elif not status:
+                raise RuntimeError(
+                    "RetroArch Network Commands are not responding. In "
+                    "RetroArch, enable Settings > Network > Network Commands "
+                    "on port 55355, launch a game, and try Refresh."
+                )
+            elif (target is not None and self.thread is not None
+                  and self._sni_recovery.missing and not self._sni_recovery.attempted):
+                raise RuntimeError("RetroArch is running. Checking the SNI device list again shortly…")
+            else:
+                raise RuntimeError("RetroArch is responding. " + RETROARCH_DEVICE_MISSING)
 
         if not devices:
             ws.close()
@@ -38022,20 +38128,7 @@ finally {
                     "MiSTer Setup, then try Refresh."
                 )
             if selected_platform == "RetroArch":
-                retroarch_status = self.get_retroarch_network_status()
-                if retroarch_status:
-                    raise RuntimeError(
-                        "RetroArch is responding, but the SNES connection "
-                        "service did not expose a RetroArch live-tracking "
-                        "device. With SNI, launch the game with a "
-                        "bsnes-mercury core. With QUsb2Snes, enable Devices "
-                        "> RetroArch virtual device."
-                    )
-                raise RuntimeError(
-                    "RetroArch Network Commands are not responding. In "
-                    "RetroArch, enable Settings > Network > Network Commands "
-                    "on port 55355, launch a game, and try Refresh."
-                )
+                raise RuntimeError("SNI restarted. Waiting for the RetroArch device…")
             raise RuntimeError(
                 "The SNES connection service did not report any "
                 "compatible device."
@@ -38112,12 +38205,7 @@ finally {
                     "SNI mode is enabled."
                 )
             if selected_platform == "RetroArch":
-                raise RuntimeError(
-                    "The connection service is running, but its RetroArch "
-                    "device is not available. With SNI, use a "
-                    "bsnes-mercury core. With QUsb2Snes, enable Devices > "
-                    "RetroArch virtual device, then try Refresh."
-                )
+                raise RuntimeError(RETROARCH_DEVICE_MISSING)
             raise RuntimeError(
                 f'No live device matching "{selected_platform}" was found. '
                 "Enable that platform in SNI/QUsb2Snes, start a SNES game, "
@@ -38130,6 +38218,8 @@ finally {
             ws.close()
             raise RuntimeError("Tracker stopped.")
 
+        if selected_platform == "RetroArch":
+            self._sni_recovery.connected()
         return ws, device
 
     def find_rom_path_in_info(
@@ -50775,6 +50865,33 @@ class TrackerApp:
         )
         return core_path.resolve()
 
+    def _download_retroarch_performance_core(self) -> Path:
+        """Install only the requested core, leaving the user's RetroArch tree alone."""
+        folder = APP_DATA_DIR / "RetroArch" / "cores"
+        folder.mkdir(parents=True, exist_ok=True)
+        target = folder / retroarch_core_filename()
+        limit = 25 * 1024 * 1024
+        with tempfile.TemporaryDirectory(dir=folder) as staging:
+            archive = Path(staging) / "performance.zip"
+            self._download_dependency_file(
+                RETROARCH_CORE_DOWNLOAD_URL, archive, maximum_bytes=limit,
+                status_variable=self.status_var, description="bsnes-mercury Performance",
+            )
+            staged = Path(staging) / target.name
+            with zipfile.ZipFile(archive) as package:
+                members = [
+                    entry for entry in package.infolist()
+                    if Path(entry.filename).name.casefold() == target.name
+                ]
+                if len(members) != 1 or not 0 < members[0].file_size <= limit:
+                    raise ValueError("The download did not contain the expected Performance core.")
+                binary = package.read(members[0])
+                if not binary.startswith(b"MZ"):
+                    raise ValueError("The download did not contain a Windows core.")
+                staged.write_bytes(binary)
+            staged.replace(target)
+        return target
+
     def install_optional_software(self, software: str) -> bool:
         names = {
             "sni": "SNI",
@@ -60969,6 +61086,7 @@ class TrackerApp:
             "selected_platform", "platform_rom_library_folder",
             "rom_builder_library_folder", "rom_builder_base_rom_path", "rom_builder_sd_folder",
             "rom_builder_usb_folder", "fxpak_sd_root", "retroarch_executable_path", "retroarch_core_path",
+            "retroarch_force_performance",
             "auto_connect_on_startup", "return_to_dashboard_after_launch",
             "confirm_before_replacing_game", "save_tracker_data_automatically",
             "mister_save_sram_after_level", "statistics_reconciliation_mode",
@@ -61562,6 +61680,10 @@ class TrackerApp:
         )
         local_retroarch_core = tk.StringVar(
             value=str(self.config.get("retroarch_core_path", ""))
+        )
+        dialog.retroarch_core_draft = local_retroarch_core
+        local_force_performance = tk.BooleanVar(
+            value=bool(self.config.get("retroarch_force_performance", True))
         )
         local_platform = tk.StringVar(value=selected_platform)
         local_console_core = tk.StringVar(value="SNES")
@@ -64129,8 +64251,9 @@ class TrackerApp:
                 "Choose the application above or use the setup button below."
             ),
             "RetroArch": (
-                "RetroArch uses SNI for live memory tracking and also needs "
-                "Network Commands enabled. Choose each required file above."
+                "Enable Network Commands and run SNI for live tracking. "
+                + ("Turn off Performance to use your manual core. Saves sorted by core "
+                   "may be in a different folder." if IS_WINDOWS else "Choose each required file above.")
             ),
             "MiSTer": (
                 "MiSTer uses SNI plus its local network connection for live "
@@ -64277,12 +64400,27 @@ class TrackerApp:
                 add_platform_setup_path(
                     retroarch_right,
                     retroarch_right_row,
-                    "RetroArch Core",
+                    "Manual RetroArch Core" if IS_WINDOWS else "RetroArch Core",
                     local_retroarch_core,
                     choose_retroarch_core,
                 )
                 self._stack_settings_rows(retroarch_fields, 630)
                 setup_row += 1
+                if IS_WINDOWS:
+                    MarioCheckbutton(
+                        setup_page,
+                        text="Force bsnes-mercury Performance when launching games",
+                        variable=local_force_performance,
+                        font=("Segoe UI", 10, "bold"),
+                        fg=STREAM_DESK["text_strong"],
+                        bg=STREAM_DESK["surface_deep"],
+                        activeforeground=STREAM_DESK["text_strong"],
+                        activebackground=STREAM_DESK["surface_deep"],
+                        selectcolor=STREAM_DESK["surface_deep"],
+                        anchor="w", justify="left", cursor="hand2",
+                        wraplength=self._ui_px(450),
+                    ).grid(row=setup_row, column=0, sticky="ew", pady=self._ui_px(3))
+                    setup_row += 1
             note_label = tk.Label(
                 setup_page,
                 text=platform_setup_notes[platform_name],
@@ -65052,6 +65190,7 @@ class TrackerApp:
                     "retroarch_core_path": (
                         local_retroarch_core.get().strip()
                     ),
+                    "retroarch_force_performance": bool(local_force_performance.get()),
                     "auto_connect_on_startup": bool(local_auto_connect.get()),
                     "return_to_dashboard_after_launch": bool(
                         local_return_dashboard.get()
@@ -65875,6 +66014,7 @@ class TrackerApp:
             local_idle, local_game_port, local_level_port, local_language,
             local_rom_library, local_base_rom, local_sd_copy_folder, local_fxpak_usb_folder,
             local_retroarch, local_retroarch_core, local_platform, local_console_core,
+            local_force_performance,
             local_reconciliation_mode, local_catalog_auto_refresh_hours,
             *(var for _, var in option_definitions + automation_options),
         )
@@ -108201,6 +108341,8 @@ class TrackerApp:
         game: dict[str, Any],
         selected_platform: str | None = None,
         expected_target: tuple | None = None,
+        *,
+        install_performance_for: str | None = None,
     ) -> None:
         paused_worker: TrackerWorker | None = None
         resume_on_ui = False
@@ -108212,6 +108354,21 @@ class TrackerApp:
                 game.pop("_retroarch_force_fresh_process", False)
             )
             selected_platform = selected_platform or self.platform_var.get().strip() or "FXPAK Pro"
+            if install_performance_for is not None:
+                def still_selected() -> bool:
+                    return (
+                        not getattr(self, "shutdown_in_progress", False)
+                        and selected_platform == self.config.get("selected_platform") == "RetroArch"
+                        and force_retroarch_performance(self.config)
+                        and self.config.get("retroarch_executable_path") == install_performance_for
+                    )
+
+                if not still_selected():
+                    raise RuntimeError("RetroArch settings changed. Press Play again.")
+                if retroarch_launch_core(self.config) is None:
+                    self._download_retroarch_performance_core()
+                if not still_selected() or retroarch_launch_core(self.config) is None:
+                    raise RuntimeError("Check the RetroArch core in Settings and press Play again.")
             if guard_retroarch_input and selected_platform == "RetroArch":
                 self._wait_for_retroarch_launch_input_release()
             if force_fresh_retroarch and selected_platform == "RetroArch":
@@ -108237,6 +108394,12 @@ class TrackerApp:
             self.root.after(0, finish)
             resume_on_ui = expected_target is not None
         except Exception as error:
+            if isinstance(error, RetroArchPerformanceMissing) and install_performance_for is None:
+                executable = self.config.get("retroarch_executable_path")
+                if force_fresh_retroarch:
+                    game["_retroarch_force_fresh_process"] = True
+                self.root.after(0, lambda: self._offer_retroarch_performance(game, executable))
+                return
             detail = str(error).strip() or type(error).__name__
             if selected_platform == "MiSTer":
                 if isinstance(error, (EOFError, TimeoutError)):
@@ -108256,12 +108419,40 @@ class TrackerApp:
             if not resume_on_ui:
                 self._resume_tracker_bridge_after_fxpak_files(paused_worker)
 
+    def _offer_retroarch_performance(self, game: dict, executable: str) -> None:
+        """Ask on the UI thread before downloading or disturbing a running game."""
+        if getattr(self, "shutdown_in_progress", False):
+            return
+        if (self.config.get("selected_platform") == "RetroArch"
+                and self.config.get("retroarch_executable_path") == executable
+                and force_retroarch_performance(self.config)
+                and self._ask_localized_yes_no(
+                    "RetroArch",
+                    "The bsnes-mercury Performance core is missing. Download it from "
+                    "Libretro for SMW Stream Tracker and continue launching this game?\n\n"
+                    "Your existing cores and RetroArch settings will stay in place.",
+                )):
+            threading.Thread(
+                target=self._launch_catalog_game_thread, args=(game, "RetroArch"),
+                kwargs={"install_performance_for": executable}, daemon=True,
+            ).start()
+            return
+        self._finish_catalog_game_launch(
+            game, None,
+            "Performance is required for this launch. Check Settings > Platform > RetroArch "
+            "to install the core or turn off the Performance override.",
+        )
+
     def _finish_catalog_game_launch(
         self,
         game: dict[str, Any],
         result: dict[str, Any] | None,
         error: str | None,
     ) -> None:
+        if (IS_WINDOWS and not error and result and result.get("device") == "RetroArch"
+                and self._watch_retroarch_balanced(game, result)):
+            # The process already faulted. Finish this launch only after recovery.
+            return
         try:
             self._apply_catalog_game_launch(game, result, error)
         finally:
@@ -108382,6 +108573,12 @@ class TrackerApp:
                 message + "  Method: " + method
             )
         self.status_var.set(message)
+        if (IS_WINDOWS and result.get("device") == "RetroArch"
+                and self.config.get("selected_platform") == "RetroArch"
+                and not getattr(self, "shutdown_in_progress", False)
+                and not self._tracker_is_running()):
+            # A manual Play also starts tracking when startup auto-connect was off.
+            self.start_tracker()
         if game.get("_test_rom"):
             # Keep SMW tracking enabled without recording a test build as a
             # library mapping, recent hack, or game mode launch.
@@ -108602,6 +108799,13 @@ class TrackerApp:
         core_path = Path(
             str(self.config.get("retroarch_core_path", "")).strip()
         )
+        # RetroArch sorts SRAM by the runtime library_name. The .info
+        # display name includes the profile, but all Mercury profiles share it.
+        if force_retroarch_performance(self.config) or core_path.stem.casefold() in {
+            "bsnes_mercury_performance_libretro", "bsnes_mercury_balanced_libretro",
+            "bsnes_mercury_accuracy_libretro",
+        }:
+            return "bsnes-mercury"
         info_roots: list[Path] = []
         configured_info = str(
             config_values.get("libretro_info_path", "")
@@ -108622,8 +108826,6 @@ class TrackerApp:
             display_name = str(values.get("display_name", "")).strip()
             if display_name:
                 return display_name
-        if core_stem == "bsnes_mercury_performance":
-            return "bsnes-mercury Performance"
         return core_stem.replace("_", " ").strip() or "SNES"
 
     def _retroarch_save_destination(
@@ -108656,6 +108858,8 @@ class TrackerApp:
                 expanded_root = os.path.expandvars(
                     os.path.expanduser(configured_root)
                 )
+                if expanded_root.startswith((":\\", ":/")):
+                    expanded_root = expanded_root[2:]
                 save_root = Path(expanded_root)
                 if not save_root.is_absolute():
                     save_root = config_path.parent / save_root
@@ -108675,7 +108879,7 @@ class TrackerApp:
             "sort_savefiles_by_content_enable",
         ):
             destination_folder /= rom_path.parent.name
-        elif self._retroarch_setting_enabled(
+        if self._retroarch_setting_enabled(
             values,
             "sort_savefiles_enable",
         ):
@@ -110288,6 +110492,9 @@ class TrackerApp:
         target_key = normalize_title(clean_rom_filename(rom_path.name))
         load_deadline = time.monotonic() + 12.0
         while time.monotonic() < load_deadline:
+            managed = getattr(self, "_retroarch_normal_speed_process", None)
+            if managed is not None and retroarch_crash_exit(managed.poll()):
+                break
             current_status = self._retroarch_status(timeout=0.30)
             current_key = self._retroarch_status_content_key(current_status)
             if current_key and current_key == target_key:
@@ -110352,6 +110559,170 @@ class TrackerApp:
             "try again."
         )
 
+    def _watch_retroarch_balanced(self, game: dict, result: dict) -> bool:
+        """Watch only the exact Balanced process we started, never an unrelated exit."""
+        process = getattr(self, "_retroarch_normal_speed_process", None)
+        args = getattr(process, "args", None)
+        if not isinstance(args, (list, tuple)) or len(args) != 5 or args[2] != "-L":
+            return False
+        executable, balanced = Path(args[0]), Path(args[3])
+        if balanced.name.casefold() != RETROARCH_BALANCED_CORE:
+            return False
+
+        # A window can outlive several game launches. Popen.args still names
+        # the first game, so always retry the latest confirmed handoff instead.
+        rom = Path(result["path"])
+        token = self._retroarch_watch_token = object()
+        retry_until = time.monotonic() + RETROARCH_RETRY_WINDOW_SECONDS
+
+        def current() -> bool:
+            return (
+                not getattr(self, "shutdown_in_progress", False)
+                and self._retroarch_watch_token is token
+                and self._retroarch_normal_speed_process is process
+                and self.config.get("selected_platform", "RetroArch") == "RetroArch"
+                and Path(self.config.get("retroarch_executable_path") or "") == executable
+                and Path(self.config.get("retroarch_core_path") or "") == balanced
+            )
+
+        def check(initial=False):
+            if not current():
+                return False
+            if not initial and (getattr(self, "game_library_launching", False)
+                                or getattr(self, "save_file_import_thread", None) is not None):
+                # Don't reopen a game during a handoff or an SRAM import.
+                self.root.after(500, check)
+                return False
+            code = process.poll()
+            if code is None:
+                self.root.after(500, check)
+            elif retroarch_crash_exit(code):
+                self.game_library_launching = True
+                self._recover_retroarch_balanced(
+                    current, executable, balanced, args[1], rom,
+                    retry_until=retry_until,
+                    pending=(game, result) if initial else None,
+                )
+                return True
+            return False
+
+        return check(initial=True)
+
+    def _recover_retroarch_balanced(
+        self, current: Callable[[], bool], executable: Path, balanced: Path,
+        config_arg: str, rom: Path, *, retry_until: float, pending: tuple | None,
+    ) -> None:
+        """Switch cores once. Reopen only a freshly launched game, never a late session."""
+        def report(message):
+            self.status_var.set(message)
+            if hasattr(self, "game_library_status_var"):
+                self.game_library_status_var.set(message)
+            worker = getattr(self, "worker", None)
+            if worker is not None:
+                worker.log(message, show_status=False)
+
+        def finish(core=None, replacement=None, error=None):
+            self.game_library_launching = False
+            if getattr(self, "shutdown_in_progress", False):
+                return
+            if not current():
+                error = "The selected emulator changed. RetroArch recovery was cancelled."
+            if error:
+                if pending:
+                    self._finish_catalog_game_launch(pending[0], None, error)
+                else:
+                    report(error)
+                    self._show_localized_info("RetroArch", error, kind="error")
+                return
+
+            self._retroarch_normal_speed_process = replacement
+            self.config["retroarch_core_path"] = str(core)
+            page = getattr(self, "active_in_app_page", None)
+            draft = getattr(page, "retroarch_core_draft", None)
+            if draft is not None and Path(draft.get().strip()) == balanced:
+                # Saving unrelated settings must not undo a switch in the background.
+                draft.set(str(core))
+            worker = getattr(self, "worker", None)
+            if worker is not None:
+                worker.config["retroarch_core_path"] = str(core)
+            message = "RetroArch crashed on Balanced. Switched to bsnes-mercury Performance."
+            if replacement is None:
+                message += " Performance will be used on the next launch."
+            try:
+                save_config(self.config)
+            except OSError:
+                message += " Could not save the new core setting. Select Performance in Settings."
+            if pending:
+                if replacement is None:
+                    self._finish_catalog_game_launch(pending[0], None, message)
+                    return
+                # Only an unconfirmed launch needs normal bookkeeping. A delayed
+                # crash must not start a second timer, journal or game-mode round.
+                self._finish_catalog_game_launch(pending[0], pending[1], None)
+            report(message)
+
+        def recover(download=False):
+            try:
+                if not current():
+                    self.root.after(0, finish)
+                    return
+                core = find_retroarch_performance_core(executable, balanced)
+                if core is None:
+                    if not download:
+                        self.root.after(0, offer_download)
+                        return
+                    core = self._download_retroarch_performance_core()
+
+                replacement = None
+                if (time.monotonic() <= retry_until and rom.is_file() and current()
+                        and self._retroarch_status(timeout=0.3) is None
+                        and not self._find_windows_for_executable(executable)
+                        and getattr(self, "save_file_import_thread", None) is None
+                        and current() and time.monotonic() <= retry_until):
+                    replacement = subprocess.Popen(
+                        [str(executable), config_arg, "-L", str(core), str(rom)],
+                        cwd=str(executable.parent),
+                        creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+                    )
+                    # Give the tracker time to connect before making a new
+                    # default. A second crash is an error, never another retry.
+                    try:
+                        code = replacement.wait(timeout=8)
+                    except subprocess.TimeoutExpired:
+                        code = None
+                    if code not in (None, 0):
+                        raise RuntimeError("Performance also stopped during startup.")
+                if not getattr(self, "shutdown_in_progress", False):
+                    self.root.after(0, lambda: finish(core, replacement))
+            except Exception as exc:
+                reason = (
+                    "RetroArch crashed on Balanced. Could not switch to Performance. "
+                    f"{exc} Check the RetroArch core in Settings."
+                )
+                if not getattr(self, "shutdown_in_progress", False):
+                    self.root.after(0, lambda: finish(error=reason))
+
+        def offer_download():
+            if not current():
+                finish()
+                return
+            if self._ask_localized_yes_no(
+                "RetroArch",
+                "RetroArch crashed on Balanced. Download the missing bsnes-mercury "
+                "Performance core from Libretro and switch to it?",
+            ):
+                threading.Thread(target=recover, args=(True,), daemon=True).start()
+            else:
+                self.game_library_launching = False
+                message = "Balanced crashed. Install bsnes-mercury Performance to retry."
+                if pending:
+                    self._finish_catalog_game_launch(pending[0], None, message)
+                else:
+                    report(message)
+
+        report("RetroArch crashed on Balanced. Checking for bsnes-mercury Performance…")
+        threading.Thread(target=recover, daemon=True).start()
+
     def _run_local_emulator_launcher(
         self,
         game: dict[str, Any],
@@ -110403,14 +110774,22 @@ class TrackerApp:
             save_previous_state = not bool(
                 game.get("_gauntlet_skip_previous_state_save")
             )
-            core_text = str(
-                self.config.get("retroarch_core_path", "")
-            ).strip()
-            core_path = Path(core_text)
-            if not core_text or not core_path.is_file():
+            core_path = retroarch_launch_core(self.config)
+            if core_path is None:
+                if force_retroarch_performance(self.config):
+                    raise RetroArchPerformanceMissing("Install bsnes-mercury Performance to launch.")
                 raise FileNotFoundError(
                     "Select a RetroArch SNES core in Settings first."
                 )
+            if force_retroarch_performance(self.config):
+                match_method += " with bsnes-mercury Performance"
+            if managed_retroarch_running:
+                running_args = getattr(managed_process, "args", None)
+                if not (isinstance(running_args, (tuple, list)) and len(running_args) == 5
+                        and Path(running_args[0]) == executable
+                        and running_args[2] == "-L" and Path(running_args[3]) == core_path):
+                    # Dropping a ROM into a running window keeps its original core.
+                    force_fresh_retroarch = True
             command.extend(["-L", str(core_path)])
         command.append(str(rom_path))
 
@@ -110445,6 +110824,12 @@ class TrackerApp:
                             + "; loaded in the existing RetroArch window"
                         ),
                     }
+                if (managed_retroarch_running
+                        and core_path.name.casefold() == RETROARCH_BALANCED_CORE
+                        and retroarch_crash_exit(managed_process.poll())):
+                    # The UI's crash handler will finish this pending launch
+                    # with the new ROM, without issuing SAVE_STATE or QUIT.
+                    return {"path": str(rom_path), "device": platform, "method": match_method}
                 if self._retroarch_status(timeout=0.35) is not None:
                     raise RuntimeError(
                         "RetroArch is still running, but it did not accept the "
@@ -113849,7 +114234,7 @@ class TrackerApp:
                 self.config.get("retroarch_executable_path", ""), "file"
             ),
             tr("RetroArch SNES core:") + " " + self._configured_path_status(
-                self.config.get("retroarch_core_path", ""), "file"
+                str(retroarch_launch_core(self.config) or ""), "file"
             ),
             tr("ROM library:") + " " + self._configured_path_status(
                 self.config.get("platform_rom_library_folder", "")
@@ -114109,15 +114494,20 @@ class TrackerApp:
         results.append((mister_state, "MiSTer", mister_detail))
 
         retroarch_text = str(self.config.get("retroarch_executable_path", "")).strip()
-        core_text = str(self.config.get("retroarch_core_path", "")).strip()
         retroarch_ready = bool(retroarch_text and Path(retroarch_text).is_file())
-        core_ready = bool(core_text and Path(core_text).is_file())
+        core_ready = retroarch_launch_core(self.config) is not None
         network_ready = self._retroarch_status(timeout=0.80) is not None
         live_tracking_ready = bool(
             platform_name == "RetroArch"
             and getattr(self, "connection_is_connected", False)
         )
-        if network_ready:
+        if network_ready and platform_name == "RetroArch" and not live_tracking_ready:
+            retro_state = "Needs Attention"
+            retro_detail = (
+                "RetroArch responds, but live tracking is not connected. "
+                "Keep the game open and run Help > Test Selected Platform."
+            )
+        elif network_ready:
             retro_state = "Ready"
             retro_detail = (
                 "RetroArch Network Commands are responding."
@@ -114587,7 +114977,7 @@ class TrackerApp:
         if requirement == "retroarch":
             configured = configured_file(
                 "retroarch_executable_path"
-            ) and configured_file("retroarch_core_path")
+            ) and retroarch_launch_core(self.config) is not None
             return "retroarch" in completed and configured
         if requirement == "mister":
             configured = (
@@ -125198,9 +125588,7 @@ class TrackerApp:
                     ).is_dir()
                     core_ok = True
                     if platform == "RetroArch":
-                        core_ok = Path(
-                            str(self.config.get("retroarch_core_path", ""))
-                        ).is_file()
+                        core_ok = retroarch_launch_core(self.config) is not None
                     launch_note = (
                         "\n\n"
                         + self._translate_ui_text("Game launching: ready")

@@ -89,6 +89,28 @@ class PlatformStartupTests(unittest.TestCase):
             time.sleep(0.005)
         self.fail("Startup identification did not settle")
 
+    def test_retroarch_response_requires_bridge_device_and_retries(self):
+        w = self.start("RetroArch")
+        del w.connect_to_fxpak
+        w.get_retroarch_network_status.return_value = "GET_STATUS PLAYING snes,Lucky,crc32=00000000"
+        w.try_connect_websocket = Mock(return_value=self.bridge)
+        listing = iter([[], ["FXPAK Pro"], ["ra://127.0.0.1:55355"]])
+        receive = self.bridge.recv
+
+        def recv():
+            if self.bridge.query["Opcode"] == "DeviceList":
+                return json.dumps({"Results": next(listing)})
+            return receive()
+
+        self.bridge.recv = recv
+        for _ in range(2):
+            with self.assertRaisesRegex(RuntimeError, "restart SNI"):
+                w.connect_to_fxpak()
+            w.read_game_state.assert_not_called()
+        w._run_connection(w.database)
+        w.read_game_state.assert_called_once()
+        self.assertEqual(self.files["hack_name.txt"], "Lucky")
+
     def test_both_platforms_ignore_history_and_select_verified_game_stats_and_music(self):
         for platform in ("FXPAK Pro","RetroArch"):
             with self.subTest(platform=platform):
@@ -133,6 +155,9 @@ class PlatformStartupTests(unittest.TestCase):
     def test_direct_filename_supersedes_pending_lookup(self):
         w = self.start("FXPAK Pro")
         self.assertIsNone(w.get_loaded_rom_path(self.bridge))
+        # The filename cancels the lookup asynchronously. Wait for its open
+        # index handle to close before TemporaryDirectory cleans up on Windows.
+        self.addCleanup(w._rom_probe.result.result, timeout=3)
         self.bridge.info = ["/All_Hacks/Other Game.sfc"]
         self.assertEqual(self.resolve(), self.bridge.info[0])
         self.assertIsNone(w.verified_live_rom)

@@ -77,7 +77,7 @@ class SaveFileImportTests(unittest.TestCase):
             rom.parent.mkdir()
             rom.write_bytes(b"rom")
             save_root = root / "custom saves"
-            nested = save_root / "bsnes-mercury Performance"
+            nested = save_root / "bsnes-mercury"
             nested.mkdir(parents=True)
             existing = nested / "Actual Patched Filename.srm"
             existing.write_bytes(b"old")

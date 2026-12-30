@@ -1,5 +1,5 @@
 SMW STREAM TRACKER - VOLLSTÄNDIGE EINRICHTUNGSANLEITUNG
-Version 3.1.0 (Windows)
+Version 3.1.1 (Windows)
 
 SPRACHEN
 English: README.en.txt
@@ -8,6 +8,16 @@ Español: README.es.txt
 Français: README.fr.txt
 Deutsch: README.de.txt
 Português (Brasil): README.pt-BR.txt
+
+NEU IN VERSION 3.1.1
+
+* Der Tracker startet RetroArch-Spiele standardmäßig mit bsnes-mercury
+  Performance. Für einen eigenen Core deaktiviere die Performance-Option
+  unter Einstellungen > Plattform > RetroArch.
+* Unter Windows startet der Tracker SNI automatisch, wenn es installiert
+  ist. Erkennt SNI ein laufendes RetroArch-Spiel zweimal hintereinander
+  nicht, startet der Tracker SNI einmal neu. Das Spiel bleibt geöffnet.
+  Nutzt eine andere App SNI, entfällt der Neustart.
 
 NEU IN VERSION 3.1.0
 
@@ -210,15 +220,13 @@ und ob ein anderes Programm die Verbindung verwendet.
 5. RETROARCH EINRICHTEN
 
 1. Installieren Sie RetroArch oder wählen Sie retroarch.exe in Einstellungen.
-2. Installieren Sie Nintendo - SNES / SFC (bsnes-mercury Performance) über Online Updater > Core
-   Downloader.
+2. Installieren Sie bei Bedarf SNI unter Einstellungen > Plattform > RetroArch.
 3. Öffnen Sie Einstellungen > Netzwerk in RetroArch.
 4. Aktivieren Sie Netzwerkbefehle und behalten Sie Port 55355 bei.
-5. Wählen Sie in SMW Stream Tracker Datei > RetroArch.
-6. Wählen Sie retroarch.exe und bsnes_mercury_performance_libretro.dll, falls sie nicht erkannt
-   wurden.
-7. Verwenden Sie Spielen. Beim Wechsel speichert der Tracker den Zustand,
-   schließt den aktuellen Inhalt und startet den gewählten Hack.
+5. Wählen Sie in SMW Stream Tracker unter Einstellungen > Plattform RetroArch.
+6. Wählen Sie retroarch.exe und sni.exe, falls sie nicht erkannt wurden.
+7. Wählen Sie Spielen. Wenn der Performance-Core fehlt, fragt der Tracker
+   vor dem Herunterladen nach.
 
 6. ORDNER UND DATEIEN AUSWÄHLEN
 

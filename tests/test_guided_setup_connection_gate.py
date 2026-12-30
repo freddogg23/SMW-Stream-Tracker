@@ -49,7 +49,7 @@ class GuidedSetupConnectionGateTests(unittest.TestCase):
         retroarch_path = folder / "retroarch.exe"
         core_path = folder / "bsnes_mercury_performance_libretro.dll"
         for path in (sni_path, qusb_path, retroarch_path, core_path):
-            path.touch()
+            path.write_bytes(b"fixture")
 
         app = self.tracker.TrackerApp.__new__(self.tracker.TrackerApp)
         app._guided_setup_stage = "connection"
@@ -118,7 +118,7 @@ class GuidedSetupConnectionGateTests(unittest.TestCase):
                         sni_path.touch()
                     else:
                         retroarch_path.touch()
-                        core_path.touch()
+                        core_path.write_bytes(b"fixture")
                     app._guided_optional_software_completed(second)
                     self.assertEqual(app.advanced_stages, ["refresh_catalog"])
                     self.assertEqual(

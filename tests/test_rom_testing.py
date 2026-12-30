@@ -109,7 +109,7 @@ class RomTests(unittest.TestCase):
         self.assertEqual(self.library.entries(), [new])
 
     def test_retroarch_uses_exact_build_in_existing_window(self):
-        exe, core = self.root / "retroarch.exe", self.root / "cores" / "snes9x_libretro.dll"
+        exe, core = self.root / "retroarch.exe", self.root / "cores" / "bsnes_mercury_performance_libretro.dll"
         core.parent.mkdir()
         exe.write_bytes(b"fixture")
         core.write_bytes(b"fixture")
@@ -118,6 +118,7 @@ class RomTests(unittest.TestCase):
         app._load_retroarch_content_in_place = Mock(return_value=(True, True))
         app._retroarch_normal_speed_process = Mock()
         app._retroarch_normal_speed_process.poll.return_value = None
+        app._retroarch_normal_speed_process.args = [str(exe), "--config=temp.cfg", "-L", str(core), "Old.sfc"]
         with patch.object(tracker.subprocess, "Popen") as popen:
             result = app._run_fxpak_game_launch(self.game, "RetroArch")
         popen.assert_not_called()

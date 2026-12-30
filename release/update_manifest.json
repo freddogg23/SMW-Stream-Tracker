@@ -1,15 +1,15 @@
 {
   "schema": 1,
-  "version": "3.1.0",
+  "version": "3.1.1",
   "release_date": "2026-12-29",
   "notes": [
-    "Import playable .smc or .sfc files in Game Library under ROM Testing. Group tests by creator, track versions and export feedback.",
-    "Search for music on the dashboard, save playlists, shuffle tracks and repeat a playlist.",
-    "Display the current song in OBS with the automatically updated now_playing.txt file.",
-    "Open Game Library, My Tracker and Settings faster from the dashboard. Collapse Selected game and Hack Details independently."
+    "RetroArch launches use bsnes-mercury Performance by default. The tracker offers to download the core if it is missing.",
+    "The tracker starts SNI automatically when installed. If SNI misses a running RetroArch game twice, the tracker can restart SNI once without closing the game.",
+    "If you choose Balanced and it crashes, the tracker can switch to Performance.",
+    "Save imports now follow RetroArch's portable, content and core folders."
   ],
-  "updater_url": "https://github.com/freddogg23/SMW-Stream-Tracker/releases/download/v3.1.0/SMWStreamTracker_Update_3.1.0.exe",
+  "updater_url": "https://github.com/freddogg23/SMW-Stream-Tracker/releases/download/v3.1.1/SMWStreamTracker_Update_3.1.1.exe",
   "verification": "sha256",
-  "sha256": "03f181f8847fc97174f4d5d317930c1bf4165cbfee37c8328c6363ec1e2d2887",
-  "size": 140245555
+  "sha256": "9ce0ae6607fd32202f847fa45b436adb14e5c7810908d16f48f4f37e415cbb70",
+  "size": 140313198
 }

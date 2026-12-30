@@ -412,7 +412,7 @@ class ConnectionServiceTests(unittest.TestCase):
             "Quickie World 2.sfc",
         )
 
-    def test_running_retroarch_is_ready_without_strict_saved_paths(self):
+    def test_running_retroarch_needs_live_tracking_to_report_ready(self):
         class Value:
             def get(self):
                 return "RetroArch"
@@ -433,7 +433,11 @@ class ConnectionServiceTests(unittest.TestCase):
             for result in app._health_check_results()
             if result[1] == "RetroArch"
         )
-        self.assertEqual(retroarch_result[0], "Ready")
+        self.assertEqual(retroarch_result[0], "Needs Attention")
+        self.assertIn("Test Selected Platform", retroarch_result[2])
+        app.connection_is_connected = True
+        connected = next(r for r in app._health_check_results() if r[1] == "RetroArch")
+        self.assertEqual(connected[0], "Ready")
 
     def test_livesplit_commands_are_skipped_when_server_is_not_running(self):
         worker = self.tracker.TrackerWorker(

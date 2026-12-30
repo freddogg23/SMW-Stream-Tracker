@@ -9,6 +9,38 @@ import tkinter as tk
 # Keep release highlights in the app. An upgrade can run without a network
 # connection and must never show the notes for a newer, uninstalled version.
 _NOTES = {
+    "3.1.1": {
+        "en": (
+            "What’s new",
+            "Tracker launches now use bsnes-mercury Performance by default in RetroArch.",
+            "The tracker starts SNI automatically and can restart it once if it misses a running game twice.",
+            "Save imports now follow RetroArch’s core and content folders.",
+        ),
+        "es": (
+            "Novedades",
+            "El tracker inicia los juegos de RetroArch con bsnes-mercury Performance de forma predeterminada.",
+            "El tracker abre SNI automáticamente y puede reiniciarlo una vez si no detecta el juego en dos intentos.",
+            "Al importar partidas se respetan las carpetas de núcleo y contenido de RetroArch.",
+        ),
+        "fr": (
+            "Nouveautés",
+            "Le tracker lance les jeux RetroArch avec bsnes-mercury Performance par défaut.",
+            "SNI démarre automatiquement et peut redémarrer une fois si deux tentatives de détection du jeu échouent.",
+            "Les sauvegardes importées suivent les dossiers de cœur et de contenu de RetroArch.",
+        ),
+        "de": (
+            "Was ist neu?",
+            "Der Tracker startet RetroArch-Spiele standardmäßig mit bsnes-mercury Performance.",
+            "SNI startet automatisch. Erkennt SNI das laufende Spiel zweimal nicht, kann der Tracker SNI einmal neu starten.",
+            "Der Import von Spielständen berücksichtigt die RetroArch-Ordner für Cores und Inhalte.",
+        ),
+        "pt-BR": (
+            "Novidades",
+            "O tracker inicia os jogos no RetroArch com o núcleo bsnes-mercury Performance por padrão.",
+            "O SNI inicia automaticamente e pode reiniciar uma vez se não detectar o jogo em duas tentativas.",
+            "A importação de partidas segue as pastas de núcleo e conteúdo do RetroArch.",
+        ),
+    },
     "3.1.0": {
         "en": (
             "What’s new",

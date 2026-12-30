@@ -78,7 +78,7 @@ class RetroArchSameWindowTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
             executable = root / "retroarch.exe"
-            core = root / "cores" / "snes9x_libretro.dll"
+            core = root / "cores" / "bsnes_mercury_performance_libretro.dll"
             rom = root / "roms" / "New Hack.sfc"
             core.parent.mkdir()
             rom.parent.mkdir()
@@ -99,6 +99,7 @@ class RetroArchSameWindowTests(unittest.TestCase):
             )
             app._retroarch_normal_speed_process = mock.Mock()
             app._retroarch_normal_speed_process.poll.return_value = None
+            app._retroarch_normal_speed_process.args = [str(executable), "--config=temp.cfg", "-L", str(core), "Old.sfc"]
 
             with mock.patch.object(self.tracker.subprocess, "Popen") as popen:
                 result = app._run_local_emulator_launcher(
@@ -114,7 +115,7 @@ class RetroArchSameWindowTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
             executable = root / "retroarch.exe"
-            core = root / "cores" / "snes9x_libretro.dll"
+            core = root / "cores" / "bsnes_mercury_performance_libretro.dll"
             rom = root / "roms" / "New Hack.sfc"
             core.parent.mkdir()
             rom.parent.mkdir()
@@ -138,6 +139,7 @@ class RetroArchSameWindowTests(unittest.TestCase):
             )
             app._retroarch_normal_speed_process = mock.Mock()
             app._retroarch_normal_speed_process.poll.return_value = None
+            app._retroarch_normal_speed_process.args = [str(executable), "--config=temp.cfg", "-L", str(core), "Old.sfc"]
 
             with mock.patch.object(self.tracker.subprocess, "Popen") as popen:
                 with self.assertRaisesRegex(RuntimeError, "duplicate"):
@@ -153,7 +155,7 @@ class RetroArchSameWindowTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
             executable = root / "retroarch.exe"
-            core = root / "cores" / "snes9x_libretro.dll"
+            core = root / "cores" / "bsnes_mercury_performance_libretro.dll"
             rom = root / "roms" / "New Hack.sfc"
             core.parent.mkdir()
             rom.parent.mkdir()

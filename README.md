@@ -1,6 +1,6 @@
 # SMW Stream Tracker
 
-**Windows · v3.1.0** &nbsp; [Download for Windows](https://github.com/freddogg23/SMW-Stream-Tracker/releases/tag/v3.1.0) · [Screenshots](#screenshots) · [Setup guide](#table-of-contents) · [Release notes](release/DESKTOP_RELEASE_NOTES_3.1.0.md)
+**Windows · v3.1.1** &nbsp; [Download for Windows](https://github.com/freddogg23/SMW-Stream-Tracker/releases/tag/v3.1.1) · [Screenshots](#screenshots) · [Setup guide](#table-of-contents) · [Release notes](release/DESKTOP_RELEASE_NOTES_3.1.1.md)
 
 Track deaths, exits, timers and music while playing Super Mario World ROM hacks on **MiSTer FPGA**, **FXPAK Pro / SD2SNES** or **RetroArch on Windows**. Keep your session on the dashboard and send live stats to your stream.
 
@@ -8,7 +8,13 @@ Track deaths, exits, timers and music while playing Super Mario World ROM hacks 
 
 *The screenshots show the Windows app with sample games, session stats and connection data.*
 
-## What’s new in v3.1.0
+## What’s new in v3.1.1
+
+- **RetroArch launches** use bsnes-mercury Performance by default. If it’s missing, the tracker offers to download it. To use your own core, turn off **Force bsnes-mercury Performance** in **Settings → Platform → RetroArch**.
+- **Live tracking** starts SNI automatically when it’s installed. If RetroArch is running a game and SNI misses it twice, the tracker can restart SNI once while keeping your game open.
+- **Save imports** now follow RetroArch’s portable, content and core folders. If you previously used a different core, check its save folder for older saves.
+
+## Highlights from v3.1.0
 
 - **ROM Testing** keeps playtests separate from your library. Organize builds by creator, compare versions and export issue reports.
 - **Dashboard music** lets you search for songs, queue tracks and save playlists with shuffle and repeat.
@@ -40,7 +46,7 @@ Track deaths, exits, timers and music while playing Super Mario World ROM hacks 
 - **Delete a test build.** Select the MiSTer profile or FXPAK Pro you used, return to the console menu, then choose **Delete**. Check the device in the confirmation. The tracker verifies and removes the matching ROM in that device’s `ROM Tests` folder before removing your PC test copy. If the console is offline or verification fails, the entry stays available to retry. With RetroArch selected, only the local test copy is removed. Your original file, saves and other consoles stay untouched.
 - **Resume a session.** The tracker recognizes more games already running on all three platforms. On MiSTer, it detects the installed SNES core and checks pending saves before switching games.
 
-Use the **installer** for a new PC, the **updater** for an existing installation or the **standalone EXE** to run the app directly. [Choose a download](https://github.com/freddogg23/SMW-Stream-Tracker/releases/tag/v3.1.0). The Windows executables are unsigned.
+Use the **installer** for a new PC, the **updater** for an existing installation or the **standalone EXE** to run the app directly. [Choose a download](https://github.com/freddogg23/SMW-Stream-Tracker/releases/tag/v3.1.1). The Windows executables are unsigned.
 
 The app does **not** include, download, or upload a commercial Super Mario World base ROM. To build playable ROMs from moderated patches, you must provide your own legally obtained clean base ROM.
 
